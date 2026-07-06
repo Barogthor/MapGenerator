@@ -15,6 +15,10 @@ cargo clippy             # Run linter
 cargo fmt                # Format code
 cargo test               # Run tests (currently none exist)
 
+# Devs builds
+cargo build              # Build for fast iteration
+cargo run                # Run dev version
+
 # Release builds
 cargo build --release    # Optimized build
 cargo run --release      # Run optimized version
