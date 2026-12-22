@@ -40,12 +40,20 @@ impl Map {
     }
 }
 
+/// Generates a `Map` from a seed. The `Boundary` must stay within
+/// `MAP_HALF_EXTENT` of the origin, the only area surrounded by ghost cells.
 pub fn new_map(
     boundary: Boundary,
     seed: u64,
     distance_fn: DistanceFn,
     reshape_fn: ReshapingFn,
 ) -> Map {
+    debug_assert!(
+        [boundary.top_left(), boundary.bottom_right()]
+            .iter()
+            .all(|corner| corner.amax() <= MAP_HALF_EXTENT),
+        "the boundary exceeds the generated area"
+    );
     let points = generate_random_points(seed);
     let triangulation = init_triangulation_points(points).unwrap();
     let triangulation = init_triangulation_points(relax_sites(triangulation)).unwrap();

@@ -18,7 +18,10 @@ pub struct Region {
     pub in_map: bool,
     /// Ids of the regions sharing an edge with this one.
     pub neighbors: Vec<usize>,
-    /// Ids of the corners, counterclockwise around the site.
+    /// Ids of the corners, counterclockwise around the site. They form a closed
+    /// outline when `in_map`; cells on the outer rim of the ghosts are open.
+    /// The edge from `corners[i]` to the next corner is shared with
+    /// `neighbors[i + 1]` (wrapping), not `neighbors[i]`.
     pub corners: Vec<usize>,
     pub color: [f32; 3],
 }
