@@ -135,7 +135,9 @@ mod tests {
                 .collect();
             assert!(border.len() > 200, "seed {seed}: {} cells", border.len());
             for region in border {
-                assert!(region.water, "seed {seed}: land at {:?}", region.site);
+                if !region.water {
+                    failures.push(format!("seed {seed}: land at {:?}", region.site));
+                }
             }
             let (land, sea) = (share(&graph, |r| !r.water), share(&graph, |r| r.ocean));
             if !(0.5..=0.9).contains(&sea) {
