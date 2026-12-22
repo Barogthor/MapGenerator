@@ -50,8 +50,7 @@ fn main() {
     let zoom_factor = 0.0;
     let state = State::default();
     let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
-    let seed = 12345;
-    let map = new_map(boundary, seed, state.distance_fn, state.reshape_fn);
+    let map = new_map(boundary, state.seed, state.distance_fn, state.reshape_fn);
     let (voronoi_sites, voronoi_wires) = setup_wires_and_sites_vertexes(&map);
     let region_vertexes = extract_region_mesh(&map);
     let camera_speed = 50.0f32;

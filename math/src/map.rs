@@ -11,9 +11,14 @@ use crate::{
 };
 use bracket_noise::prelude::*;
 use nalgebra_glm::Vec2;
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use spade::handles::VoronoiVertex::{Inner, Outer};
 
 type CsTriangulation = NormalTriangulation;
+
+/// Half the map side: dividing a site by it maps the map area to `[-1, 1]`,
+/// the domain expected by `DistanceFn`.
+const MAP_HALF_EXTENT: f32 = 32.0;
 
 pub struct Map {
     triangulation: CsTriangulation,
@@ -46,7 +51,7 @@ pub fn new_map(
     distance_fn: DistanceFn,
     reshape_fn: ReshapingFn,
 ) -> Map {
-    let points = generate_random_points();
+    let points = generate_random_points(seed);
     let triangulation = init_triangulation_points(points).unwrap();
     let triangulation = init_triangulation_points(relax_sites(triangulation)).unwrap();
     let mut regions = extract_voronoi_regions(&triangulation, &boundary);
@@ -71,19 +76,20 @@ pub fn new_map(
     }
 }
 
-fn generate_random_points() -> Vec<Vec2> {
+fn generate_random_points(seed: u64) -> Vec<Vec2> {
     let GRID_SIZE = 66;
     let HALF_GRID = GRID_SIZE / 2;
     let JITTER = 0.5f32;
 
+    let mut rng = StdRng::seed_from_u64(seed);
     let mut points = vec![];
 
     for x in -HALF_GRID..HALF_GRID {
         for y in -HALF_GRID..HALF_GRID {
             let x = x as f32;
             let y = y as f32;
-            let x_displace = JITTER * (rand::random::<f32>() - rand::random::<f32>());
-            let y_displace = JITTER * (rand::random::<f32>() - rand::random::<f32>());
+            let x_displace = JITTER * (rng.random::<f32>() - rng.random::<f32>());
+            let y_displace = JITTER * (rng.random::<f32>() - rng.random::<f32>());
             points.push(Vec2::new(x + x_displace, y + y_displace));
         }
     }
@@ -223,53 +229,46 @@ fn extract_voronoi_regions(
     regions
 }
 
+/// Builds the fractal noise shared by the elevation and moisture maps.
+fn fractal_noise(seed: u64) -> FastNoise {
+    let mut noise = FastNoise::seeded(seed);
+    noise.set_noise_type(NoiseType::Simplex);
+    noise.set_fractal_type(FractalType::FBM);
+    noise.set_fractal_octaves(5);
+    noise.set_fractal_gain(0.5);
+    noise.set_fractal_lacunarity(2.0);
+    noise.set_frequency(1.0);
+    noise
+}
+
 fn assign_elevation_map(
-    regions: &Vec<VoronoiRegion>,
+    regions: &[VoronoiRegion],
     seed: u64,
     distance_fn: DistanceFn,
     reshape_fn: ReshapingFn,
 ) -> Vec<f32> {
-    let mut noise = FastNoise::seeded(seed);
-    let GRID_SIZE = 64.;
-    noise.set_noise_type(NoiseType::Simplex);
-    noise.set_fractal_type(FractalType::FBM);
-    noise.set_fractal_octaves(5);
-    noise.set_fractal_gain(0.5);
-    noise.set_fractal_lacunarity(0.5);
-    noise.set_frequency(2.0);
-    let mut elevation_map = vec![];
-    for (i, region) in regions.iter().enumerate() {
-        let nx = region.site().x / GRID_SIZE;
-        let ny = region.site().y / GRID_SIZE;
-
-        let n = noise.get_noise(nx, ny);
-        let elevation = 1. + n;
-        // let d = 2. * nx.abs().max(ny.abs());
-        let d = distance_fn.apply(nx, ny);
-        elevation_map.push((1. + elevation - 1.5 * reshape_fn.apply(d, elevation)) / 2.);
-    }
-    elevation_map
+    let noise = fractal_noise(seed);
+    regions
+        .iter()
+        .map(|region| {
+            let pos = region.site() / MAP_HALF_EXTENT;
+            let elevation = 1. + noise.get_noise(pos.x, pos.y);
+            let d = distance_fn.apply(pos.x, pos.y);
+            (1. + elevation - 1.5 * reshape_fn.apply(d, elevation)) / 2.
+        })
+        .collect()
 }
 
-fn assign_moisture_map(regions: &Vec<VoronoiRegion>, seed: u64) -> Vec<f32> {
-    let mut noise = FastNoise::seeded(seed);
-    let GRID_SIZE = 64.;
-    noise.set_noise_type(NoiseType::Simplex);
-    noise.set_fractal_type(FractalType::FBM);
-    noise.set_fractal_octaves(5);
-    noise.set_fractal_gain(0.5);
-    noise.set_fractal_lacunarity(0.5);
-    noise.set_frequency(2.0);
-    let mut moisture_map = vec![];
-    for (i, region) in regions.iter().enumerate() {
-        let nx = region.site().x / GRID_SIZE;
-        let ny = region.site().y / GRID_SIZE;
-
-        let n = noise.get_noise(nx, ny);
-        let m = (1. - n) / 2.;
-        moisture_map.push(m);
-    }
-    moisture_map
+fn assign_moisture_map(regions: &[VoronoiRegion], seed: u64) -> Vec<f32> {
+    // A distinct seed keeps moisture independent from elevation.
+    let noise = fractal_noise(seed.wrapping_add(1));
+    regions
+        .iter()
+        .map(|region| {
+            let pos = region.site() / MAP_HALF_EXTENT;
+            (1. - noise.get_noise(pos.x, pos.y)) / 2.
+        })
+        .collect()
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
@@ -436,4 +435,69 @@ impl ReshapingFn {
 
 pub fn bezier3(p0: f32, p1: f32, p2: f32, t: f32) -> f32 {
     p1 + (1.0 - t).powi(2) * (p0 - p1) + t.powi(2) * (p2 - p1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn regions(seed: u64) -> Vec<VoronoiRegion> {
+        generate_random_points(seed)
+            .into_iter()
+            .map(|site| VoronoiRegion::new(site, vec![]))
+            .collect()
+    }
+
+    fn mean(values: &[f32]) -> f32 {
+        values.iter().sum::<f32>() / values.len() as f32
+    }
+
+    fn correlation(a: &[f32], b: &[f32]) -> f32 {
+        let (mean_a, mean_b) = (mean(a), mean(b));
+        let (mut cov, mut var_a, mut var_b) = (0., 0., 0.);
+        for (x, y) in a.iter().zip(b) {
+            cov += (x - mean_a) * (y - mean_b);
+            var_a += (x - mean_a).powi(2);
+            var_b += (y - mean_b).powi(2);
+        }
+        cov / (var_a * var_b).sqrt()
+    }
+
+    #[test]
+    fn test_same_seed_gives_same_map() {
+        let generate = |seed| {
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let map = new_map(boundary, seed, DistanceFn::Diagonal, ReshapingFn::Flat);
+            let regions = map.get_regions().iter();
+            regions.map(|r| (r.site, r.color)).collect::<Vec<_>>()
+        };
+        assert!(generate(42) == generate(42));
+        assert!(generate(42) != generate(43));
+    }
+
+    #[test]
+    fn test_moisture_is_not_derived_from_elevation() {
+        // `Input` ignores the distance, leaving elevation as a function of noise only.
+        for seed in 1..=10 {
+            let regions = regions(seed);
+            let elevation =
+                assign_elevation_map(&regions, seed, DistanceFn::Diagonal, ReshapingFn::Input);
+            let moisture = assign_moisture_map(&regions, seed);
+            let r = correlation(&elevation, &moisture);
+            assert!(r.abs() < 0.8, "seed {seed}: correlation {r}");
+        }
+    }
+
+    #[test]
+    fn test_flat_reshaping_lowers_the_edges() {
+        let regions = regions(42);
+        let elevation = assign_elevation_map(&regions, 42, DistanceFn::Diagonal, ReshapingFn::Flat);
+        let mean_where = |keep: fn(f32) -> bool| {
+            let kept = regions.iter().zip(&elevation);
+            let kept = kept.filter(|(r, _)| keep(r.site().x.abs().max(r.site().y.abs())));
+            mean(&kept.map(|(_, e)| *e).collect::<Vec<_>>())
+        };
+        // The falloff alone accounts for 0.75 between the center and the border.
+        assert!(mean_where(|d| d < 8.) - mean_where(|d| d > 28.) > 0.4);
+    }
 }
