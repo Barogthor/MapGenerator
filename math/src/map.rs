@@ -190,7 +190,7 @@ fn relax_sites(triangulation: CsTriangulation) -> Vec<Vec2> {
 /// Builds the fractal noise shared by the elevation and moisture maps.
 fn fractal_noise(seed: u64) -> FastNoise {
     let mut noise = FastNoise::seeded(seed);
-    noise.set_noise_type(NoiseType::Simplex);
+    noise.set_noise_type(NoiseType::SimplexFractal);
     noise.set_fractal_type(FractalType::FBM);
     noise.set_fractal_octaves(5);
     noise.set_fractal_gain(0.5);
@@ -450,6 +450,19 @@ mod tests {
             let moisture = assign_moisture_map(&regions, seed);
             let r = correlation(&elevation, &moisture);
             assert!(r.abs() < 0.8, "seed {seed}: correlation {r}");
+        }
+    }
+
+    #[test]
+    fn every_octave_shapes_the_noise() {
+        let sample = |octaves| {
+            let mut noise = fractal_noise(42);
+            noise.set_fractal_octaves(octaves);
+            let at = |i: i32| noise.get_noise(i as f32 / 50., 0.3);
+            (-50..=50).map(at).collect::<Vec<_>>()
+        };
+        for octaves in 1..5 {
+            assert!(sample(octaves) != sample(octaves + 1), "octave {octaves}");
         }
     }
 
