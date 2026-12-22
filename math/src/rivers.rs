@@ -27,9 +27,10 @@ pub fn assign_rivers(graph: &mut MapGraph, seed: u64, count: usize) {
 }
 
 /// Sets `downhill` with a priority flood: starting from the ocean, the lowest
-/// corner reached so far always spreads first. Each corner then drains into its
-/// lowest neighbor, except in a pit, which is left by its lowest pass. Ghost
-/// cells are never crossed.
+/// corner reached so far always spreads first. Each corner then drains into the
+/// neighbor that reached it first: the lowest one, unless that one lies in a pit
+/// flooded later. A pit is left by its lowest pass, so a river may climb out of
+/// it. Ghost cells are never crossed.
 fn flood_from_ocean(graph: &mut MapGraph) {
     for corner in &mut graph.corners {
         corner.downhill = None;
