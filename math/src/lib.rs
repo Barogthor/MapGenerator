@@ -4,6 +4,7 @@ pub use rand;
 pub use spade;
 pub mod color;
 pub mod delaunay;
+pub mod graph;
 pub mod map;
 pub mod voronoi;
 

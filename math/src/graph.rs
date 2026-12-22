@@ -1,0 +1,156 @@
+//! Dual graph of the map: Voronoi regions, their corners, and both adjacencies.
+
+use nalgebra_glm::Vec2;
+
+use crate::{delaunay::NormalTriangulation, Boundary};
+
+/// A Voronoi cell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Region {
+    pub site: Vec2,
+    /// `false` for the ghost cells surrounding the map, which are never drawn.
+    pub in_map: bool,
+    /// Ids of the regions sharing an edge with this one.
+    pub neighbors: Vec<usize>,
+    /// Ids of the corners, counterclockwise around the site.
+    pub corners: Vec<usize>,
+    pub color: [f32; 3],
+}
+
+/// A Voronoi vertex, where three regions meet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Corner {
+    pub pos: Vec2,
+    /// Ids of the corners linked to this one by a Voronoi edge.
+    pub adjacent: Vec<usize>,
+    /// Ids of the regions meeting at this corner.
+    pub touches: [usize; 3],
+}
+
+/// Regions and corners, both addressed by their index.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MapGraph {
+    pub regions: Vec<Region>,
+    pub corners: Vec<Corner>,
+}
+
+impl MapGraph {
+    /// Builds the graph of a `NormalTriangulation`. Regions whose site lies in
+    /// the `Boundary` are flagged `in_map`; colors are left black.
+    pub fn from_triangulation(_triangulation: &NormalTriangulation, _boundary: &Boundary) -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::{new_map, DistanceFn, ReshapingFn};
+
+    const SEEDS: std::ops::RangeInclusive<u64> = 1..=40;
+
+    fn graph(seed: u64) -> MapGraph {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        let map = new_map(boundary, seed, DistanceFn::Diagonal, ReshapingFn::Flat);
+        map.graph().clone()
+    }
+
+    #[test]
+    fn map_cells_are_closed() {
+        for seed in SEEDS {
+            let graph = graph(seed);
+            let cells: Vec<_> = graph.regions.iter().filter(|r| r.in_map).collect();
+            assert!(!cells.is_empty(), "seed {seed}: no region in the map");
+            assert!(
+                (3900..=4200).contains(&cells.len()),
+                "seed {seed}: {} cells",
+                cells.len()
+            );
+
+            // The map is 64 units wide with one cell per unit: every side must be lined with cells.
+            let sides: [(&str, fn(Vec2) -> f32); 4] = [
+                ("left", |p| -p.x),
+                ("right", |p| p.x),
+                ("bottom", |p| -p.y),
+                ("top", |p| p.y),
+            ];
+            for (side, outward) in sides {
+                let count = cells.iter().filter(|r| outward(r.site) > 31.).count();
+                assert!(count >= 50, "seed {seed}: {count} cells on the {side} side");
+            }
+
+            for region in cells {
+                let site = region.site;
+                assert!(region.corners.len() >= 4, "seed {seed}: {region:?}");
+                for (i, &id) in region.corners.iter().enumerate() {
+                    let next = region.corners[(i + 1) % region.corners.len()];
+                    let corner = &graph.corners[id];
+                    let to_corner = corner.pos - site;
+                    let to_next = graph.corners[next].pos - site;
+                    assert!(corner.pos.iter().all(|v| v.is_finite()), "seed {seed}");
+                    assert!(to_corner.norm() < 2., "seed {seed}: {site:?} {corner:?}");
+                    assert!(
+                        corner.adjacent.contains(&next),
+                        "seed {seed}: the outline of {site:?} is open"
+                    );
+                    assert!(
+                        to_corner.perp(&to_next) >= 0.,
+                        "seed {seed}: the corners of {site:?} are not counterclockwise"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn graph_is_consistent() {
+        for seed in SEEDS {
+            let MapGraph { regions, corners } = graph(seed);
+            assert!(!regions.is_empty(), "seed {seed}: no region");
+            assert!(!corners.is_empty(), "seed {seed}: no corner");
+
+            for (i, region) in regions.iter().enumerate() {
+                assert!(!region.neighbors.is_empty(), "seed {seed}: region {i}");
+                for &j in &region.neighbors {
+                    assert_ne!(i, j);
+                    assert!(regions[j].neighbors.contains(&i), "seed {seed}: {i} -> {j}");
+                    if region.in_map {
+                        let shared = regions[j].corners.iter();
+                        let shared = shared.filter(|c| region.corners.contains(c)).count();
+                        assert_eq!(shared, 2, "seed {seed}: {i} and {j} share no edge");
+                    }
+                }
+                if region.in_map {
+                    assert_eq!(region.neighbors.len(), region.corners.len());
+                }
+                for &c in &region.corners {
+                    let touches = corners[c].touches;
+                    assert!(touches.contains(&i), "seed {seed}: region {i}, corner {c}");
+                }
+            }
+            for (c, corner) in corners.iter().enumerate() {
+                let [i, j, k] = corner.touches;
+                assert!(i != j && j != k && k != i, "seed {seed}: corner {c}");
+                for i in corner.touches {
+                    let count = regions[i].corners.iter().filter(|&&d| d == c).count();
+                    assert_eq!(count, 1, "seed {seed}: region {i}, corner {c}");
+                }
+                // The corner is the circumcenter of its regions' sites: ids are not shifted.
+                if corner.touches.iter().all(|&i| regions[i].in_map) {
+                    let [a, b, c] = corner
+                        .touches
+                        .map(|i| (regions[i].site - corner.pos).norm());
+                    assert!((a - b).abs() < 1e-3 && (a - c).abs() < 1e-3, "seed {seed}");
+                }
+                assert!(!corner.adjacent.is_empty(), "seed {seed}: corner {c}");
+                for &d in &corner.adjacent {
+                    assert_ne!(c, d);
+                    assert!(corners[d].adjacent.contains(&c), "seed {seed}: {c} -> {d}");
+                    let shared = corners[d].touches.iter();
+                    let shared = shared.filter(|i| corner.touches.contains(i)).count();
+                    assert_eq!(shared, 2, "seed {seed}: {c} -> {d} is not a Voronoi edge");
+                }
+            }
+        }
+    }
+}

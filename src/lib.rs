@@ -5,6 +5,7 @@ use math::color::PresetColors;
 use math::map::{DistanceFn, ReshapingFn};
 use std::collections::HashMap;
 
+pub mod mesh;
 pub mod pipeline;
 pub mod tick;
 

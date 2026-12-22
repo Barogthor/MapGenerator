@@ -6,6 +6,7 @@ use crate::voronoi::VoronoiCorner;
 use crate::{
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
+    graph::MapGraph,
     voronoi::{VoronoiRegion, VoronoiVertex},
     Boundary,
 };
@@ -24,8 +25,14 @@ pub struct Map {
     triangulation: CsTriangulation,
     boundary: Boundary,
     regions: Vec<MapRegion>,
+    graph: MapGraph,
 }
 impl Map {
+    /// Returns the `MapGraph` linking the regions and corners of the map.
+    pub fn graph(&self) -> &MapGraph {
+        &self.graph
+    }
+
     pub fn get_regions(&self) -> &Vec<MapRegion> {
         &self.regions
     }
@@ -54,6 +61,7 @@ pub fn new_map(
     let points = generate_random_points(seed);
     let triangulation = init_triangulation_points(points).unwrap();
     let triangulation = init_triangulation_points(relax_sites(triangulation)).unwrap();
+    let graph = MapGraph::from_triangulation(&triangulation, &boundary);
     let mut regions = extract_voronoi_regions(&triangulation, &boundary);
 
     let elevation_map = assign_elevation_map(&regions, seed, distance_fn, reshape_fn);
@@ -73,6 +81,7 @@ pub fn new_map(
         triangulation,
         boundary,
         regions: map_regions,
+        graph,
     }
 }
 
