@@ -1,4 +1,4 @@
-//! Generation of a map: sites, graph, then elevation, water and colors.
+//! Generation of a map: sites, graph, then elevation, water, rivers and colors.
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -7,6 +7,7 @@ use crate::{
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
     graph::{MapGraph, Region},
+    rivers::assign_rivers,
     water::assign_water,
     Boundary,
 };
@@ -32,6 +33,8 @@ pub struct MapSettings {
     pub reshape_fn: ReshapingFn,
     /// Elevation under which a corner is below water, usually in `[0, 1]`.
     pub sea_level: f32,
+    /// Number of river sources, fewer when the highlands are too small.
+    pub river_count: usize,
 }
 
 impl Default for MapSettings {
@@ -41,11 +44,13 @@ impl Default for MapSettings {
             distance_fn: DistanceFn::Diagonal,
             reshape_fn: ReshapingFn::Linear,
             sea_level: 0.5,
+            river_count: 10,
         }
     }
 }
 
-const LAKE_COLOR: RGB = RGB {
+/// Color of the lakes and rivers.
+pub const FRESH_WATER_COLOR: RGB = RGB {
     r: 0.35,
     g: 0.65,
     b: 0.85,
@@ -92,6 +97,7 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
 
     assign_elevation(&mut graph, &settings);
     assign_water(&mut graph, settings.sea_level);
+    assign_rivers(&mut graph, settings.seed, settings.river_count);
     let moisture = assign_moisture_map(&graph.regions, settings.seed);
     for (region, moisture) in graph.regions.iter_mut().zip(moisture) {
         region.color = region_color(region, moisture, settings.sea_level).into();
@@ -286,7 +292,7 @@ fn region_color(region: &Region, moisture: f32, sea_level: f32) -> RGB {
         let shade = ratio(region.elevation, sea_level) / 255.;
         RGB::new_f32(48. * shade, 64. * shade, 127. * shade)
     } else if region.water {
-        LAKE_COLOR
+        FRESH_WATER_COLOR
     } else if region.coast {
         COAST_COLOR
     } else {

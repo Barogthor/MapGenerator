@@ -43,6 +43,11 @@ pub struct Corner {
     /// Ids of the regions meeting at this corner.
     pub touches: [usize; 3],
     pub elevation: f32,
+    /// Next corner on the way to the ocean. `None` for the corners of the ocean
+    /// itself, and for those it cannot be reached from.
+    pub downhill: Option<usize>,
+    /// Number of rivers flowing through this corner.
+    pub river_flow: u32,
 }
 
 /// Regions and corners, both addressed by their index.
@@ -55,7 +60,7 @@ pub struct MapGraph {
 impl MapGraph {
     /// Builds the graph of a `NormalTriangulation`. Regions whose site lies in
     /// the `Boundary` are flagged `in_map`; the fields filled by the later passes
-    /// (elevation, water, color) keep their default value.
+    /// (elevation, water, rivers, color) keep their default value.
     pub fn from_triangulation(triangulation: &NormalTriangulation, boundary: &Boundary) -> Self {
         let regions = triangulation.vertices().map(|vertex| {
             let site = vertex.data().position;

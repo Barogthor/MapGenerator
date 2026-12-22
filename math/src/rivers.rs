@@ -1,0 +1,359 @@
+//! River pass: routes every corner to the ocean, then lets rivers flow from the highlands.
+
+use crate::graph::MapGraph;
+
+/// Sets the `downhill` and `river_flow` of every corner of a `MapGraph` whose
+/// water is assigned.
+pub fn assign_rivers(graph: &mut MapGraph, _seed: u64, _count: usize) {
+    // Skeleton: plain descent, and a source forced on the highest corner.
+    let elevation = |c: usize| graph.corners[c].elevation;
+    let higher = |a: &usize, b: &usize| elevation(*a).total_cmp(&elevation(*b));
+    let downhill: Vec<_> = (0..graph.corners.len())
+        .map(|c| {
+            let lowest = graph.corners[c].adjacent.iter().copied().min_by(higher);
+            lowest.filter(|&d| elevation(d) < elevation(c))
+        })
+        .collect();
+    let source = (0..graph.corners.len()).max_by(higher);
+    for (c, corner) in graph.corners.iter_mut().enumerate() {
+        corner.downhill = downhill[c];
+        corner.river_flow = u32::from(source == Some(c));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{Corner, Region};
+    use crate::map::{assign_elevation, new_map, DistanceFn, MapSettings, ReshapingFn};
+    use crate::water::assign_water;
+    use crate::Boundary;
+    use nalgebra_glm::Vec2;
+
+    const SEEDS: std::ops::RangeInclusive<u64> = 1..=20;
+
+    /// Regions of the graphs made by `network`.
+    const LAND: usize = 0;
+    const OCEAN: usize = 1;
+    const GHOST: usize = 2;
+    const LAKE: usize = 3;
+
+    fn graph(settings: MapSettings) -> MapGraph {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        new_map(boundary, settings).graph().clone()
+    }
+
+    fn seeded(seed: u64) -> MapSettings {
+        MapSettings {
+            seed,
+            ..MapSettings::default()
+        }
+    }
+
+    /// Corners given by their elevation and one of the regions they touch, the
+    /// two others being land, linked by `edges`.
+    fn network(corners: &[(f32, usize)], edges: &[[usize; 2]]) -> MapGraph {
+        let region = |in_map, water, ocean| Region {
+            in_map,
+            water,
+            ocean,
+            ..Region::default()
+        };
+        let mut graph = MapGraph {
+            regions: vec![
+                region(true, false, false),
+                region(true, true, true),
+                region(false, false, false),
+                region(true, true, false),
+            ],
+            corners: vec![],
+        };
+        graph
+            .corners
+            .extend(corners.iter().map(|&(elevation, region)| Corner {
+                elevation,
+                touches: [LAND, region, LAND],
+                ..Corner::default()
+            }));
+        for &[a, b] in edges {
+            graph.corners[a].adjacent.push(b);
+            graph.corners[b].adjacent.push(a);
+        }
+        graph
+    }
+
+    fn touches(graph: &MapGraph, corner: usize, predicate: fn(&Region) -> bool) -> bool {
+        let touched = graph.corners[corner].touches;
+        touched.iter().any(|&i| predicate(&graph.regions[i]))
+    }
+
+    fn downhill(graph: &MapGraph) -> Vec<Option<usize>> {
+        graph.corners.iter().map(|c| c.downhill).collect()
+    }
+
+    fn flows(graph: &MapGraph) -> Vec<u32> {
+        graph.corners.iter().map(|c| c.river_flow).collect()
+    }
+
+    /// Number of rivers starting at each corner: its flow minus what it receives.
+    fn springs(graph: &MapGraph) -> Vec<i64> {
+        let mut springs: Vec<_> = flows(graph).into_iter().map(i64::from).collect();
+        for corner in &graph.corners {
+            if let Some(next) = corner.downhill {
+                springs[next] -= i64::from(corner.river_flow);
+            }
+        }
+        springs
+    }
+
+    #[test]
+    fn rivers_reach_the_ocean() {
+        let mut climbs = 0;
+        for seed in SEEDS {
+            let mut graph = graph(seeded(seed));
+            // The last two raise ghost corners far beyond the map.
+            for (distance_fn, reshape_fn) in [
+                (DistanceFn::Diagonal, ReshapingFn::Linear),
+                (DistanceFn::Diagonal, ReshapingFn::Input),
+                (DistanceFn::TrigProduct, ReshapingFn::Linear),
+                (DistanceFn::SquareBump, ReshapingFn::Linear),
+            ] {
+                let settings = MapSettings {
+                    distance_fn,
+                    reshape_fn,
+                    ..seeded(seed)
+                };
+                assign_elevation(&mut graph, &settings);
+                assign_water(&mut graph, settings.sea_level);
+                assign_rivers(&mut graph, seed, settings.river_count);
+
+                let map = format!("seed {seed}, {distance_fn:?}, {reshape_fn:?}");
+                let mut arrived = 0;
+                for start in 0..graph.corners.len() {
+                    if graph.corners[start].river_flow == 0 {
+                        continue;
+                    }
+                    let mut at = start;
+                    let mut steps = 0;
+                    while let Some(next) = graph.corners[at].downhill {
+                        let corner = &graph.corners[at];
+                        assert!(corner.adjacent.contains(&next), "{map}: {at} -> {next}");
+                        assert!(
+                            graph.corners[next].river_flow > 0,
+                            "{map}: dries up at {next}"
+                        );
+                        assert!(
+                            !touches(&graph, at, |r| r.ocean),
+                            "{map}: goes on at sea from {at}"
+                        );
+                        climbs += usize::from(graph.corners[next].elevation > corner.elevation);
+                        at = next;
+                        steps += 1;
+                        assert!(steps < graph.corners.len(), "{map}: cycle from {start}");
+                    }
+                    assert!(
+                        touches(&graph, at, |r| r.ocean),
+                        "{map}: the river of {start} is stuck at {at}"
+                    );
+                    assert!(
+                        !touches(&graph, start, |r| !r.in_map),
+                        "{map}: river among the ghosts at {start}"
+                    );
+                    if start == at {
+                        arrived += graph.corners[at].river_flow;
+                    }
+                }
+                assert_eq!(arrived, 10, "{map}: rivers reaching the ocean");
+            }
+        }
+        assert!(climbs > 0, "no river met a pit: nothing was checked");
+    }
+
+    #[test]
+    fn a_river_leaves_a_pit_by_its_lowest_pass() {
+        // 0 sea, 1 low pass, 2 pit, 3 summit, 4 high pass, 5 sea, 6 deeper dead end.
+        let mut graph = network(
+            &[
+                (0.2, OCEAN),
+                (0.6, LAND),
+                (0.3, LAND),
+                (0.9, LAND),
+                (0.7, LAND),
+                (0.1, OCEAN),
+                (0.25, LAND),
+            ],
+            &[[0, 1], [1, 2], [2, 3], [2, 4], [4, 5], [2, 6]],
+        );
+        assign_rivers(&mut graph, 1, 10);
+        let expected = [None, Some(0), Some(1), Some(2), Some(5), None, Some(2)];
+        assert_eq!(downhill(&graph), expected);
+    }
+
+    #[test]
+    fn a_river_follows_the_steepest_slope() {
+        // From the summit 3, corner 2 is lower than corner 1.
+        let mut graph = network(
+            &[(0.1, OCEAN), (0.6, LAND), (0.4, LAND), (0.9, LAND)],
+            &[[0, 1], [0, 2], [1, 3], [2, 3]],
+        );
+        assign_rivers(&mut graph, 1, 10);
+        assert_eq!(downhill(&graph), [None, Some(0), Some(0), Some(2)]);
+        assert_eq!(flows(&graph), [1, 0, 1, 1]);
+    }
+
+    #[test]
+    fn rivers_avoid_the_ghost_cells() {
+        // The ghost 1 is the shortest way to the sea, and the ghost 4 the highest corner.
+        let mut graph = network(
+            &[
+                (0.1, OCEAN),
+                (0.2, GHOST),
+                (0.6, LAND),
+                (0.8, LAND),
+                (0.9, GHOST),
+            ],
+            &[[0, 1], [1, 3], [0, 2], [2, 3], [3, 4]],
+        );
+        assign_rivers(&mut graph, 1, 10);
+        assert_eq!(downhill(&graph), [None, None, Some(0), Some(2), None]);
+        assert_eq!(flows(&graph), [1, 0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn flow_grows_downstream() {
+        // Two summits, 3 and 4, meeting at 2: every candidate is a source.
+        let mut graph = network(
+            &[
+                (0.1, OCEAN),
+                (0.3, LAND),
+                (0.4, LAND),
+                (0.8, LAND),
+                (0.9, LAND),
+            ],
+            &[[0, 1], [1, 2], [2, 3], [2, 4]],
+        );
+        assign_rivers(&mut graph, 1, 10);
+        assert_eq!(flows(&graph), [2, 2, 2, 1, 1]);
+
+        let mut confluences = 0;
+        for seed in SEEDS {
+            let graph = self::graph(seeded(seed));
+            let mut tributaries = vec![0; graph.corners.len()];
+            for corner in graph.corners.iter().filter(|c| c.river_flow > 0) {
+                if let Some(next) = corner.downhill {
+                    assert!(
+                        graph.corners[next].river_flow >= corner.river_flow,
+                        "seed {seed}"
+                    );
+                    tributaries[next] += 1;
+                }
+            }
+            confluences += tributaries.iter().filter(|&&n| n > 1).count();
+            // Flow only comes from upstream and from the ten sources.
+            let springs = springs(&graph);
+            assert!(
+                springs.iter().all(|s| [0, 1].contains(s)),
+                "seed {seed}: flow lost or invented"
+            );
+            assert_eq!(springs.iter().sum::<i64>(), 10, "seed {seed}");
+        }
+        assert!(confluences > 0, "no confluence: nothing was checked");
+    }
+
+    #[test]
+    fn no_ocean_means_no_river() {
+        // Without ocean, without land, then without any river wanted.
+        for (sea_level, river_count) in [(0., 10), (1., 10), (0.5, 0)] {
+            let graph = graph(MapSettings {
+                sea_level,
+                river_count,
+                ..seeded(1)
+            });
+            let context = format!("sea level {sea_level}, {river_count} rivers");
+            let ocean = graph.regions.iter().filter(|r| r.ocean).count();
+            assert_eq!(ocean > 0, sea_level > 0., "{context}");
+            assert!(graph.corners.iter().all(|c| c.river_flow == 0), "{context}");
+        }
+
+        // Inland water is not a destination.
+        let mut graph = network(&[(0.1, LAKE), (0.5, LAND), (0.9, LAND)], &[[0, 1], [1, 2]]);
+        assign_rivers(&mut graph, 1, 10);
+        assert_eq!(downhill(&graph), [None; 3]);
+        assert_eq!(flows(&graph), [0; 3]);
+
+        // Nor is an ocean out of reach.
+        let mut graph = network(&[(0.1, OCEAN), (0.5, LAND), (0.9, LAND)], &[[1, 2]]);
+        assign_rivers(&mut graph, 1, 10);
+        assert_eq!(flows(&graph), [0; 3]);
+
+        assign_rivers(&mut MapGraph::default(), 1, 10);
+        assert_eq!(MapSettings::default().river_count, 10);
+    }
+
+    #[test]
+    fn sources_are_dry_highlands() {
+        for seed in SEEDS {
+            let graph = graph(seeded(seed));
+            let dry = |c: usize| !touches(&graph, c, |r| r.water || !r.in_map);
+            let mut land: Vec<_> = (0..graph.corners.len())
+                .filter(|&c| dry(c) && graph.corners[c].downhill.is_some())
+                .map(|c| graph.corners[c].elevation)
+                .collect();
+            land.sort_by(f32::total_cmp);
+            // The highest third, rounded up.
+            let lowest = land[land.len() - land.len().div_ceil(3)];
+            let springs = springs(&graph);
+            let sources: Vec<_> = (0..springs.len()).filter(|&c| springs[c] > 0).collect();
+            assert_eq!(sources.len(), 10, "seed {seed}");
+            for c in sources {
+                assert!(dry(c), "seed {seed}: wet source");
+                let elevation = graph.corners[c].elevation;
+                assert!(elevation >= lowest, "seed {seed}: source at {elevation}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_seed_chooses_the_sources() {
+        let mut graph = graph(seeded(1));
+        let mut flows_of = |seed, count| {
+            assign_rivers(&mut graph, seed, count);
+            flows(&graph)
+        };
+        let ten = flows_of(1, 10);
+        assert_eq!(ten, flows_of(1, 10));
+        assert_ne!(ten, flows_of(2, 10));
+    }
+
+    #[test]
+    fn more_rivers_keep_the_terrain_and_the_first_rivers() {
+        let [few, many] = [3, 10].map(|river_count| {
+            graph(MapSettings {
+                river_count,
+                ..seeded(1)
+            })
+        });
+        assert_eq!(few.regions, many.regions);
+        for (few, many) in few.corners.iter().zip(&many.corners) {
+            assert_eq!(few.elevation, many.elevation);
+            assert!(few.river_flow <= many.river_flow);
+        }
+        let (few, many) = (springs(&few), springs(&many));
+        assert!(few.iter().zip(&many).all(|(few, many)| few <= many));
+        let count = |springs: &[i64]| springs.iter().sum::<i64>();
+        assert_eq!((count(&few), count(&many)), (3, 10));
+    }
+
+    #[test]
+    fn new_rivers_replace_the_previous_ones() {
+        let mut graph = network(&[(0.1, OCEAN), (0.5, LAND), (0.9, LAND)], &[[0, 1], [1, 2]]);
+        assign_rivers(&mut graph, 1, 10);
+        assign_rivers(&mut graph, 1, 10);
+        assert_eq!(flows(&graph), [1; 3]);
+
+        graph.regions[OCEAN].ocean = false;
+        assign_rivers(&mut graph, 1, 10);
+        assert_eq!(flows(&graph), [0; 3]);
+        assert_eq!(downhill(&graph), [None; 3]);
+    }
+}
