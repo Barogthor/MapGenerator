@@ -2,7 +2,13 @@
 
 use nalgebra_glm::Vec2;
 
-use crate::{delaunay::NormalTriangulation, Boundary};
+use spade::handles::{FaceHandle, InnerTag};
+use spade::Triangulation;
+
+use crate::delaunay::{
+    DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
+};
+use crate::Boundary;
 
 /// A Voronoi cell.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,9 +43,47 @@ pub struct MapGraph {
 impl MapGraph {
     /// Builds the graph of a `NormalTriangulation`. Regions whose site lies in
     /// the `Boundary` are flagged `in_map`; colors are left black.
-    pub fn from_triangulation(_triangulation: &NormalTriangulation, _boundary: &Boundary) -> Self {
-        Self::default()
+    pub fn from_triangulation(triangulation: &NormalTriangulation, boundary: &Boundary) -> Self {
+        let regions = triangulation.vertices().map(|vertex| {
+            let site = vertex.data().position;
+            Region {
+                site,
+                in_map: boundary.point_inside(site),
+                neighbors: vertex.out_edges().map(|e| e.to().index()).collect(),
+                corners: vertex
+                    .out_edges()
+                    .filter_map(|e| e.face().as_inner())
+                    .map(corner_id)
+                    .collect(),
+                color: [0.; 3],
+            }
+        });
+        let corners = triangulation.inner_faces().map(|face| {
+            let center = face.circumcenter();
+            Corner {
+                pos: Vec2::new(center.x, center.y),
+                adjacent: face
+                    .adjacent_edges()
+                    .into_iter()
+                    .filter_map(|e| e.rev().face().as_inner())
+                    .map(corner_id)
+                    .collect(),
+                touches: face.vertices().map(|v| v.index()),
+            }
+        });
+        Self {
+            regions: regions.collect(),
+            corners: corners.collect(),
+        }
     }
+}
+
+type InnerFace<'a> =
+    FaceHandle<'a, InnerTag, VertexType, DirectedEdgeType, UndirectedEdgeType, FaceType>;
+
+/// Id of the corner dual to a face: spade reserves face 0 for the outside.
+fn corner_id(face: InnerFace) -> usize {
+    face.index() - 1
 }
 
 #[cfg(test)]

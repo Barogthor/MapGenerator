@@ -13,9 +13,9 @@ use glium::{glutin, winit, Surface};
 use math::color::PresetColors;
 use math::glm::{vec3, Vec2};
 use math::map::{new_map, Map};
-use math::voronoi::VoronoiVertex::{self, Inner, Outer};
 use math::{float_eq, Boundary, CameraSystem, Ortho, RawMat4, Transform, TransformBuilder};
 use ui::{Binding, Gesture, Input};
+use MapGenerator::mesh::{region_outlines, region_sites, region_triangles};
 use MapGenerator::pipeline::{RegionPipeline, SitePipeline, WirePipeline};
 use MapGenerator::tick::{
     TickSystem, TICK_DRAW_ID, TICK_FRAME_ID, TICK_RENDER_EGUI_ID, TICK_RENDER_ID,
@@ -25,34 +25,13 @@ use MapGenerator::{draw_params, show_window, State, UniformStorage, VertexColor}
 const WIDTH: f32 = 1920f32;
 const HEIGHT: f32 = 1080f32;
 
-fn extract_region_mesh(map: &Map) -> Vec<VertexColor> {
-    let mut meshes_vertices = vec![];
-    for region in map.get_regions() {
-        let site = region.site;
-        let region_vertices = &region.vertices;
-        for (i, vertice) in region_vertices.iter().enumerate() {
-            let v2_index = (i + 1) % (region_vertices.len() - 1);
-            let v1 = match vertice {
-                VoronoiVertex::Inner(pt) | VoronoiVertex::Outer(_, pt) => *pt,
-            };
-            let v2 = match region_vertices[v2_index] {
-                VoronoiVertex::Inner(pt) | VoronoiVertex::Outer(_, pt) => *pt,
-            };
-            meshes_vertices.push(VertexColor::new(site.x, site.y, 0.0, region.color));
-            meshes_vertices.push(VertexColor::new(v1.x, v1.y, 0.0, region.color));
-            meshes_vertices.push(VertexColor::new(v2.x, v2.y, 0.0, region.color));
-        }
-    }
-    meshes_vertices
-}
-
 fn main() {
     let zoom_factor = 0.0;
     let state = State::default();
     let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
     let map = new_map(boundary, state.seed, state.distance_fn, state.reshape_fn);
     let (voronoi_sites, voronoi_wires) = setup_wires_and_sites_vertexes(&map);
-    let region_vertexes = extract_region_mesh(&map);
+    let region_vertexes = region_triangles(map.graph());
     let camera_speed = 50.0f32;
     let draw_params = draw_params();
     let mut tick_system = TickSystem::default();
@@ -309,7 +288,7 @@ impl ApplicationHandler for App {
                 self.context.ui_state.distance_fn,
                 self.context.ui_state.reshape_fn,
             );
-            let regions_vertexes = extract_region_mesh(&self.context.map);
+            let regions_vertexes = region_triangles(self.context.map.graph());
             let (sites_vertexes, wires_vertexes) =
                 setup_wires_and_sites_vertexes(&self.context.map);
             self.context
@@ -357,7 +336,7 @@ impl ApplicationHandler for App {
 
 fn setup_wires_and_sites_vertexes(map: &Map) -> (Vec<VertexColor>, Vec<VertexColor>) {
     let mut voronoi_wires = vec![];
-    let mut voronoi_sites = vec![];
+    let voronoi_sites = region_sites(map.graph());
     let boundary = map.get_boundary();
     voronoi_wires.push(VertexColor::new(
         boundary.top_left().x,
@@ -407,22 +386,6 @@ fn setup_wires_and_sites_vertexes(map: &Map) -> (Vec<VertexColor>, Vec<VertexCol
         1.0,
         PresetColors::TEAL.into(),
     ));
-    for region in map.get_regions() {
-        let site = region.site;
-        voronoi_sites.push(VertexColor::new(
-            site.x,
-            site.y,
-            1.0,
-            PresetColors::RED.into(),
-        ));
-        for vertex in &region.vertices {
-            match vertex {
-                Inner(pt) | Outer(_, pt) => {
-                    let v = VertexColor::new(pt.x, pt.y, 1.0, PresetColors::BLACK.into());
-                    voronoi_wires.push(v);
-                }
-            }
-        }
-    }
+    voronoi_wires.extend(region_outlines(map.graph()));
     (voronoi_sites, voronoi_wires)
 }

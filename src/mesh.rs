@@ -1,6 +1,8 @@
 //! Conversion of the map graph into vertices, independent of any window.
 
-use math::graph::MapGraph;
+use math::color::PresetColors;
+use math::glm::Vec2;
+use math::graph::{MapGraph, Region};
 
 use crate::VertexColor;
 
@@ -8,14 +10,9 @@ use crate::VertexColor;
 /// triangles, one per edge of the cell. Ghost regions are skipped.
 pub fn region_triangles(graph: &MapGraph) -> Vec<VertexColor> {
     let mut vertices = vec![];
-    for region in &graph.regions {
-        for (i, &corner) in region.corners.iter().enumerate() {
-            let next = region.corners[(i + 1) % (region.corners.len() - 1)];
-            for pos in [
-                region.site,
-                graph.corners[corner].pos,
-                graph.corners[next].pos,
-            ] {
+    for region in map_regions(graph) {
+        for [from, to] in edges(graph, region) {
+            for pos in [region.site, from, to] {
                 vertices.push(VertexColor::new(pos.x, pos.y, 0.0, region.color));
             }
         }
@@ -25,20 +22,37 @@ pub fn region_triangles(graph: &MapGraph) -> Vec<VertexColor> {
 
 /// Outlines every region of the map: a `Vec<VertexColor>` holding two vertices
 /// per cell edge, as expected by a `LinesList`. Ghost regions are skipped.
-pub fn region_outlines(_graph: &MapGraph) -> Vec<VertexColor> {
-    vec![]
+pub fn region_outlines(graph: &MapGraph) -> Vec<VertexColor> {
+    map_regions(graph)
+        .flat_map(|region| edges(graph, region))
+        .flatten()
+        .map(|pos| VertexColor::new(pos.x, pos.y, 1.0, PresetColors::BLACK.into()))
+        .collect()
 }
 
 /// Sites of the regions of the map, one `VertexColor` each. Ghost regions are skipped.
-pub fn region_sites(_graph: &MapGraph) -> Vec<VertexColor> {
-    vec![]
+pub fn region_sites(graph: &MapGraph) -> Vec<VertexColor> {
+    map_regions(graph)
+        .map(|region| region.site)
+        .map(|pos| VertexColor::new(pos.x, pos.y, 1.0, PresetColors::RED.into()))
+        .collect()
+}
+
+fn map_regions(graph: &MapGraph) -> impl Iterator<Item = &Region> {
+    graph.regions.iter().filter(|region| region.in_map)
+}
+
+/// Both ends of every edge of a region, counterclockwise.
+fn edges<'a>(graph: &'a MapGraph, region: &'a Region) -> impl Iterator<Item = [Vec2; 2]> + 'a {
+    let next = region.corners.iter().cycle().skip(1);
+    let ends = region.corners.iter().zip(next);
+    ends.map(|(&from, &to)| [graph.corners[from].pos, graph.corners[to].pos])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use math::glm::Vec2;
-    use math::graph::{Corner, Region};
+    use math::graph::Corner;
     use math::map::{new_map, DistanceFn, ReshapingFn};
     use math::Boundary;
 
