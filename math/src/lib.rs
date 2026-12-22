@@ -6,7 +6,6 @@ pub mod color;
 pub mod delaunay;
 pub mod graph;
 pub mod map;
-pub mod voronoi;
 
 pub type RawMat4 = [[f32; 4]; 4];
 #[inline]

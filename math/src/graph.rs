@@ -93,6 +93,9 @@ mod tests {
 
     const SEEDS: std::ops::RangeInclusive<u64> = 1..=40;
 
+    /// Coordinate of a position along the direction leaving the map by one side.
+    type Outward = fn(Vec2) -> f32;
+
     fn graph(seed: u64) -> MapGraph {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
         let map = new_map(boundary, seed, DistanceFn::Diagonal, ReshapingFn::Flat);
@@ -112,7 +115,7 @@ mod tests {
             );
 
             // The map is 64 units wide with one cell per unit: every side must be lined with cells.
-            let sides: [(&str, fn(Vec2) -> f32); 4] = [
+            let sides: [(&str, Outward); 4] = [
                 ("left", |p| -p.x),
                 ("right", |p| p.x),
                 ("bottom", |p| -p.y),
@@ -120,7 +123,7 @@ mod tests {
             ];
             for (side, outward) in sides {
                 let count = cells.iter().filter(|r| outward(r.site) > 31.).count();
-                assert!(count >= 50, "seed {seed}: {count} cells on the {side} side");
+                assert!(count >= 60, "seed {seed}: {count} cells on the {side} side");
             }
 
             for region in cells {

@@ -376,8 +376,13 @@ mod tests {
 
     #[test]
     fn test_same_seed_gives_same_map() {
-        assert!(generate(42) == generate(42));
-        assert!(generate(42) != generate(43));
+        let (map, other) = (generate(42), generate(43));
+        assert!(map == generate(42));
+        // Both the cells and their colors depend on the seed.
+        let sites = |graph: &MapGraph| graph.regions.iter().map(|r| r.site).collect::<Vec<_>>();
+        let colors = |graph: &MapGraph| graph.regions.iter().map(|r| r.color).collect::<Vec<_>>();
+        assert!(sites(&map) != sites(&other));
+        assert!(colors(&map) != colors(&other));
     }
 
     #[test]
