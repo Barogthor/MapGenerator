@@ -45,6 +45,17 @@ impl Default for MapSettings {
     }
 }
 
+const LAKE_COLOR: RGB = RGB {
+    r: 0.35,
+    g: 0.65,
+    b: 0.85,
+};
+const COAST_COLOR: RGB = RGB {
+    r: 0.96,
+    g: 0.88,
+    b: 0.62,
+};
+
 pub struct Map {
     boundary: Boundary,
     graph: MapGraph,
@@ -187,10 +198,10 @@ pub(crate) fn assign_elevation(graph: &mut MapGraph, settings: &MapSettings) {
     let noise = fractal_noise(settings.seed);
     for corner in &mut graph.corners {
         let pos = corner.pos / MAP_HALF_EXTENT;
-        let elevation = 1. + noise.get_noise(pos.x, pos.y);
-        // Ghost corners lie beyond the map, where the distance exceeds 1.
-        let d = settings.distance_fn.apply(pos.x, pos.y).min(1.);
-        corner.elevation = (1. + elevation - 1.5 * settings.reshape_fn.apply(d, elevation)) / 2.;
+        let noise = (1. + noise.get_noise(pos.x, pos.y)) / 2.;
+        // Ghost corners lie beyond the map, where the distance may exceed 1.
+        let closeness = (1. - settings.distance_fn.apply(pos.x, pos.y)).clamp(0., 1.);
+        corner.elevation = settings.reshape_fn.apply(closeness, noise);
     }
     for region in &mut graph.regions {
         let corners = region.corners.iter().map(|&c| graph.corners[c].elevation);
@@ -266,19 +277,20 @@ impl Biome {
     }
 }
 
-fn region_color(region: &Region, moisture: f32, _sea_level: f32) -> RGB {
-    get_biome_color(region.elevation, moisture)
-}
-
-fn get_biome_color(elevation: f32, moisture: f32) -> RGB {
-    // return Biome::from(elevation, moisture).to_color();
-    let elevation = (elevation - 0.5) * 2.;
-    if elevation < 0. {
-        let r = 48. + 48. * elevation;
-        let g = 64. + 64. * elevation;
-        let b = 127. + 127. * elevation;
-        RGB::new_f32(r / 255., g / 255., b / 255.)
+/// Color of a region: its water flags choose the palette, and its elevation
+/// relative to the sea level the shade.
+fn region_color(region: &Region, moisture: f32, sea_level: f32) -> RGB {
+    // Avoids 0 / 0 when the sea level is at either end of the elevation range.
+    let ratio = |a: f32, b: f32| (a / b.max(f32::EPSILON)).clamp(0., 1.);
+    if region.ocean {
+        let shade = ratio(region.elevation, sea_level) / 255.;
+        RGB::new_f32(48. * shade, 64. * shade, 127. * shade)
+    } else if region.water {
+        LAKE_COLOR
+    } else if region.coast {
+        COAST_COLOR
     } else {
+        let elevation = ratio(region.elevation - sea_level, 1. - sea_level);
         let moisture = moisture * (1. - elevation);
         let elevation = elevation.powi(4);
         let (r, g, b) = {
@@ -338,6 +350,9 @@ pub enum ReshapingFn {
     Archipelago,
 }
 impl ReshapingFn {
+    /// Final elevation of a point, both arguments being in `[0, 1]`: `d: f32` is
+    /// its closeness to the center of the map (1 at the center, 0 at the edge)
+    /// and `e: f32` its noise.
     pub fn apply(&self, d: f32, e: f32) -> f32 {
         match self {
             ReshapingFn::Input => e,

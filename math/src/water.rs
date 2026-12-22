@@ -1,13 +1,45 @@
 //! Water pass: splits the regions into ocean, lakes and land, then finds the coasts.
 
+use std::collections::VecDeque;
+
 use crate::graph::MapGraph;
 
-/// Flags the regions of a `MapGraph` whose corners have an elevation, for a sea level (`f32`).
-pub fn assign_water(graph: &mut MapGraph, _sea_level: f32) {
+/// Flags the `water`, `ocean` and `coast` regions of a `MapGraph` whose corners
+/// have an elevation. `sea_level: f32` is the elevation under which a corner is
+/// below water.
+pub fn assign_water(graph: &mut MapGraph, sea_level: f32) {
     for region in &mut graph.regions {
         let corners = region.corners.iter();
-        let below = corners.filter(|&&c| graph.corners[c].elevation < 0.5);
+        let below = corners.filter(|&&c| graph.corners[c].elevation < sea_level);
         region.water = 2 * below.count() > region.corners.len();
+    }
+    flood_ocean(graph);
+    for i in 0..graph.regions.len() {
+        let region = &graph.regions[i];
+        let by_the_sea = region.neighbors.iter().any(|&j| graph.regions[j].ocean);
+        graph.regions[i].coast = !region.water && by_the_sea;
+    }
+}
+
+/// Spreads the ocean through water, starting from everything outside the map:
+/// water on the border is ocean even next to a ghost cell above the sea.
+fn flood_ocean(graph: &mut MapGraph) {
+    let mut queue = VecDeque::new();
+    for (i, region) in graph.regions.iter_mut().enumerate() {
+        region.ocean = !region.in_map && region.water;
+        if !region.in_map {
+            queue.push_back(i);
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        for k in 0..graph.regions[i].neighbors.len() {
+            let j = graph.regions[i].neighbors[k];
+            let neighbor = &mut graph.regions[j];
+            if neighbor.water && !neighbor.ocean {
+                neighbor.ocean = true;
+                queue.push_back(j);
+            }
+        }
     }
 }
 
@@ -249,6 +281,25 @@ mod tests {
         graph.regions[0].corners = vec![0, 1, 4, 5];
         assign_water(&mut graph, 0.5);
         assert!(!graph.regions[0].water);
+    }
+
+    #[test]
+    fn a_corner_at_sea_level_is_not_below_it() {
+        let mut graph = row(&[(true, [0.3; 3]), (true, [0.29; 3])]);
+        assign_water(&mut graph, 0.3);
+        assert_eq!(flags(&graph, |r| r.water), [false, true]);
+    }
+
+    #[test]
+    fn a_new_sea_level_replaces_the_previous_flags() {
+        let mut graph = row(&[(false, [0.1; 3]), (true, [0.1; 3]), (true, [0.9; 3])]);
+        assign_water(&mut graph, 0.5);
+        assert_eq!(flags(&graph, |r| r.coast), [false, false, true]);
+        assign_water(&mut graph, 0.);
+        assert!(graph
+            .regions
+            .iter()
+            .all(|r| !r.water && !r.ocean && !r.coast));
     }
 
     #[test]
