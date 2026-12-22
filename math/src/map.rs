@@ -4,6 +4,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use crate::spade::{InsertionError, Triangulation};
 use crate::{
+    biomes::{assign_biomes, assign_moisture},
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
     graph::{MapGraph, Region},
@@ -98,6 +99,8 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     assign_elevation(&mut graph, &settings);
     assign_water(&mut graph, settings.sea_level);
     assign_rivers(&mut graph, settings.seed, settings.river_count);
+    assign_moisture(&mut graph);
+    assign_biomes(&mut graph);
     let moisture = assign_moisture_map(&graph.regions, settings.seed);
     for (region, moisture) in graph.regions.iter_mut().zip(moisture) {
         region.color = region_color(region, moisture, settings.sea_level).into();
@@ -225,62 +228,6 @@ fn assign_moisture_map(regions: &[Region], seed: u64) -> Vec<f32> {
             (1. - noise.get_noise(pos.x, pos.y)) / 2.
         })
         .collect()
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-pub enum Biome {
-    Abyss,
-    Ocean,
-    Coast,
-    Beach,
-    Mountain,
-    SnowyMountain,
-    GrassLand,
-    Desert,
-    Forest,
-    Volcan,
-}
-impl Biome {
-    pub fn from(e: f32, m: f32) -> Self {
-        if e < 0.08 {
-            Self::Ocean
-        } else if e < 0.1 {
-            Self::Coast
-        } else if e < 0.15 {
-            Self::Beach
-        } else if e > 0.6 {
-            if m > 0.6 {
-                Self::SnowyMountain
-            } else {
-                Self::Mountain
-            }
-        } else if e <= 0.6 {
-            if m < 0.3 {
-                Self::Desert
-            } else if m < 0.6 {
-                Self::GrassLand
-            } else {
-                Self::Forest
-            }
-        } else {
-            Self::GrassLand
-        }
-    }
-
-    pub fn to_color(&self) -> RGB {
-        match self {
-            Biome::Abyss => RGB::new(10, 11, 37),
-            Biome::Ocean => RGB::new(52, 57, 168),
-            Biome::Coast => RGB::new(104, 106, 187),
-            Biome::Beach => RGB::new(162, 169, 120),
-            Biome::Mountain => RGB::new(56, 46, 46),
-            Biome::SnowyMountain => RGB::new(255, 255, 255),
-            Biome::GrassLand => RGB::new(105, 184, 119),
-            Biome::Desert => RGB::new(184, 168, 105),
-            Biome::Forest => RGB::new(36, 85, 37),
-            Biome::Volcan => RGB::new(115, 27, 27),
-        }
-    }
 }
 
 /// Color of a region: its water flags choose the palette, and its elevation

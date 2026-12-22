@@ -5,6 +5,7 @@ use nalgebra_glm::Vec2;
 use spade::handles::{FaceHandle, InnerTag};
 use spade::Triangulation;
 
+use crate::biomes::Biome;
 use crate::delaunay::{
     DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
 };
@@ -31,6 +32,9 @@ pub struct Region {
     pub ocean: bool,
     /// `true` for land next to the ocean.
     pub coast: bool,
+    /// Mean moisture of the corners.
+    pub moisture: f32,
+    pub biome: Biome,
     pub color: [f32; 3],
 }
 
@@ -48,6 +52,9 @@ pub struct Corner {
     pub downhill: Option<usize>,
     /// Number of rivers flowing through this corner.
     pub river_flow: u32,
+    /// Share of the land corners that are drier than this one, in `[0, 1]`, or 0
+    /// everywhere on a map without fresh water.
+    pub moisture: f32,
 }
 
 /// Regions and corners, both addressed by their index.
@@ -60,7 +67,7 @@ pub struct MapGraph {
 impl MapGraph {
     /// Builds the graph of a `NormalTriangulation`. Regions whose site lies in
     /// the `Boundary` are flagged `in_map`; the fields filled by the later passes
-    /// (elevation, water, rivers, color) keep their default value.
+    /// (elevation, water, rivers, moisture, biome, color) keep their default value.
     pub fn from_triangulation(triangulation: &NormalTriangulation, boundary: &Boundary) -> Self {
         let regions = triangulation.vertices().map(|vertex| {
             let site = vertex.data().position;
