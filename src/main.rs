@@ -29,7 +29,7 @@ fn main() {
     let zoom_factor = 0.0;
     let state = State::default();
     let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
-    let map = new_map(boundary, state.seed, state.distance_fn, state.reshape_fn);
+    let map = new_map(boundary, state.settings);
     let (voronoi_sites, voronoi_wires) = setup_wires_and_sites_vertexes(&map);
     let region_vertexes = region_triangles(map.graph());
     let camera_speed = 50.0f32;
@@ -283,11 +283,7 @@ impl ApplicationHandler for App {
 
         if self.context.ui_state.regenerate {
             self.context.ui_state.regenerate = false;
-            self.context.map = self.context.map.regenerate(
-                self.context.ui_state.seed,
-                self.context.ui_state.distance_fn,
-                self.context.ui_state.reshape_fn,
-            );
+            self.context.map = self.context.map.regenerate(self.context.ui_state.settings);
             let regions_vertexes = region_triangles(self.context.map.graph());
             let (sites_vertexes, wires_vertexes) =
                 setup_wires_and_sites_vertexes(&self.context.map);

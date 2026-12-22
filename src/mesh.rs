@@ -53,7 +53,7 @@ fn edges<'a>(graph: &'a MapGraph, region: &'a Region) -> impl Iterator<Item = [V
 mod tests {
     use super::*;
     use math::graph::Corner;
-    use math::map::{new_map, DistanceFn, ReshapingFn};
+    use math::map::{new_map, MapSettings};
     use math::Boundary;
 
     const MAP_COLOR: [f32; 3] = [0.1, 0.2, 0.3];
@@ -62,15 +62,14 @@ mod tests {
     fn square_and_ghost() -> MapGraph {
         let corner = |x, y| Corner {
             pos: Vec2::new(x, y),
-            adjacent: vec![],
-            touches: [0; 3],
+            ..Corner::default()
         };
         let region = |x, y, in_map, corners| Region {
             site: Vec2::new(x, y),
             in_map,
-            neighbors: vec![],
             corners,
             color: if in_map { MAP_COLOR } else { [1.; 3] },
+            ..Region::default()
         };
         MapGraph {
             regions: vec![
@@ -164,7 +163,7 @@ mod tests {
     #[test]
     fn every_cell_of_a_real_map_is_filled() {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
-        let map = new_map(boundary, 42, DistanceFn::Diagonal, ReshapingFn::Flat);
+        let map = new_map(boundary, MapSettings::default());
         let graph = map.graph();
         let cells: Vec<_> = graph.regions.iter().filter(|r| r.in_map).collect();
         assert!(!cells.is_empty(), "no region in the map");

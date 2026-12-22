@@ -11,7 +11,7 @@ use crate::delaunay::{
 use crate::Boundary;
 
 /// A Voronoi cell.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Region {
     pub site: Vec2,
     /// `false` for the ghost cells surrounding the map, which are never drawn.
@@ -23,17 +23,26 @@ pub struct Region {
     /// The edge from `corners[i]` to the next corner is shared with
     /// `neighbors[i + 1]` (wrapping), not `neighbors[i]`.
     pub corners: Vec<usize>,
+    /// Mean elevation of the corners.
+    pub elevation: f32,
+    /// `true` when most corners lie below the sea level: ocean or lake.
+    pub water: bool,
+    /// `true` for water connected to the border of the map; other water is a lake.
+    pub ocean: bool,
+    /// `true` for land next to the ocean.
+    pub coast: bool,
     pub color: [f32; 3],
 }
 
 /// A Voronoi vertex, where three regions meet.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Corner {
     pub pos: Vec2,
     /// Ids of the corners linked to this one by a Voronoi edge.
     pub adjacent: Vec<usize>,
     /// Ids of the regions meeting at this corner.
     pub touches: [usize; 3],
+    pub elevation: f32,
 }
 
 /// Regions and corners, both addressed by their index.
@@ -45,7 +54,8 @@ pub struct MapGraph {
 
 impl MapGraph {
     /// Builds the graph of a `NormalTriangulation`. Regions whose site lies in
-    /// the `Boundary` are flagged `in_map`; colors are left black.
+    /// the `Boundary` are flagged `in_map`; the fields filled by the later passes
+    /// (elevation, water, color) keep their default value.
     pub fn from_triangulation(triangulation: &NormalTriangulation, boundary: &Boundary) -> Self {
         let regions = triangulation.vertices().map(|vertex| {
             let site = vertex.data().position;
@@ -58,7 +68,7 @@ impl MapGraph {
                     .filter_map(|e| e.face().as_inner())
                     .map(corner_id)
                     .collect(),
-                color: [0.; 3],
+                ..Region::default()
             }
         });
         let corners = triangulation.inner_faces().map(|face| {
@@ -72,6 +82,7 @@ impl MapGraph {
                     .map(corner_id)
                     .collect(),
                 touches: face.vertices().map(|v| v.index()),
+                ..Corner::default()
             }
         });
         Self {
@@ -92,7 +103,7 @@ fn corner_id(face: InnerFace) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::{new_map, DistanceFn, ReshapingFn};
+    use crate::map::{new_map, MapSettings, ReshapingFn};
 
     const SEEDS: std::ops::RangeInclusive<u64> = 1..=40;
 
@@ -101,8 +112,12 @@ mod tests {
 
     fn graph(seed: u64) -> MapGraph {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
-        let map = new_map(boundary, seed, DistanceFn::Diagonal, ReshapingFn::Flat);
-        map.graph().clone()
+        let settings = MapSettings {
+            seed,
+            reshape_fn: ReshapingFn::Flat,
+            ..MapSettings::default()
+        };
+        new_map(boundary, settings).graph().clone()
     }
 
     #[test]
