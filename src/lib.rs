@@ -4,8 +4,6 @@ use glium::DrawParameters;
 use math::color::PresetColors;
 use math::map::{DistanceFn, ReshapingFn};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
 
 pub mod pipeline;
 pub mod tick;
@@ -22,15 +20,6 @@ pub fn draw_params() -> DrawParameters<'static> {
         backface_culling: BackfaceCullingMode::CullClockwise,
         ..DrawParameters::default()
     }
-}
-
-pub fn load_glsl(path: &str) -> String {
-    let mut nice_shader = String::new();
-    File::open(path)
-        .unwrap()
-        .read_to_string(&mut nice_shader)
-        .unwrap();
-    nice_shader
 }
 
 #[derive(Copy, Clone, Debug)]

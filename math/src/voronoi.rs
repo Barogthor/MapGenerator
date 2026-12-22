@@ -47,7 +47,6 @@ pub struct VoronoiEdge {
     pub(crate) to: Vec2,
 }
 
-#[derive(PartialOrd)]
 pub struct VoronoiCorner {
     pub(crate) x: f32,
     pub(crate) y: f32,
@@ -73,6 +72,12 @@ impl PartialEq for VoronoiCorner {
     }
 }
 impl Eq for VoronoiCorner {}
+
+impl PartialOrd for VoronoiCorner {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 impl Ord for VoronoiCorner {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {

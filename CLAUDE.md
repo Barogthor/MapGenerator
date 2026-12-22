@@ -13,7 +13,7 @@ cargo check              # Fast compilation check
 # Code quality
 cargo clippy             # Run linter
 cargo fmt                # Format code
-cargo test               # Run tests (currently none exist)
+cargo test --workspace   # Run tests of all crates
 
 # Devs builds
 cargo build              # Build for fast iteration
