@@ -216,6 +216,9 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Sea level"));
     ui.add(egui::Slider::new(&mut state.settings.sea_level, 0.0..=1.0).step_by(0.01));
     ui.end_row();
+    ui.add(label("Rivers"));
+    ui.add(egui::Slider::new(&mut state.settings.river_count, 0..=50));
+    ui.end_row();
 }
 
 pub fn show_window(egui: &Context, state: &mut State) {

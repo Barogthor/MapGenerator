@@ -72,9 +72,9 @@ pub fn river_triangles(graph: &MapGraph) -> Vec<VertexColor> {
     vertices
 }
 
-/// Width of a river, in map units.
-fn river_width(_flow: u32) -> f32 {
-    0.12
+/// Width of a river, in map units: its section grows like its flow.
+fn river_width(flow: u32) -> f32 {
+    0.12 * (flow as f32).sqrt()
 }
 
 fn map_regions(graph: &MapGraph) -> impl Iterator<Item = &Region> {

@@ -15,7 +15,7 @@ use math::glm::{vec3, Vec2};
 use math::map::{new_map, Map};
 use math::{float_eq, Boundary, CameraSystem, Ortho, RawMat4, Transform, TransformBuilder};
 use ui::{Binding, Gesture, Input};
-use MapGenerator::mesh::{region_outlines, region_sites, region_triangles};
+use MapGenerator::mesh::{region_outlines, region_sites, region_triangles, river_triangles};
 use MapGenerator::pipeline::{RegionPipeline, SitePipeline, WirePipeline};
 use MapGenerator::tick::{
     TickSystem, TICK_DRAW_ID, TICK_FRAME_ID, TICK_RENDER_EGUI_ID, TICK_RENDER_ID,
@@ -31,7 +31,7 @@ fn main() {
     let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
     let map = new_map(boundary, state.settings);
     let (voronoi_sites, voronoi_wires) = setup_wires_and_sites_vertexes(&map);
-    let region_vertexes = region_triangles(map.graph());
+    let region_vertexes = setup_filled_vertexes(&map);
     let camera_speed = 50.0f32;
     let draw_params = draw_params();
     let mut tick_system = TickSystem::default();
@@ -284,7 +284,7 @@ impl ApplicationHandler for App {
         if self.context.ui_state.regenerate {
             self.context.ui_state.regenerate = false;
             self.context.map = self.context.map.regenerate(self.context.ui_state.settings);
-            let regions_vertexes = region_triangles(self.context.map.graph());
+            let regions_vertexes = setup_filled_vertexes(&self.context.map);
             let (sites_vertexes, wires_vertexes) =
                 setup_wires_and_sites_vertexes(&self.context.map);
             self.context
@@ -328,6 +328,13 @@ impl ApplicationHandler for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {}
 
     fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {}
+}
+
+/// Triangles of the regions, then of the rivers running over them.
+fn setup_filled_vertexes(map: &Map) -> Vec<VertexColor> {
+    let mut vertexes = region_triangles(map.graph());
+    vertexes.extend(river_triangles(map.graph()));
+    vertexes
 }
 
 fn setup_wires_and_sites_vertexes(map: &Map) -> (Vec<VertexColor>, Vec<VertexColor>) {

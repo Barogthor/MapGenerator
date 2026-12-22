@@ -1,30 +1,120 @@
 //! River pass: routes every corner to the ocean, then lets rivers flow from the highlands.
 
-use crate::graph::MapGraph;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+
+use crate::graph::{Corner, MapGraph, Region};
 
 /// Sets the `downhill` and `river_flow` of every corner of a `MapGraph` whose
-/// water is assigned.
-pub fn assign_rivers(graph: &mut MapGraph, _seed: u64, _count: usize) {
-    // Skeleton: plain descent, and a source forced on the highest corner.
-    let elevation = |c: usize| graph.corners[c].elevation;
-    let higher = |a: &usize, b: &usize| elevation(*a).total_cmp(&elevation(*b));
-    let downhill: Vec<_> = (0..graph.corners.len())
-        .map(|c| {
-            let lowest = graph.corners[c].adjacent.iter().copied().min_by(higher);
-            lowest.filter(|&d| elevation(d) < elevation(c))
-        })
-        .collect();
-    let source = (0..graph.corners.len()).max_by(higher);
-    for (c, corner) in graph.corners.iter_mut().enumerate() {
-        corner.downhill = downhill[c];
-        corner.river_flow = u32::from(source == Some(c));
+/// elevation and water are assigned. `seed: u64` draws the sources of the
+/// `count: usize` rivers; a higher count only adds rivers to the previous ones.
+pub fn assign_rivers(graph: &mut MapGraph, seed: u64, count: usize) {
+    flood_from_ocean(graph);
+    for corner in &mut graph.corners {
+        corner.river_flow = 0;
+    }
+    let mut sources = highlands(graph);
+    sources.shuffle(&mut StdRng::seed_from_u64(seed));
+    for source in sources.into_iter().take(count) {
+        let mut next = Some(source);
+        while let Some(c) = next {
+            graph.corners[c].river_flow += 1;
+            next = graph.corners[c].downhill;
+        }
     }
 }
+
+/// Sets `downhill` with a priority flood: starting from the ocean, the lowest
+/// corner reached so far always spreads first. Each corner then drains into its
+/// lowest neighbor, except in a pit, which is left by its lowest pass. Ghost
+/// cells are never crossed.
+fn flood_from_ocean(graph: &mut MapGraph) {
+    for corner in &mut graph.corners {
+        corner.downhill = None;
+    }
+    // Marking the ghosts as reached keeps the flood out of them.
+    let ghosts = graph.corners.iter();
+    let ghosts = ghosts.map(|corner| touches(graph, corner, |r| !r.in_map));
+    let mut reached: Vec<_> = ghosts.collect();
+    let mut queue = BinaryHeap::new();
+    for (c, corner) in graph.corners.iter().enumerate() {
+        if !reached[c] && touches(graph, corner, |r| r.ocean) {
+            reached[c] = true;
+            queue.push(Reached::new(graph, c));
+        }
+    }
+    while let Some(Reached { corner: c, .. }) = queue.pop() {
+        for k in 0..graph.corners[c].adjacent.len() {
+            let next = graph.corners[c].adjacent[k];
+            if !reached[next] {
+                reached[next] = true;
+                graph.corners[next].downhill = Some(c);
+                queue.push(Reached::new(graph, next));
+            }
+        }
+    }
+}
+
+/// Ids of the corners where a river may start: the highest third of the dry
+/// corners linked to the ocean.
+fn highlands(graph: &MapGraph) -> Vec<usize> {
+    let mut land: Vec<_> = (0..graph.corners.len())
+        .filter(|&c| graph.corners[c].downhill.is_some())
+        .filter(|&c| !touches(graph, &graph.corners[c], |r| r.water))
+        .collect();
+    land.sort_by(|&a, &b| {
+        let [a, b] = [a, b].map(|c| graph.corners[c].elevation);
+        b.total_cmp(&a)
+    });
+    land.truncate(land.len().div_ceil(3));
+    land
+}
+
+fn touches(graph: &MapGraph, corner: &Corner, predicate: fn(&Region) -> bool) -> bool {
+    let mut regions = corner.touches.iter().map(|&i| &graph.regions[i]);
+    regions.any(predicate)
+}
+
+/// A corner reached by the flood; the lowest is the greatest, as `BinaryHeap`
+/// pops the greatest first.
+struct Reached {
+    elevation: f32,
+    corner: usize,
+}
+
+impl Reached {
+    fn new(graph: &MapGraph, corner: usize) -> Self {
+        let elevation = graph.corners[corner].elevation;
+        Self { elevation, corner }
+    }
+}
+
+impl Ord for Reached {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let by_elevation = other.elevation.total_cmp(&self.elevation);
+        by_elevation.then(other.corner.cmp(&self.corner))
+    }
+}
+
+impl PartialOrd for Reached {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Reached {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Reached {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::{Corner, Region};
     use crate::map::{assign_elevation, new_map, DistanceFn, MapSettings, ReshapingFn};
     use crate::water::assign_water;
     use crate::Boundary;
@@ -83,8 +173,7 @@ mod tests {
     }
 
     fn touches(graph: &MapGraph, corner: usize, predicate: fn(&Region) -> bool) -> bool {
-        let touched = graph.corners[corner].touches;
-        touched.iter().any(|&i| predicate(&graph.regions[i]))
+        super::touches(graph, &graph.corners[corner], predicate)
     }
 
     fn downhill(graph: &MapGraph) -> Vec<Option<usize>> {
