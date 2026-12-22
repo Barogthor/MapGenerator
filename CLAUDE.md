@@ -32,7 +32,7 @@ cargo run --release      # Run optimized version
 - When updating documentation, keep updates concise and on point to prevent bloat.
 - Write code following KISS, YAGNI, and DRY principles.
 - When in doubt follow proven best practices for implementation.
-- Do not commit to git without user approval.
+- Commit at each completed step, except on `master`/`main`: never commit there without user approval.
 - You are allowed to modify/optimize import without my consent.
 - Apply SOLID principles where relevant. Use modern framework features rather than reinventing solutions.
 - Be brutally honest about whether an idea is good or bad.
