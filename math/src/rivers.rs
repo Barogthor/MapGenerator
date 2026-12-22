@@ -173,7 +173,8 @@ mod tests {
     }
 
     fn touches(graph: &MapGraph, corner: usize, predicate: fn(&Region) -> bool) -> bool {
-        super::touches(graph, &graph.corners[corner], predicate)
+        let touched = graph.corners[corner].touches;
+        touched.iter().any(|&i| predicate(&graph.regions[i]))
     }
 
     fn downhill(graph: &MapGraph) -> Vec<Option<usize>> {
@@ -400,6 +401,14 @@ mod tests {
                 assert!(elevation >= lowest, "seed {seed}: source at {elevation}");
             }
         }
+    }
+
+    #[test]
+    fn a_river_never_starts_in_a_lake() {
+        // The lake 2 is the highest corner.
+        let mut graph = network(&[(0.1, OCEAN), (0.5, LAND), (0.9, LAKE)], &[[0, 1], [1, 2]]);
+        assign_rivers(&mut graph, 1, 10);
+        assert_eq!(flows(&graph), [1, 1, 0]);
     }
 
     #[test]
