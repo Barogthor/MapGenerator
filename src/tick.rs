@@ -1,3 +1,5 @@
+//! Timing of the frames and of their steps, printed about once per second.
+
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -42,6 +44,15 @@ impl TickHistory {
             duration,
         });
         self.average = self.acc / self.datas.len() as f64;
+    }
+    /// Number of ticks per second, as `f64`. The accumulated time may exceed one
+    /// second, so the number of ticks alone would overestimate it.
+    pub fn rate(&self) -> f64 {
+        if self.acc > 0. {
+            self.datas.len() as f64 / self.acc
+        } else {
+            0.
+        }
     }
     pub fn reset(&mut self) {
         self.acc = 0.0;
@@ -128,8 +139,8 @@ impl TickSystem {
     pub fn debug_tick_iteration(&self) {
         if let Some(history) = self.tick_history.get(&TICK_FRAME_ID) {
             println!(
-                "{:4} FPS with, avg ± {:5.3} ms (-{:5.3}, +{:5.3})",
-                history.datas.len(),
+                "{:4.0} FPS with, avg ± {:5.3} ms (-{:5.3}, +{:5.3})",
+                history.rate(),
                 history.average * 1000.,
                 (history.average - history.min) * 1000.,
                 (history.max - history.average) * 1000.,
@@ -163,5 +174,23 @@ impl Default for TickSystem {
             tick_history: Default::default(),
             remaining_time: 1.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn rate_accounts_for_the_time_beyond_one_second() {
+        let start = Instant::now();
+        let mut history = TickHistory::new();
+        assert_eq!(history.rate(), 0.);
+        // A slow last frame: 3 frames in 2 seconds.
+        for millis in [250, 250, 1500] {
+            history.add(start, start + Duration::from_millis(millis));
+        }
+        assert!((history.rate() - 1.5).abs() < 1e-9);
     }
 }
