@@ -1,7 +1,9 @@
 //! Biome pass: spreads moisture from the fresh water, then gives every region a biome.
 
+use std::collections::VecDeque;
+
 use crate::color::RGB;
-use crate::graph::MapGraph;
+use crate::graph::{MapGraph, Region};
 
 /// Kind of terrain of a region.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,31 +28,156 @@ pub enum Biome {
 }
 
 impl Biome {
-    /// Returns the `RGB` color of the biome. The ocean is darkened with its depth
-    /// by the caller.
+    /// Returns the `RGB` color of the biome. That of the ocean is its
+    /// lightest shade, at the sea level.
     pub fn color(self) -> RGB {
-        RGB::new(0, 0, 0)
+        match self {
+            Self::Ocean => RGB::new(48, 64, 127),
+            Self::Lake => FRESH_WATER_COLOR,
+            Self::Beach => RGB::new(245, 224, 158),
+            Self::Snow => RGB::new(245, 248, 252),
+            Self::Tundra => RGB::new(187, 187, 170),
+            Self::Bare => RGB::new(136, 136, 136),
+            Self::Scorched => RGB::new(85, 85, 85),
+            Self::Taiga => RGB::new(94, 128, 108),
+            Self::Shrubland => RGB::new(150, 160, 110),
+            Self::TemperateDesert => RGB::new(201, 210, 155),
+            Self::TemperateRainForest => RGB::new(50, 115, 95),
+            Self::TemperateDeciduousForest => RGB::new(103, 148, 89),
+            Self::Grassland => RGB::new(145, 185, 85),
+            Self::TropicalRainForest => RGB::new(35, 100, 65),
+            Self::TropicalSeasonalForest => RGB::new(75, 145, 60),
+            Self::SubtropicalDesert => RGB::new(215, 180, 125),
+        }
     }
 }
 
+/// Color of the lakes and rivers.
+pub const FRESH_WATER_COLOR: RGB = RGB {
+    r: 0.35,
+    g: 0.65,
+    b: 0.85,
+};
+
+/// Biomes of the land, from low to high elevation, then from dry to wet.
+const LAND_BIOMES: [[Biome; 6]; 4] = {
+    use Biome::*;
+    [
+        [
+            SubtropicalDesert,
+            Grassland,
+            TropicalSeasonalForest,
+            TropicalSeasonalForest,
+            TropicalRainForest,
+            TropicalRainForest,
+        ],
+        [
+            TemperateDesert,
+            Grassland,
+            Grassland,
+            TemperateDeciduousForest,
+            TemperateDeciduousForest,
+            TemperateRainForest,
+        ],
+        [
+            TemperateDesert,
+            TemperateDesert,
+            Shrubland,
+            Shrubland,
+            Taiga,
+            Taiga,
+        ],
+        [Scorched, Bare, Tundra, Snow, Snow, Snow],
+    ]
+};
+
+/// Share of the moisture left after each step away from the fresh water.
+const MOISTURE_DECAY: f32 = 0.9;
+
 /// Sets the `moisture` of every corner and region of a `MapGraph` whose water
-/// and rivers are assigned.
-pub fn assign_moisture(_graph: &mut MapGraph) {}
+/// and rivers are assigned. With fresh water, the corners of the land are spread
+/// evenly over `[0, 1]`, so that any map has as much dry land as wet land.
+pub fn assign_moisture(graph: &mut MapGraph) {
+    let mut moisture = raw_moisture(graph);
+    // Ranking a map without fresh water would make some of its land wet.
+    if moisture.iter().any(|&m| m > 0.) {
+        let mut land: Vec<_> = (0..moisture.len())
+            .filter(|&c| graph.touches(c, is_land))
+            .collect();
+        // The sort is stable: equally wet corners stay ordered by id.
+        land.sort_by(|&a, &b| moisture[a].total_cmp(&moisture[b]));
+        let last = land.len().saturating_sub(1).max(1) as f32;
+        for (rank, c) in land.into_iter().enumerate() {
+            moisture[c] = rank as f32 / last;
+        }
+    }
+    for region in &mut graph.regions {
+        let corners = region.corners.iter().map(|&c| moisture[c]);
+        region.moisture = corners.sum::<f32>() / region.corners.len().max(1) as f32;
+    }
+    for (corner, moisture) in graph.corners.iter_mut().zip(moisture) {
+        corner.moisture = moisture;
+    }
+}
+
+/// Moisture of every corner before its redistribution: 1 on lakes and rivers,
+/// then a constant decay per step from the nearest one, across land and sea.
+fn raw_moisture(graph: &MapGraph) -> Vec<f32> {
+    let mut moisture = vec![0.; graph.corners.len()];
+    let mut queue = VecDeque::new();
+    for (c, corner) in graph.corners.iter().enumerate() {
+        if corner.river_flow > 0 || graph.touches(c, |r| r.water && !r.ocean) {
+            moisture[c] = 1.;
+            queue.push_back(c);
+        }
+    }
+    while let Some(c) = queue.pop_front() {
+        for &next in &graph.corners[c].adjacent {
+            // The nearest source comes first: a corner is never reached wetter later.
+            if moisture[next] == 0. {
+                moisture[next] = moisture[c] * MOISTURE_DECAY;
+                queue.push_back(next);
+            }
+        }
+    }
+    moisture
+}
 
 /// Sets the `biome` of every region of a `MapGraph` whose elevation, water and
-/// moisture are assigned.
-pub fn assign_biomes(_graph: &mut MapGraph) {}
+/// moisture are assigned. Ghost land, which is never drawn, is left as it is.
+pub fn assign_biomes(graph: &mut MapGraph) {
+    let land = graph.regions.iter().filter(|region| is_land(region));
+    let mut elevations: Vec<_> = land.map(|region| region.elevation).collect();
+    elevations.sort_by(f32::total_cmp);
+    for region in &mut graph.regions {
+        if region.ocean {
+            region.biome = Biome::Ocean;
+        } else if region.water {
+            region.biome = Biome::Lake;
+        } else if region.in_map {
+            // Quarter of the land by elevation, equal elevations staying together.
+            let lower = elevations.partition_point(|&e| e < region.elevation);
+            let height = 4 * lower / elevations.len();
+            // Sixth of the moisture range: the ranks have already spread the land over it.
+            let wetness = ((6. * region.moisture) as usize).min(5);
+            region.biome = if region.coast && height == 0 {
+                Biome::Beach
+            } else {
+                LAND_BIOMES[height][wetness]
+            };
+        }
+    }
+}
 
-/// Moisture of every corner before its redistribution.
-fn raw_moisture(graph: &MapGraph) -> Vec<f32> {
-    vec![0.; graph.corners.len()]
+fn is_land(region: &Region) -> bool {
+    region.in_map && !region.water
 }
 
 #[cfg(test)]
 mod tests {
     use super::Biome::*;
     use super::*;
-    use crate::graph::{Corner, Region};
+    use crate::graph::Corner;
     use crate::map::{new_map, MapSettings, ReshapingFn};
     use crate::Boundary;
     use nalgebra_glm::Vec2;
@@ -314,7 +441,8 @@ mod tests {
             ..seeded(1)
         });
         assert!(land_regions(&graph).is_empty());
-        assert!(graph.regions.iter().all(|r| r.biome == Ocean));
+        let mut cells = graph.regions.iter().filter(|r| r.in_map);
+        assert!(cells.all(|r| r.biome == Ocean));
 
         let mut empty = MapGraph::default();
         assign_moisture(&mut empty);

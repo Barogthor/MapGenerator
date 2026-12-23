@@ -1,10 +1,10 @@
-//! Generation of a map: sites, graph, then elevation, water, rivers and colors.
+//! Generation of a map: sites, graph, then elevation, water, rivers, biomes and colors.
 
 use std::f32::consts::FRAC_PI_2;
 
 use crate::spade::{InsertionError, Triangulation};
 use crate::{
-    biomes::{assign_biomes, assign_moisture},
+    biomes::{assign_biomes, assign_moisture, Biome},
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
     graph::{MapGraph, Region},
@@ -50,18 +50,6 @@ impl Default for MapSettings {
     }
 }
 
-/// Color of the lakes and rivers.
-pub const FRESH_WATER_COLOR: RGB = RGB {
-    r: 0.35,
-    g: 0.65,
-    b: 0.85,
-};
-const COAST_COLOR: RGB = RGB {
-    r: 0.96,
-    g: 0.88,
-    b: 0.62,
-};
-
 pub struct Map {
     boundary: Boundary,
     graph: MapGraph,
@@ -101,9 +89,8 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     assign_rivers(&mut graph, settings.seed, settings.river_count);
     assign_moisture(&mut graph);
     assign_biomes(&mut graph);
-    let moisture = assign_moisture_map(&graph.regions, settings.seed);
-    for (region, moisture) in graph.regions.iter_mut().zip(moisture) {
-        region.color = region_color(region, moisture, settings.sea_level).into();
+    for region in &mut graph.regions {
+        region.color = region_color(region, settings.sea_level).into();
     }
 
     Map { boundary, graph }
@@ -190,7 +177,7 @@ fn relax_sites(triangulation: CsTriangulation) -> Vec<Vec2> {
     relaxed_sites
 }
 
-/// Builds the fractal noise shared by the elevation and moisture maps.
+/// Builds the fractal noise of the elevation.
 fn fractal_noise(seed: u64) -> FastNoise {
     let mut noise = FastNoise::seeded(seed);
     noise.set_noise_type(NoiseType::SimplexFractal);
@@ -218,45 +205,16 @@ pub(crate) fn assign_elevation(graph: &mut MapGraph, settings: &MapSettings) {
     }
 }
 
-fn assign_moisture_map(regions: &[Region], seed: u64) -> Vec<f32> {
-    // A distinct seed keeps moisture independent from elevation.
-    let noise = fractal_noise(seed.wrapping_add(1));
-    regions
-        .iter()
-        .map(|region| {
-            let pos = region.site / MAP_HALF_EXTENT;
-            (1. - noise.get_noise(pos.x, pos.y)) / 2.
-        })
-        .collect()
-}
-
-/// Color of a region: its water flags choose the palette, and its elevation
-/// relative to the sea level the shade.
-fn region_color(region: &Region, moisture: f32, sea_level: f32) -> RGB {
-    // Avoids 0 / 0 when the sea level is at either end of the elevation range.
-    let ratio = |a: f32, b: f32| (a / b.max(f32::EPSILON)).clamp(0., 1.);
-    if region.ocean {
-        let shade = ratio(region.elevation, sea_level) / 255.;
-        RGB::new_f32(48. * shade, 64. * shade, 127. * shade)
-    } else if region.water {
-        FRESH_WATER_COLOR
-    } else if region.coast {
-        COAST_COLOR
-    } else {
-        let elevation = ratio(region.elevation - sea_level, 1. - sea_level);
-        let moisture = moisture * (1. - elevation);
-        let elevation = elevation.powi(4);
-        let (r, g, b) = {
-            let r = 210. - 100. * moisture;
-            let g = 185. - 45. * moisture;
-            let b = 139. - 45. * moisture;
-            let r = 255. * elevation + r * (1. - elevation);
-            let g = 255. * elevation + g * (1. - elevation);
-            let b = 255. * elevation + b * (1. - elevation);
-            (r, g, b)
-        };
-        RGB::new_f32(r / 255., g / 255., b / 255.)
+/// Color of a region: that of its biome, the ocean darkening with its depth
+/// below the sea level.
+fn region_color(region: &Region, sea_level: f32) -> RGB {
+    let RGB { r, g, b } = region.biome.color();
+    if region.biome != Biome::Ocean {
+        return RGB { r, g, b };
     }
+    // Avoids 0 / 0 when the sea level is null.
+    let shade = (region.elevation / sea_level.max(f32::EPSILON)).clamp(0., 1.);
+    RGB::new_f32(r * shade, g * shade, b * shade)
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug)]
@@ -366,17 +324,6 @@ mod tests {
         values.iter().sum::<f32>() / values.len() as f32
     }
 
-    fn correlation(a: &[f32], b: &[f32]) -> f32 {
-        let (mean_a, mean_b) = (mean(a), mean(b));
-        let (mut cov, mut var_a, mut var_b) = (0., 0., 0.);
-        for (x, y) in a.iter().zip(b) {
-            cov += (x - mean_a) * (y - mean_b);
-            var_a += (x - mean_a).powi(2);
-            var_b += (y - mean_b).powi(2);
-        }
-        cov / (var_a * var_b).sqrt()
-    }
-
     #[test]
     fn test_same_seed_gives_same_map() {
         let [map, again, other] = [42, 42, 43].map(|seed| generate(seed, ReshapingFn::Flat));
@@ -386,18 +333,6 @@ mod tests {
         let colors = |graph: &MapGraph| graph.regions.iter().map(|r| r.color).collect::<Vec<_>>();
         assert!(sites(&map) != sites(&other));
         assert!(colors(&map) != colors(&other));
-    }
-
-    #[test]
-    fn test_moisture_is_not_derived_from_elevation() {
-        // `Input` ignores the distance, leaving elevation as a function of noise only.
-        for seed in 1..=10 {
-            let regions = generate(seed, ReshapingFn::Input).regions;
-            let elevation: Vec<_> = regions.iter().map(|r| r.elevation).collect();
-            let moisture = assign_moisture_map(&regions, seed);
-            let r = correlation(&elevation, &moisture);
-            assert!(r.abs() < 0.8, "seed {seed}: correlation {r}");
-        }
     }
 
     #[test]
@@ -413,50 +348,29 @@ mod tests {
         }
     }
 
-    fn color(elevation: f32, sea_level: f32, [water, ocean, coast]: [bool; 3]) -> [f32; 3] {
+    fn ocean_color(elevation: f32, sea_level: f32) -> [f32; 3] {
         let region = Region {
             elevation,
-            water,
-            ocean,
-            coast,
+            biome: Biome::Ocean,
             ..Region::default()
         };
-        region_color(&region, 0.5, sea_level).into()
-    }
-
-    const OCEAN: [bool; 3] = [true, true, false];
-    const LAKE: [bool; 3] = [true, false, false];
-    const COAST: [bool; 3] = [false, false, true];
-    const INLAND: [bool; 3] = [false; 3];
-
-    #[test]
-    fn ocean_lake_coast_and_inland_look_different() {
-        // The mean elevation may disagree with the flags: these decide.
-        for elevation in [0.3, 0.5, 0.7] {
-            let colors = [OCEAN, LAKE, COAST, INLAND].map(|kind| color(elevation, 0.5, kind));
-            for (i, a) in colors.iter().enumerate() {
-                for b in &colors[..i] {
-                    let gap = a.iter().zip(b).map(|(a, b)| (a - b).abs());
-                    assert!(gap.sum::<f32>() > 0.15, "elevation {elevation}: {colors:?}");
-                }
-            }
-        }
+        region_color(&region, sea_level).into()
     }
 
     #[test]
-    fn colors_are_relative_to_the_sea_level() {
-        assert_eq!(color(0.25, 0.5, OCEAN), color(0.375, 0.75, OCEAN));
-        assert_eq!(color(0.75, 0.5, INLAND), color(0.875, 0.75, INLAND));
-        let (deep, shallow) = (color(0.1, 0.5, OCEAN), color(0.4, 0.5, OCEAN));
+    fn the_ocean_darkens_with_its_depth_below_the_sea_level() {
+        assert_eq!(ocean_color(0.25, 0.5), ocean_color(0.375, 0.75));
+        let (deep, shallow) = (ocean_color(0.1, 0.5), ocean_color(0.4, 0.5));
         assert!(deep
             .iter()
             .zip(&shallow)
             .all(|(deep, shallow)| deep < shallow));
+        // The mean elevation may rise above the sea, and the sea level be null.
+        let lightest: [f32; 3] = Biome::Ocean.color().into();
+        assert_eq!(ocean_color(0.7, 0.5), lightest);
         for sea_level in [0., 1.] {
-            for kind in [OCEAN, INLAND] {
-                let color = color(sea_level, sea_level, kind);
-                assert!(color.iter().all(|c| (0.0..=1.0).contains(c)), "{color:?}");
-            }
+            let color = ocean_color(sea_level, sea_level);
+            assert!(color.iter().all(|c| (0.0..=1.0).contains(c)), "{color:?}");
         }
     }
 

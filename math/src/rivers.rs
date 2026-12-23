@@ -5,7 +5,7 @@ use std::collections::BinaryHeap;
 
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 
-use crate::graph::{Corner, MapGraph, Region};
+use crate::graph::MapGraph;
 
 /// Sets the `downhill` and `river_flow` of every corner of a `MapGraph` whose
 /// elevation and water are assigned. `seed: u64` draws the sources of the
@@ -36,13 +36,13 @@ fn flood_from_ocean(graph: &mut MapGraph) {
         corner.downhill = None;
     }
     // Marking the ghosts as reached keeps the flood out of them.
-    let ghosts = graph.corners.iter();
-    let ghosts = ghosts.map(|corner| touches(graph, corner, |r| !r.in_map));
-    let mut reached: Vec<_> = ghosts.collect();
+    let mut reached: Vec<_> = (0..graph.corners.len())
+        .map(|c| graph.touches(c, |r| !r.in_map))
+        .collect();
     let mut queue = BinaryHeap::new();
-    for (c, corner) in graph.corners.iter().enumerate() {
-        if !reached[c] && touches(graph, corner, |r| r.ocean) {
-            reached[c] = true;
+    for (c, reached) in reached.iter_mut().enumerate() {
+        if !*reached && graph.touches(c, |r| r.ocean) {
+            *reached = true;
             queue.push(Reached::new(graph, c));
         }
     }
@@ -63,7 +63,7 @@ fn flood_from_ocean(graph: &mut MapGraph) {
 fn highlands(graph: &MapGraph) -> Vec<usize> {
     let mut land: Vec<_> = (0..graph.corners.len())
         .filter(|&c| graph.corners[c].downhill.is_some())
-        .filter(|&c| !touches(graph, &graph.corners[c], |r| r.water))
+        .filter(|&c| !graph.touches(c, |r| r.water))
         .collect();
     land.sort_by(|&a, &b| {
         let [a, b] = [a, b].map(|c| graph.corners[c].elevation);
@@ -71,11 +71,6 @@ fn highlands(graph: &MapGraph) -> Vec<usize> {
     });
     land.truncate(land.len().div_ceil(3));
     land
-}
-
-fn touches(graph: &MapGraph, corner: &Corner, predicate: fn(&Region) -> bool) -> bool {
-    let mut regions = corner.touches.iter().map(|&i| &graph.regions[i]);
-    regions.any(predicate)
 }
 
 /// A corner reached by the flood; the lowest is the greatest, as `BinaryHeap`
@@ -116,6 +111,8 @@ impl Eq for Reached {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::biomes::Biome;
+    use crate::graph::{Corner, Region};
     use crate::map::{assign_elevation, new_map, DistanceFn, MapSettings, ReshapingFn};
     use crate::water::assign_water;
     use crate::Boundary;
@@ -432,7 +429,18 @@ mod tests {
                 ..seeded(1)
             })
         });
-        assert_eq!(few.regions, many.regions);
+        // The rivers only bring moisture: everything else about the regions is kept.
+        let terrain = |graph: &MapGraph| {
+            let regions = graph.regions.iter().cloned();
+            let dried = regions.map(|region| Region {
+                moisture: 0.,
+                biome: Biome::default(),
+                color: [0.; 3],
+                ..region
+            });
+            dried.collect::<Vec<_>>()
+        };
+        assert!(terrain(&few) == terrain(&many), "the terrain has changed");
         for (few, many) in few.corners.iter().zip(&many.corners) {
             assert_eq!(few.elevation, many.elevation);
             assert!(few.river_flow <= many.river_flow);

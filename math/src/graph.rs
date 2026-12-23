@@ -102,6 +102,13 @@ impl MapGraph {
             corners: corners.collect(),
         }
     }
+
+    /// Returns `true` when one of the regions meeting at `corner: usize`
+    /// satisfies the predicate.
+    pub(crate) fn touches(&self, corner: usize, predicate: fn(&Region) -> bool) -> bool {
+        let mut regions = self.corners[corner].touches.iter();
+        regions.any(|&i| predicate(&self.regions[i]))
+    }
 }
 
 type InnerFace<'a> =

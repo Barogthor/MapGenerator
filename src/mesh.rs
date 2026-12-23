@@ -1,9 +1,9 @@
 //! Conversion of the map graph into vertices, independent of any window.
 
+use math::biomes::FRESH_WATER_COLOR;
 use math::color::PresetColors;
 use math::glm::Vec2;
 use math::graph::{MapGraph, Region};
-use math::map::FRESH_WATER_COLOR;
 
 use crate::VertexColor;
 
