@@ -32,7 +32,7 @@ cargo run --release      # Run optimized version
 - When updating documentation, keep updates concise and on point to prevent bloat.
 - Write code following KISS, YAGNI, and DRY principles.
 - When in doubt follow proven best practices for implementation.
-- Do not commit to git without user approval.
+- Commit at each completed step, except on `master`/`main`: never commit there without user approval.
 - You are allowed to modify/optimize import without my consent.
 - Apply SOLID principles where relevant. Use modern framework features rather than reinventing solutions.
 - Be brutally honest about whether an idea is good or bad.
@@ -67,11 +67,15 @@ It should inspire itself with architecture coming from game engines to optimize 
 **Map Generation Pipeline (math crate):**
 - `map.rs` - Core map generation with configurable distance/reshaping functions
 - `delaunay.rs` - Wrapper around Spade library for Delaunay triangulation  
-- `voronoi.rs` - Voronoi diagram extraction from triangulation
-- `color.rs` - Biome color assignment based on elevation/moisture
+- `graph.rs` - `MapGraph`: Voronoi regions, corners and their adjacency, built from the triangulation
+- `water.rs` - Ocean, lakes and coasts, from the sea level
+- `rivers.rs` - Rivers flowing from the highlands to the ocean
+- `biomes.rs` - Moisture spread from the fresh water, then biomes and their colors
+- `color.rs` - Color types and presets
 
 **Rendering System (main crate):**
 - `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points)
+- `mesh.rs` - Conversion of the graph into vertices (window-independent)
 - Uses Glium for OpenGL abstraction with custom shaders in `/resources/shaders/`
 - `tick.rs` - Frame timing and render loop management
 
@@ -79,10 +83,11 @@ It should inspire itself with architecture coming from game engines to optimize 
 1. Generate random points with jittering
 2. Apply Lloyd relaxation for better distribution
 3. Create Delaunay triangulation using Spade
-4. Extract Voronoi regions from triangulation
-5. Apply noise functions for elevation/moisture
-6. Assign biomes based on elevation+moisture thresholds
-7. Render in real-time with interactive camera controls
+4. Build the graph of Voronoi regions and corners from the triangulation
+5. Compute the elevation from noise, distance and reshaping functions
+6. Split water into ocean and lakes, then trace the rivers
+7. Spread moisture from lakes and rivers, then assign biomes from elevation and moisture
+8. Render in real-time with interactive camera controls
 
 ### Dependencies and Key Libraries
 - **Spade** - Robust 2D Delaunay triangulation
@@ -99,7 +104,6 @@ Custom GLSL shaders handle three render passes:
 
 ### State Management
 The `State` struct in `lib.rs` manages:
-- Current distance function (Euclidean, Manhattan, etc.)
-- Reshaping function (Linear, Smooth, Archipelago)
+- `MapSettings`: seed, distance and reshaping functions, sea level, number of rivers
 - UI state and camera parameters
 - Background color presets

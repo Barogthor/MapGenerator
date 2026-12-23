@@ -1,0 +1,625 @@
+//! Biome pass: spreads moisture from the fresh water, then gives every region a biome.
+
+use std::collections::VecDeque;
+
+use crate::color::RGB;
+use crate::graph::{MapGraph, Region};
+
+/// Kind of terrain of a region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Biome {
+    #[default]
+    Ocean,
+    Lake,
+    Beach,
+    Snow,
+    Tundra,
+    Bare,
+    Scorched,
+    Taiga,
+    Shrubland,
+    TemperateDesert,
+    TemperateRainForest,
+    TemperateDeciduousForest,
+    Grassland,
+    TropicalRainForest,
+    TropicalSeasonalForest,
+    SubtropicalDesert,
+}
+
+impl Biome {
+    /// Returns the `RGB` color of the biome. That of the ocean is its
+    /// lightest shade, at the sea level.
+    pub fn color(self) -> RGB {
+        match self {
+            Self::Ocean => RGB::new(48, 64, 127),
+            Self::Lake => FRESH_WATER_COLOR,
+            Self::Beach => RGB::new(245, 224, 158),
+            Self::Snow => RGB::new(245, 248, 252),
+            Self::Tundra => RGB::new(187, 187, 170),
+            Self::Bare => RGB::new(136, 136, 136),
+            Self::Scorched => RGB::new(85, 85, 85),
+            Self::Taiga => RGB::new(94, 128, 108),
+            Self::Shrubland => RGB::new(150, 160, 110),
+            Self::TemperateDesert => RGB::new(201, 210, 155),
+            Self::TemperateRainForest => RGB::new(50, 115, 95),
+            Self::TemperateDeciduousForest => RGB::new(103, 148, 89),
+            Self::Grassland => RGB::new(145, 185, 85),
+            Self::TropicalRainForest => RGB::new(35, 100, 65),
+            Self::TropicalSeasonalForest => RGB::new(75, 145, 60),
+            Self::SubtropicalDesert => RGB::new(215, 180, 125),
+        }
+    }
+}
+
+/// Color of the lakes and rivers.
+pub const FRESH_WATER_COLOR: RGB = RGB {
+    r: 0.35,
+    g: 0.65,
+    b: 0.85,
+};
+
+/// Biomes of the land, from low to high elevation, then from dry to wet.
+const LAND_BIOMES: [[Biome; 6]; 4] = {
+    use Biome::*;
+    [
+        [
+            SubtropicalDesert,
+            Grassland,
+            TropicalSeasonalForest,
+            TropicalSeasonalForest,
+            TropicalRainForest,
+            TropicalRainForest,
+        ],
+        [
+            TemperateDesert,
+            Grassland,
+            Grassland,
+            TemperateDeciduousForest,
+            TemperateDeciduousForest,
+            TemperateRainForest,
+        ],
+        [
+            TemperateDesert,
+            TemperateDesert,
+            Shrubland,
+            Shrubland,
+            Taiga,
+            Taiga,
+        ],
+        [Scorched, Bare, Tundra, Snow, Snow, Snow],
+    ]
+};
+
+/// Share of the moisture left after each step away from the fresh water.
+const MOISTURE_DECAY: f32 = 0.9;
+
+/// Sets the `moisture` of every corner and region of a `MapGraph` whose water
+/// and rivers are assigned. With fresh water, the corners of the land are spread
+/// evenly over `[0, 1]`, so that any map has as much dry land as wet land.
+pub fn assign_moisture(graph: &mut MapGraph) {
+    let mut moisture = raw_moisture(graph);
+    // Ranking a map without fresh water would make some of its land wet.
+    if moisture.iter().any(|&m| m > 0.) {
+        let mut land: Vec<_> = (0..moisture.len())
+            .filter(|&c| graph.touches(c, is_land))
+            .collect();
+        // The sort is stable: equally wet corners stay ordered by id.
+        land.sort_by(|&a, &b| moisture[a].total_cmp(&moisture[b]));
+        let last = land.len().saturating_sub(1).max(1) as f32;
+        for (rank, c) in land.into_iter().enumerate() {
+            moisture[c] = rank as f32 / last;
+        }
+    }
+    for region in &mut graph.regions {
+        let corners = region.corners.iter().map(|&c| moisture[c]);
+        region.moisture = corners.sum::<f32>() / region.corners.len().max(1) as f32;
+    }
+    for (corner, moisture) in graph.corners.iter_mut().zip(moisture) {
+        corner.moisture = moisture;
+    }
+}
+
+/// Moisture of every corner before its redistribution: 1 on lakes and rivers,
+/// then a constant decay per step from the nearest one, across land and sea.
+fn raw_moisture(graph: &MapGraph) -> Vec<f32> {
+    let mut moisture = vec![0.; graph.corners.len()];
+    let mut queue = VecDeque::new();
+    for (c, corner) in graph.corners.iter().enumerate() {
+        if corner.river_flow > 0 || graph.touches(c, |r| r.water && !r.ocean) {
+            moisture[c] = 1.;
+            queue.push_back(c);
+        }
+    }
+    while let Some(c) = queue.pop_front() {
+        for &next in &graph.corners[c].adjacent {
+            // The nearest source comes first: a corner is never reached wetter later.
+            let decayed = moisture[c] * MOISTURE_DECAY;
+            if decayed > moisture[next] {
+                moisture[next] = decayed;
+                queue.push_back(next);
+            }
+        }
+    }
+    moisture
+}
+
+/// Sets the `biome` of every region of a `MapGraph` whose elevation, water and
+/// moisture are assigned. Ghost land, which is never drawn, is left as it is.
+pub fn assign_biomes(graph: &mut MapGraph) {
+    let land = graph.regions.iter().filter(|region| is_land(region));
+    let mut elevations: Vec<_> = land.map(|region| region.elevation).collect();
+    elevations.sort_by(f32::total_cmp);
+    for region in &mut graph.regions {
+        if region.ocean {
+            region.biome = Biome::Ocean;
+        } else if region.water {
+            region.biome = Biome::Lake;
+        } else if region.in_map {
+            // Quarter of the land by elevation, equal elevations staying together.
+            let lower = elevations.partition_point(|&e| e < region.elevation);
+            let height = 4 * lower / elevations.len();
+            // Sixth of the moisture range: the ranks have already spread the land over it.
+            let wetness = ((6. * region.moisture) as usize).min(5);
+            region.biome = if region.coast && height == 0 {
+                Biome::Beach
+            } else {
+                LAND_BIOMES[height][wetness]
+            };
+        }
+    }
+}
+
+fn is_land(region: &Region) -> bool {
+    region.in_map && !region.water
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Biome::*;
+    use super::*;
+    use crate::graph::Corner;
+    use crate::map::{new_map, MapSettings, ReshapingFn};
+    use crate::Boundary;
+    use nalgebra_glm::Vec2;
+
+    const SEEDS: std::ops::RangeInclusive<u64> = 1..=20;
+
+    /// Matrix of the design: from high to low elevation, then from wet to dry.
+    const DESIGN: [[Biome; 6]; 4] = [
+        [Snow, Snow, Snow, Tundra, Bare, Scorched],
+        [
+            Taiga,
+            Taiga,
+            Shrubland,
+            Shrubland,
+            TemperateDesert,
+            TemperateDesert,
+        ],
+        [
+            TemperateRainForest,
+            TemperateDeciduousForest,
+            TemperateDeciduousForest,
+            Grassland,
+            Grassland,
+            TemperateDesert,
+        ],
+        [
+            TropicalRainForest,
+            TropicalRainForest,
+            TropicalSeasonalForest,
+            TropicalSeasonalForest,
+            Grassland,
+            SubtropicalDesert,
+        ],
+    ];
+
+    /// Regions of the graphs made by `row`.
+    const LAND: usize = 0;
+    const OCEAN: usize = 1;
+    const LAKE: usize = 2;
+    const GHOST: usize = 3;
+
+    fn graph(settings: MapSettings) -> MapGraph {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        new_map(boundary, settings).graph().clone()
+    }
+
+    fn seeded(seed: u64) -> MapSettings {
+        MapSettings {
+            seed,
+            ..MapSettings::default()
+        }
+    }
+
+    fn region(in_map: bool, water: bool, ocean: bool) -> Region {
+        Region {
+            in_map,
+            water,
+            ocean,
+            ..Region::default()
+        }
+    }
+
+    /// Corners in a row, each linked to the next one and lying inside the given region.
+    fn row(corners: &[usize]) -> MapGraph {
+        let mut graph = MapGraph {
+            regions: vec![
+                region(true, false, false),
+                region(true, true, true),
+                region(true, true, false),
+                region(false, false, false),
+            ],
+            corners: vec![],
+        };
+        for (c, &region) in corners.iter().enumerate() {
+            graph.regions[region].corners.push(c);
+            graph.corners.push(Corner {
+                adjacent: (c.saturating_sub(1)..=c + 1)
+                    .filter(|&d| d != c && d < corners.len())
+                    .collect(),
+                touches: [region; 3],
+                ..Corner::default()
+            });
+        }
+        graph
+    }
+
+    fn moistures(graph: &MapGraph) -> Vec<f32> {
+        graph.corners.iter().map(|c| c.moisture).collect()
+    }
+
+    fn assert_close(actual: &[f32], expected: &[f32], context: &str) {
+        assert_eq!(actual.len(), expected.len(), "{context}");
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert!((a - b).abs() < 1e-5, "{context}: {a} at {i}, not {b}");
+        }
+    }
+
+    fn is_lake(region: &Region) -> bool {
+        region.water && !region.ocean
+    }
+
+    fn touches(graph: &MapGraph, corner: usize, predicate: fn(&Region) -> bool) -> bool {
+        let touched = graph.corners[corner].touches;
+        touched.iter().any(|&i| predicate(&graph.regions[i]))
+    }
+
+    /// Ids of the corners around at least one land region of the map.
+    fn land_corners(graph: &MapGraph) -> Vec<usize> {
+        (0..graph.corners.len())
+            .filter(|&c| touches(graph, c, |r| r.in_map && !r.water))
+            .collect()
+    }
+
+    fn land_regions(graph: &MapGraph) -> Vec<&Region> {
+        let regions = graph.regions.iter();
+        regions.filter(|r| r.in_map && !r.water).collect()
+    }
+
+    #[test]
+    fn moisture_decays_from_fresh_water() {
+        // A lake, a river at the other end, and salt water in between.
+        let mut graph = row(&[LAKE, LAND, LAND, LAND, OCEAN, LAND, LAND]);
+        graph.corners[6].river_flow = 1;
+        let expected = [1., 0.9, 0.81, 0.729, 0.81, 0.9, 1.];
+        assert_close(&raw_moisture(&graph), &expected, "row");
+
+        // The ocean and the ghosts are no source, even when the water is out of reach.
+        let mut graph = row(&[LAKE, LAND, OCEAN, GHOST, LAND]);
+        graph.corners[1].adjacent = vec![0];
+        graph.corners[2].adjacent = vec![3];
+        assert_close(&raw_moisture(&graph), &[1., 0.9, 0., 0., 0.], "cut row");
+
+        let (mut lakes, mut rivers) = (0, 0);
+        for seed in SEEDS {
+            for reshape_fn in [ReshapingFn::Linear, ReshapingFn::Input] {
+                let graph = self::graph(MapSettings {
+                    reshape_fn,
+                    ..seeded(seed)
+                });
+                // Steps from every corner to its nearest source, one ring at a time.
+                let mut steps: Vec<Option<i32>> = (0..graph.corners.len())
+                    .map(|c| {
+                        let river = graph.corners[c].river_flow > 0;
+                        let lake = touches(&graph, c, is_lake);
+                        rivers += usize::from(river);
+                        lakes += usize::from(lake);
+                        (river || lake).then_some(0)
+                    })
+                    .collect();
+                for ring in 1.. {
+                    let reached: Vec<_> = (0..steps.len())
+                        .filter(|&c| steps[c].is_none())
+                        .filter(|&c| {
+                            let mut adjacent = graph.corners[c].adjacent.iter();
+                            adjacent.any(|&d| steps[d] == Some(ring - 1))
+                        })
+                        .collect();
+                    if reached.is_empty() {
+                        break;
+                    }
+                    for c in reached {
+                        steps[c] = Some(ring);
+                    }
+                }
+                let expected: Vec<_> = steps
+                    .iter()
+                    .map(|steps| steps.map_or(0., |n| 0.9f32.powi(n)))
+                    .collect();
+                let context = format!("seed {seed}, {reshape_fn:?}");
+                assert_close(&raw_moisture(&graph), &expected, &context);
+            }
+        }
+        assert!(lakes > 0 && rivers > 0, "a kind of source was not checked");
+    }
+
+    #[test]
+    fn moisture_decays_from_fresh_water_and_is_null_without_it() {
+        let mut graph = row(&[OCEAN, LAND, LAND, LAND]);
+        graph.corners[2].moisture = 0.7;
+        graph.regions[LAND].moisture = 0.7;
+        assign_moisture(&mut graph);
+        assert_eq!(moistures(&graph), [0.; 4]);
+        assert_eq!(graph.regions[LAND].moisture, 0.);
+
+        // No river wanted, then no ocean to flow to.
+        let mut checked = 0;
+        for seed in SEEDS {
+            for (sea_level, river_count) in [(0.5, 0), (0., 10)] {
+                let graph = self::graph(MapSettings {
+                    sea_level,
+                    river_count,
+                    ..seeded(seed)
+                });
+                if graph.regions.iter().any(is_lake) {
+                    continue;
+                }
+                checked += 1;
+                let dry = [Scorched, TemperateDesert, SubtropicalDesert, Beach];
+                for region in land_regions(&graph) {
+                    assert_eq!(region.moisture, 0., "seed {seed}");
+                    let biome = region.biome;
+                    assert!(dry.contains(&biome), "seed {seed}: {biome:?}");
+                }
+            }
+        }
+        assert!(checked > 20, "only {checked} maps without fresh water");
+    }
+
+    #[test]
+    fn moisture_ranks_are_uniform() {
+        // Corners 1 and 3 are as wet: the lowest id comes first.
+        let mut graph = row(&[LAND, LAND, LAND, LAND, OCEAN]);
+        graph.corners[2].river_flow = 1;
+        assign_moisture(&mut graph);
+        // The salt water keeps its raw moisture, two steps away from the river.
+        let expected = [0., 1. / 3., 1., 2. / 3., 0.81];
+        assert_close(&moistures(&graph), &expected, "ranks");
+
+        for seed in SEEDS {
+            let graph = self::graph(seeded(seed));
+            let raw = raw_moisture(&graph);
+            let mut land = land_corners(&graph);
+            assert!(land.len() > 100, "seed {seed}: {} corners", land.len());
+            // A stable sort: the ids stay in order among equals.
+            land.sort_by(|&a, &b| raw[a].total_cmp(&raw[b]));
+            let last = (land.len() - 1) as f32;
+            let expected: Vec<_> = (0..land.len()).map(|rank| rank as f32 / last).collect();
+            let actual: Vec<_> = land.iter().map(|&c| graph.corners[c].moisture).collect();
+            assert_close(&actual, &expected, &format!("seed {seed}"));
+        }
+    }
+
+    #[test]
+    fn the_moisture_of_a_region_is_the_mean_of_its_corners() {
+        let graph = graph(seeded(1));
+        let mut wettest = 0f32;
+        for region in graph.regions.iter().filter(|r| r.in_map) {
+            let corners = region.corners.iter().map(|&c| graph.corners[c].moisture);
+            let mean = corners.sum::<f32>() / region.corners.len() as f32;
+            assert_close(&[region.moisture], &[mean], "region");
+            wettest = wettest.max(region.moisture);
+        }
+        assert!(wettest > 0.9, "the wettest region is at {wettest}");
+    }
+
+    #[test]
+    fn a_single_land_corner_has_a_finite_moisture() {
+        let mut graph = row(&[LAKE, LAND, OCEAN]);
+        assign_moisture(&mut graph);
+        assert_eq!(graph.corners[1].moisture, 0.);
+        assert_eq!(graph.regions[LAND].moisture, 0.);
+        assert_eq!(graph.regions[LAKE].moisture, 1.);
+    }
+
+    #[test]
+    fn a_map_without_land_has_no_land_biome() {
+        let graph = graph(MapSettings {
+            sea_level: 1.,
+            ..seeded(1)
+        });
+        assert!(land_regions(&graph).is_empty());
+        let mut cells = graph.regions.iter().filter(|r| r.in_map);
+        assert!(cells.all(|r| r.biome == Ocean));
+
+        let mut empty = MapGraph::default();
+        assign_moisture(&mut empty);
+        assign_biomes(&mut empty);
+        assert_eq!(empty, MapGraph::default());
+
+        // The land of the ghosts is not on the map.
+        let mut graph = row(&[LAKE, GHOST]);
+        assign_moisture(&mut graph);
+        assign_biomes(&mut graph);
+        assert_eq!(graph.regions[LAKE].biome, Lake);
+    }
+
+    #[test]
+    fn moisture_ignores_the_elevation() {
+        // `Input` ignores the distance, leaving elevation as a function of noise only.
+        for seed in SEEDS {
+            let mut graph = graph(MapSettings {
+                reshape_fn: ReshapingFn::Input,
+                ..seeded(seed)
+            });
+            let before = moistures(&graph);
+            assert!(before.iter().any(|&m| m > 0.), "seed {seed}: dry map");
+            for corner in &mut graph.corners {
+                corner.elevation = 1. - corner.elevation;
+            }
+            for region in &mut graph.regions {
+                region.elevation = 1. - region.elevation;
+            }
+            assign_moisture(&mut graph);
+            assert_eq!(moistures(&graph), before, "seed {seed}");
+        }
+    }
+
+    /// Land of the map with a given elevation, moisture and coast.
+    fn land(elevation: f32, moisture: f32, coast: bool) -> Region {
+        Region {
+            elevation,
+            moisture,
+            coast,
+            ..region(true, false, false)
+        }
+    }
+
+    fn biomes(regions: Vec<Region>) -> Vec<Biome> {
+        let mut graph = MapGraph {
+            regions,
+            corners: vec![],
+        };
+        assign_biomes(&mut graph);
+        graph.regions.iter().map(|r| r.biome).collect()
+    }
+
+    #[test]
+    fn biome_matrix() {
+        // One region per cell of the matrix, in the order of the design.
+        let mut regions = vec![];
+        for elevation in [0.9, 0.8, 0.7, 0.6] {
+            for moisture in [5.5, 4.5, 3.5, 2.5, 1.5, 0.5] {
+                regions.push(land(elevation, moisture / 6., false));
+            }
+        }
+        assert_eq!(biomes(regions.clone()), DESIGN.concat());
+
+        // Neither the water nor the ghosts shift the quarters of the land.
+        for (elevation, flags) in [
+            (0.1, (true, true, true)),
+            (0.2, (true, true, false)),
+            (0., (false, false, false)),
+            (1., (false, false, false)),
+        ] {
+            let (in_map, water, ocean) = flags;
+            regions.extend((0..20).map(|_| Region {
+                elevation,
+                ..region(in_map, water, ocean)
+            }));
+        }
+        let biomes = biomes(regions);
+        assert_eq!(biomes[..24], DESIGN.concat());
+        assert_eq!(biomes[24..64], [[Ocean; 20], [Lake; 20]].concat());
+    }
+
+    #[test]
+    fn biome_matrix_includes_the_ends_of_each_zone() {
+        // Four elevations: one per quarter. A sixth starts at its lower bound.
+        let row = |moisture| {
+            let heights = [0.9, 0.8, 0.7, 0.6];
+            biomes(heights.map(|e| land(e, moisture, false)).to_vec())
+        };
+        let column = |wetness: usize| DESIGN.map(|row| row[wetness]);
+        assert_eq!(row(1.), column(0));
+        assert_eq!(row(0.5), column(2));
+        assert_eq!(row(0.4999), column(3));
+        assert_eq!(row(0.), column(5));
+
+        // A plateau is a single zone, the lowest when nothing lies below.
+        let plateau = biomes(vec![land(0.7, 0., false); 8]);
+        assert_eq!(plateau, [SubtropicalDesert; 8]);
+    }
+
+    #[test]
+    fn biome_matrix_leaves_the_low_coasts_to_the_beach() {
+        let coasts = [0.6, 0.7, 0.8, 0.9].map(|e| land(e, 1., true));
+        assert_eq!(
+            biomes(coasts.to_vec()),
+            [Beach, TemperateRainForest, Taiga, Snow]
+        );
+    }
+
+    #[test]
+    fn biome_matrix_covers_real_maps() {
+        let mut seen = vec![];
+        for seed in SEEDS {
+            let graph = graph(seeded(seed));
+            let land = land_regions(&graph);
+            for region in graph.regions.iter().filter(|r| r.in_map) {
+                let lower = land.iter().filter(|r| r.elevation < region.elevation);
+                let height = lower.count() as f32 / land.len() as f32;
+                let expected = if region.ocean {
+                    Ocean
+                } else if region.water {
+                    Lake
+                } else if region.coast && height < 0.25 {
+                    Beach
+                } else {
+                    let row = 3 - (4. * height) as usize;
+                    let column = 5 - ((6. * region.moisture) as usize).min(5);
+                    DESIGN[row][column]
+                };
+                assert_eq!(region.biome, expected, "seed {seed}: {:?}", region.site);
+                if !seen.contains(&expected) {
+                    seen.push(expected);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 16, "biomes never met: {seen:?}");
+    }
+
+    #[test]
+    fn biome_matrix_colors_the_map() {
+        let gap = |a: [f32; 3], b: [f32; 3]| {
+            let gaps = a.iter().zip(&b).map(|(a, b)| (a - b).abs());
+            gaps.sum::<f32>()
+        };
+        let mut palette: Vec<Biome> = vec![Beach, Lake];
+        for biome in DESIGN.concat() {
+            if !palette.contains(&biome) {
+                palette.push(biome);
+            }
+        }
+        assert_eq!(palette.len(), 15);
+        for (i, a) in palette.iter().enumerate() {
+            for b in &palette[..i] {
+                let gap = gap(a.color().into(), b.color().into());
+                assert!(gap > 0.15, "{a:?} looks like {b:?}: {gap}");
+            }
+        }
+
+        for seed in SEEDS {
+            let graph = graph(seeded(seed));
+            let mut depths = vec![];
+            for region in graph.regions.iter().filter(|r| r.in_map) {
+                if region.ocean {
+                    depths.push((region.elevation, region.color));
+                    for biome in &palette {
+                        let gap = gap(region.color, biome.color().into());
+                        assert!(gap > 0.15, "{biome:?} looks like the ocean: {gap}");
+                    }
+                } else {
+                    let expected: [f32; 3] = region.biome.color().into();
+                    assert_eq!(region.color, expected, "{:?}", region.biome);
+                }
+            }
+            // The deeper, the darker.
+            depths.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let shades: Vec<_> = depths.iter().map(|d| d.1.iter().sum::<f32>()).collect();
+            assert!(shades.is_sorted(), "seed {seed}");
+            assert!(shades[shades.len() - 1] - shades[0] > 0.2, "seed {seed}");
+        }
+    }
+}

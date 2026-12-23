@@ -2,10 +2,13 @@ pub use nalgebra_glm as glm;
 use nalgebra_glm::Vec2;
 pub use rand;
 pub use spade;
+pub mod biomes;
 pub mod color;
 pub mod delaunay;
+pub mod graph;
 pub mod map;
-pub mod voronoi;
+pub mod rivers;
+pub mod water;
 
 pub type RawMat4 = [[f32; 4]; 4];
 #[inline]

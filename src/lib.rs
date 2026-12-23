@@ -2,9 +2,10 @@ use egui::{Context, Grid, Layout, SidePanel, TopBottomPanel, Ui, Widget};
 use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
 use math::color::PresetColors;
-use math::map::{DistanceFn, ReshapingFn};
+use math::map::{DistanceFn, MapSettings, ReshapingFn};
 use std::collections::HashMap;
 
+pub mod mesh;
 pub mod pipeline;
 pub mod tick;
 
@@ -82,9 +83,8 @@ pub struct State {
     pub quit: bool,
     pub show_sites: bool,
     pub regenerate: bool,
-    pub reshape_fn: ReshapingFn,
-    pub distance_fn: DistanceFn,
-    pub seed: u64,
+    /// Settings of the next generation.
+    pub settings: MapSettings,
 }
 
 impl Default for State {
@@ -96,9 +96,7 @@ impl Default for State {
             quit: false,
             show_sites: false,
             regenerate: false,
-            reshape_fn: ReshapingFn::Flat,
-            distance_fn: DistanceFn::Diagonal,
-            seed: 12345,
+            settings: MapSettings::default(),
         }
     }
 }
@@ -117,51 +115,109 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.end_row();
     ui.add(label("Distance"));
     egui::ComboBox::from_id_salt("distancefn").show_ui(ui, |ui| {
-        ui.selectable_value(&mut state.distance_fn, DistanceFn::Euclidean, "Euclidean");
-        ui.selectable_value(&mut state.distance_fn, DistanceFn::Euclidean2, "Euclidean2");
         ui.selectable_value(
-            &mut state.distance_fn,
+            &mut state.settings.distance_fn,
+            DistanceFn::Euclidean,
+            "Euclidean",
+        );
+        ui.selectable_value(
+            &mut state.settings.distance_fn,
+            DistanceFn::Euclidean2,
+            "Euclidean2",
+        );
+        ui.selectable_value(
+            &mut state.settings.distance_fn,
             DistanceFn::Hyperboloid,
             "Hyperboloid",
         );
-        ui.selectable_value(&mut state.distance_fn, DistanceFn::Squircle, "Squircle");
-        ui.selectable_value(&mut state.distance_fn, DistanceFn::SquareBump, "SquareBump");
         ui.selectable_value(
-            &mut state.distance_fn,
+            &mut state.settings.distance_fn,
+            DistanceFn::Squircle,
+            "Squircle",
+        );
+        ui.selectable_value(
+            &mut state.settings.distance_fn,
+            DistanceFn::SquareBump,
+            "SquareBump",
+        );
+        ui.selectable_value(
+            &mut state.settings.distance_fn,
             DistanceFn::TrigProduct,
             "TrigProduct",
         );
-        ui.selectable_value(&mut state.distance_fn, DistanceFn::Diagonal, "Diagonal");
-        ui.selectable_value(&mut state.distance_fn, DistanceFn::Manhattan, "Manhattan");
+        ui.selectable_value(
+            &mut state.settings.distance_fn,
+            DistanceFn::Diagonal,
+            "Diagonal",
+        );
+        ui.selectable_value(
+            &mut state.settings.distance_fn,
+            DistanceFn::Manhattan,
+            "Manhattan",
+        );
     });
     ui.end_row();
     ui.add(label("Reshaping"));
     egui::ComboBox::from_id_salt("reshapingfn").show_ui(ui, |ui| {
-        ui.selectable_value(&mut state.reshape_fn, ReshapingFn::Input, "Input");
-        ui.selectable_value(&mut state.reshape_fn, ReshapingFn::Flat, "Flat");
-        ui.selectable_value(&mut state.reshape_fn, ReshapingFn::Clamped, "Clamped");
-        ui.selectable_value(&mut state.reshape_fn, ReshapingFn::Linear, "Linear");
+        ui.selectable_value(&mut state.settings.reshape_fn, ReshapingFn::Input, "Input");
+        ui.selectable_value(&mut state.settings.reshape_fn, ReshapingFn::Flat, "Flat");
         ui.selectable_value(
-            &mut state.reshape_fn,
+            &mut state.settings.reshape_fn,
+            ReshapingFn::Clamped,
+            "Clamped",
+        );
+        ui.selectable_value(
+            &mut state.settings.reshape_fn,
+            ReshapingFn::Linear,
+            "Linear",
+        );
+        ui.selectable_value(
+            &mut state.settings.reshape_fn,
             ReshapingFn::LinearSteep,
             "LinearSteep",
         );
-        ui.selectable_value(&mut state.reshape_fn, ReshapingFn::Smooth, "Smooth");
-        ui.selectable_value(&mut state.reshape_fn, ReshapingFn::Smooth2, "Smooth2");
-        ui.selectable_value(&mut state.reshape_fn, ReshapingFn::Smooth3, "Smooth3");
         ui.selectable_value(
-            &mut state.reshape_fn,
+            &mut state.settings.reshape_fn,
+            ReshapingFn::Smooth,
+            "Smooth",
+        );
+        ui.selectable_value(
+            &mut state.settings.reshape_fn,
+            ReshapingFn::Smooth2,
+            "Smooth2",
+        );
+        ui.selectable_value(
+            &mut state.settings.reshape_fn,
+            ReshapingFn::Smooth3,
+            "Smooth3",
+        );
+        ui.selectable_value(
+            &mut state.settings.reshape_fn,
             ReshapingFn::ClampedLess,
             "ClampedLess",
         );
-        ui.selectable_value(&mut state.reshape_fn, ReshapingFn::SmoothLow, "SmoothLow");
-        ui.selectable_value(&mut state.reshape_fn, ReshapingFn::Smooth3Low, "Smooth3Low");
         ui.selectable_value(
-            &mut state.reshape_fn,
+            &mut state.settings.reshape_fn,
+            ReshapingFn::SmoothLow,
+            "SmoothLow",
+        );
+        ui.selectable_value(
+            &mut state.settings.reshape_fn,
+            ReshapingFn::Smooth3Low,
+            "Smooth3Low",
+        );
+        ui.selectable_value(
+            &mut state.settings.reshape_fn,
             ReshapingFn::Archipelago,
             "Archipelago",
         );
     });
+    ui.end_row();
+    ui.add(label("Sea level"));
+    ui.add(egui::Slider::new(&mut state.settings.sea_level, 0.0..=1.0).step_by(0.01));
+    ui.end_row();
+    ui.add(label("Rivers"));
+    ui.add(egui::Slider::new(&mut state.settings.river_count, 0..=50));
     ui.end_row();
 }
 
@@ -172,7 +228,7 @@ pub fn show_window(egui: &Context, state: &mut State) {
                 state.regenerate = true;
             }
             ui.add(label("Seed"));
-            ui.add(egui::Slider::new(&mut state.seed, 1..=2u64.pow(16)).logarithmic(true));
+            ui.add(egui::Slider::new(&mut state.settings.seed, 1..=2u64.pow(16)).logarithmic(true));
         });
     });
     SidePanel::left("my_side_panel")

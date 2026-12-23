@@ -1,12 +1,15 @@
-use std::collections::{BTreeSet, HashMap};
+//! Generation of a map: sites, graph, then elevation, water, rivers, biomes and colors.
+
 use std::f32::consts::FRAC_PI_2;
 
 use crate::spade::{InsertionError, Triangulation};
-use crate::voronoi::VoronoiCorner;
 use crate::{
+    biomes::{assign_biomes, assign_moisture, Biome},
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
-    voronoi::{VoronoiRegion, VoronoiVertex},
+    graph::{MapGraph, Region},
+    rivers::assign_rivers,
+    water::assign_water,
     Boundary,
 };
 use bracket_noise::prelude::*;
@@ -20,74 +23,91 @@ type CsTriangulation = NormalTriangulation;
 /// the domain expected by `DistanceFn`.
 const MAP_HALF_EXTENT: f32 = 32.0;
 
+/// Rings of ghost cells around the map: they close the cells of its border.
+const GHOST_RINGS: i32 = 2;
+
+/// Every parameter of a generation, set by the user.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapSettings {
+    pub seed: u64,
+    pub distance_fn: DistanceFn,
+    pub reshape_fn: ReshapingFn,
+    /// Elevation under which a corner is below water, usually in `[0, 1]`.
+    pub sea_level: f32,
+    /// Number of river sources, fewer when the highlands are too small.
+    pub river_count: usize,
+}
+
+impl Default for MapSettings {
+    fn default() -> Self {
+        Self {
+            seed: 12345,
+            distance_fn: DistanceFn::Diagonal,
+            reshape_fn: ReshapingFn::Linear,
+            sea_level: 0.5,
+            river_count: 10,
+        }
+    }
+}
+
 pub struct Map {
-    triangulation: CsTriangulation,
     boundary: Boundary,
-    regions: Vec<MapRegion>,
+    graph: MapGraph,
 }
 impl Map {
-    pub fn get_regions(&self) -> &Vec<MapRegion> {
-        &self.regions
+    /// Returns the `MapGraph` linking the regions and corners of the map.
+    pub fn graph(&self) -> &MapGraph {
+        &self.graph
     }
 
     pub fn get_boundary(&self) -> &Boundary {
         &self.boundary
     }
 
-    pub fn regenerate(&self, seed: u64, distance_fn: DistanceFn, reshape_fn: ReshapingFn) -> Self {
-        new_map(self.boundary.clone(), seed, distance_fn, reshape_fn)
+    /// Generates another `Map` in the same `Boundary`, from new `MapSettings`.
+    pub fn regenerate(&self, settings: MapSettings) -> Self {
+        new_map(self.boundary.clone(), settings)
     }
 }
 
-pub struct MapRegion {
-    pub site: Vec2,
-    pub vertices: Vec<VoronoiVertex>,
-    pub color: [f32; 3],
-}
-
-pub fn new_map(
-    boundary: Boundary,
-    seed: u64,
-    distance_fn: DistanceFn,
-    reshape_fn: ReshapingFn,
-) -> Map {
-    let points = generate_random_points(seed);
+/// Generates a `Map` from its `MapSettings`. The `Boundary` must stay within
+/// `MAP_HALF_EXTENT` of the origin, the only area surrounded by ghost cells.
+pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
+    debug_assert!(
+        [boundary.top_left(), boundary.bottom_right()]
+            .iter()
+            .all(|corner| corner.amax() <= MAP_HALF_EXTENT),
+        "the boundary exceeds the generated area"
+    );
+    let points = generate_random_points(settings.seed);
     let triangulation = init_triangulation_points(points).unwrap();
     let triangulation = init_triangulation_points(relax_sites(triangulation)).unwrap();
-    let mut regions = extract_voronoi_regions(&triangulation, &boundary);
+    let mut graph = MapGraph::from_triangulation(&triangulation, &boundary);
 
-    let elevation_map = assign_elevation_map(&regions, seed, distance_fn, reshape_fn);
-    let moisture_map = assign_moisture_map(&regions, seed);
-    let mut map_regions = vec![];
-    for (i, region) in regions.into_iter().enumerate() {
-        let color = get_biome_color(elevation_map[i], moisture_map[i]);
-        let mapr = MapRegion {
-            site: region.site,
-            vertices: region.vertices,
-            color: color.into(),
-        };
-        map_regions.push(mapr);
+    assign_elevation(&mut graph, &settings);
+    assign_water(&mut graph, settings.sea_level);
+    assign_rivers(&mut graph, settings.seed, settings.river_count);
+    assign_moisture(&mut graph);
+    assign_biomes(&mut graph);
+    for region in &mut graph.regions {
+        region.color = region_color(region, settings.sea_level).into();
     }
 
-    Map {
-        triangulation,
-        boundary,
-        regions: map_regions,
-    }
+    Map { boundary, graph }
 }
 
+/// Returns one jittered `Vec2` per unit cell of the map and of its ghost rings.
 fn generate_random_points(seed: u64) -> Vec<Vec2> {
-    let GRID_SIZE = 66;
-    let HALF_GRID = GRID_SIZE / 2;
-    let JITTER = 0.5f32;
+    const JITTER: f32 = 0.5;
+    let half_grid = MAP_HALF_EXTENT as i32 + GHOST_RINGS;
 
     let mut rng = StdRng::seed_from_u64(seed);
     let mut points = vec![];
 
-    for x in -HALF_GRID..HALF_GRID {
-        for y in -HALF_GRID..HALF_GRID {
-            let x = x as f32;
-            let y = y as f32;
+    for x in -half_grid..half_grid {
+        for y in -half_grid..half_grid {
+            let x = x as f32 + 0.5;
+            let y = y as f32 + 0.5;
             let x_displace = JITTER * (rng.random::<f32>() - rng.random::<f32>());
             let y_displace = JITTER * (rng.random::<f32>() - rng.random::<f32>());
             points.push(Vec2::new(x + x_displace, y + y_displace));
@@ -157,82 +177,10 @@ fn relax_sites(triangulation: CsTriangulation) -> Vec<Vec2> {
     relaxed_sites
 }
 
-fn extract_voronoi_regions(
-    triangulation: &CsTriangulation,
-    boundary: &Boundary,
-) -> Vec<VoronoiRegion> {
-    let (upper, lower) = {
-        let upper = boundary.top_right();
-        let upper = spade::Point2::new(upper.x, upper.y);
-        let lower = boundary.bottom_left();
-        let lower = spade::Point2::new(lower.x, lower.y);
-        (upper, lower)
-    };
-    let mut regions = vec![];
-    let mut corners = BTreeSet::new();
-    // let mut regions_neighbors = HashMap::new();
-
-    // for vertex in triangulation.get_vertices_in_rectangle(lower, upper) {
-    for vertex in triangulation.vertices() {
-        let region_site = vertex.data().position;
-
-        let region = vertex.as_voronoi_face();
-        let mut region_vertices = vec![];
-
-        for edge in vertex.out_edges() {
-            let voronoi_edge = edge.as_voronoi_edge();
-            let neighbor = edge.to().position();
-            match [voronoi_edge.from(), voronoi_edge.to()] {
-                [Inner(from), Inner(to)] => {
-                    let from = from.circumcenter();
-                    let to = to.circumcenter();
-                    let dir = voronoi_edge.direction_vector();
-                    let dir = Vec2::new(dir.x, dir.y);
-                    // if dir.norm_squared() > 4.0 {
-                    //     println!("inner/inner length > 2");
-                    // }
-                    // let neighbor = edge.to().position();
-
-                    corners.insert(VoronoiCorner::new(from.x, from.y));
-                    corners.insert(VoronoiCorner::new(to.x, to.y));
-                    region_vertices.push(VoronoiVertex::Inner(Vec2::new(to.x, to.y)));
-                    region_vertices.push(VoronoiVertex::Inner(Vec2::new(from.x, from.y)));
-                }
-                [Inner(from), Outer(edge)] | [Outer(edge), Inner(from)] => {
-                    let from = from.circumcenter();
-                    let from = Vec2::new(from.x, from.y);
-                    let dir = edge.direction_vector();
-                    let dir = Vec2::new(dir.x, dir.y);
-
-                    let dir = if dir.norm_squared() > 2.0 {
-                        dir.normalize()
-                    } else {
-                        dir
-                    };
-                    let outer_pt = from + dir;
-
-                    corners.insert(VoronoiCorner::new(from.x, from.y));
-                    corners.insert(VoronoiCorner::new(outer_pt.x, outer_pt.y));
-                    region_vertices.push(VoronoiVertex::Inner(outer_pt));
-                    region_vertices.push(VoronoiVertex::Inner(Vec2::new(from.x, from.y)));
-                }
-                [_, _] => {}
-            };
-        }
-        // regions_neighbors.insert(regions.len(), neighbors);
-        regions.push(VoronoiRegion::new(
-            Vec2::new(region_site.x, region_site.y),
-            region_vertices,
-        ));
-    }
-    println!("count corners: {}", corners.len());
-    regions
-}
-
-/// Builds the fractal noise shared by the elevation and moisture maps.
+/// Builds the fractal noise of the elevation.
 fn fractal_noise(seed: u64) -> FastNoise {
     let mut noise = FastNoise::seeded(seed);
-    noise.set_noise_type(NoiseType::Simplex);
+    noise.set_noise_type(NoiseType::SimplexFractal);
     noise.set_fractal_type(FractalType::FBM);
     noise.set_fractal_octaves(5);
     noise.set_fractal_gain(0.5);
@@ -241,117 +189,35 @@ fn fractal_noise(seed: u64) -> FastNoise {
     noise
 }
 
-fn assign_elevation_map(
-    regions: &[VoronoiRegion],
-    seed: u64,
-    distance_fn: DistanceFn,
-    reshape_fn: ReshapingFn,
-) -> Vec<f32> {
-    let noise = fractal_noise(seed);
-    regions
-        .iter()
-        .map(|region| {
-            let pos = region.site() / MAP_HALF_EXTENT;
-            let elevation = 1. + noise.get_noise(pos.x, pos.y);
-            let d = distance_fn.apply(pos.x, pos.y);
-            (1. + elevation - 1.5 * reshape_fn.apply(d, elevation)) / 2.
-        })
-        .collect()
-}
-
-fn assign_moisture_map(regions: &[VoronoiRegion], seed: u64) -> Vec<f32> {
-    // A distinct seed keeps moisture independent from elevation.
-    let noise = fractal_noise(seed.wrapping_add(1));
-    regions
-        .iter()
-        .map(|region| {
-            let pos = region.site() / MAP_HALF_EXTENT;
-            (1. - noise.get_noise(pos.x, pos.y)) / 2.
-        })
-        .collect()
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-pub enum Biome {
-    Abyss,
-    Ocean,
-    Coast,
-    Beach,
-    Mountain,
-    SnowyMountain,
-    GrassLand,
-    Desert,
-    Forest,
-    Volcan,
-}
-impl Biome {
-    pub fn from(e: f32, m: f32) -> Self {
-        if e < 0.08 {
-            Self::Ocean
-        } else if e < 0.1 {
-            Self::Coast
-        } else if e < 0.15 {
-            Self::Beach
-        } else if e > 0.6 {
-            if m > 0.6 {
-                Self::SnowyMountain
-            } else {
-                Self::Mountain
-            }
-        } else if e <= 0.6 {
-            if m < 0.3 {
-                Self::Desert
-            } else if m < 0.6 {
-                Self::GrassLand
-            } else {
-                Self::Forest
-            }
-        } else {
-            Self::GrassLand
-        }
+/// Sets the elevation of every corner, then of every region as their mean.
+pub(crate) fn assign_elevation(graph: &mut MapGraph, settings: &MapSettings) {
+    let noise = fractal_noise(settings.seed);
+    for corner in &mut graph.corners {
+        let pos = corner.pos / MAP_HALF_EXTENT;
+        let noise = (1. + noise.get_noise(pos.x, pos.y)) / 2.;
+        // Ghost corners lie beyond the map, where the distance may exceed 1.
+        let closeness = (1. - settings.distance_fn.apply(pos.x, pos.y)).clamp(0., 1.);
+        corner.elevation = settings.reshape_fn.apply(closeness, noise);
     }
-
-    pub fn to_color(&self) -> RGB {
-        match self {
-            Biome::Abyss => RGB::new(10, 11, 37),
-            Biome::Ocean => RGB::new(52, 57, 168),
-            Biome::Coast => RGB::new(104, 106, 187),
-            Biome::Beach => RGB::new(162, 169, 120),
-            Biome::Mountain => RGB::new(56, 46, 46),
-            Biome::SnowyMountain => RGB::new(255, 255, 255),
-            Biome::GrassLand => RGB::new(105, 184, 119),
-            Biome::Desert => RGB::new(184, 168, 105),
-            Biome::Forest => RGB::new(36, 85, 37),
-            Biome::Volcan => RGB::new(115, 27, 27),
-        }
+    for region in &mut graph.regions {
+        let corners = region.corners.iter().map(|&c| graph.corners[c].elevation);
+        region.elevation = corners.sum::<f32>() / region.corners.len().max(1) as f32;
     }
 }
 
-fn get_biome_color(elevation: f32, moisture: f32) -> RGB {
-    // return Biome::from(elevation, moisture).to_color();
-    let elevation = (elevation - 0.5) * 2.;
-    if elevation < 0. {
-        let r = 48. + 48. * elevation;
-        let g = 64. + 64. * elevation;
-        let b = 127. + 127. * elevation;
-        RGB::new_f32(r / 255., g / 255., b / 255.)
-    } else {
-        let moisture = moisture * (1. - elevation);
-        let elevation = elevation.powi(4);
-        let (r, g, b) = {
-            let r = 210. - 100. * moisture;
-            let g = 185. - 45. * moisture;
-            let b = 139. - 45. * moisture;
-            let r = 255. * elevation + r * (1. - elevation);
-            let g = 255. * elevation + g * (1. - elevation);
-            let b = 255. * elevation + b * (1. - elevation);
-            (r, g, b)
-        };
-        RGB::new_f32(r / 255., g / 255., b / 255.)
+/// Color of a region: that of its biome, the ocean darkening with its depth
+/// below the sea level.
+fn region_color(region: &Region, sea_level: f32) -> RGB {
+    let RGB { r, g, b } = region.biome.color();
+    if region.biome != Biome::Ocean {
+        return RGB { r, g, b };
     }
+    // Avoids 0 / 0 when the sea level is null.
+    let shade = (region.elevation / sea_level.max(f32::EPSILON)).clamp(0., 1.);
+    RGB::new_f32(r * shade, g * shade, b * shade)
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug)]
 pub enum DistanceFn {
     Euclidean,
     Euclidean2,
@@ -379,7 +245,7 @@ impl DistanceFn {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug)]
 pub enum ReshapingFn {
     Input,
     Flat,
@@ -395,6 +261,9 @@ pub enum ReshapingFn {
     Archipelago,
 }
 impl ReshapingFn {
+    /// Final elevation of a point, both arguments being in `[0, 1]`: `d: f32` is
+    /// its closeness to the center of the map (1 at the center, 0 at the edge)
+    /// and `e: f32` its noise.
     pub fn apply(&self, d: f32, e: f32) -> f32 {
         match self {
             ReshapingFn::Input => e,
@@ -441,63 +310,78 @@ pub fn bezier3(p0: f32, p1: f32, p2: f32, t: f32) -> f32 {
 mod tests {
     use super::*;
 
-    fn regions(seed: u64) -> Vec<VoronoiRegion> {
-        generate_random_points(seed)
-            .into_iter()
-            .map(|site| VoronoiRegion::new(site, vec![]))
-            .collect()
+    fn generate(seed: u64, reshape_fn: ReshapingFn) -> MapGraph {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        let settings = MapSettings {
+            seed,
+            reshape_fn,
+            ..MapSettings::default()
+        };
+        new_map(boundary, settings).graph
     }
 
     fn mean(values: &[f32]) -> f32 {
         values.iter().sum::<f32>() / values.len() as f32
     }
 
-    fn correlation(a: &[f32], b: &[f32]) -> f32 {
-        let (mean_a, mean_b) = (mean(a), mean(b));
-        let (mut cov, mut var_a, mut var_b) = (0., 0., 0.);
-        for (x, y) in a.iter().zip(b) {
-            cov += (x - mean_a) * (y - mean_b);
-            var_a += (x - mean_a).powi(2);
-            var_b += (y - mean_b).powi(2);
-        }
-        cov / (var_a * var_b).sqrt()
-    }
-
     #[test]
     fn test_same_seed_gives_same_map() {
-        let generate = |seed| {
-            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
-            let map = new_map(boundary, seed, DistanceFn::Diagonal, ReshapingFn::Flat);
-            let regions = map.get_regions().iter();
-            regions.map(|r| (r.site, r.color)).collect::<Vec<_>>()
-        };
-        assert!(generate(42) == generate(42));
-        assert!(generate(42) != generate(43));
+        let [map, again, other] = [42, 42, 43].map(|seed| generate(seed, ReshapingFn::Flat));
+        assert!(map == again);
+        // Both the cells and their colors depend on the seed.
+        let sites = |graph: &MapGraph| graph.regions.iter().map(|r| r.site).collect::<Vec<_>>();
+        let colors = |graph: &MapGraph| graph.regions.iter().map(|r| r.color).collect::<Vec<_>>();
+        assert!(sites(&map) != sites(&other));
+        assert!(colors(&map) != colors(&other));
     }
 
     #[test]
-    fn test_moisture_is_not_derived_from_elevation() {
-        // `Input` ignores the distance, leaving elevation as a function of noise only.
-        for seed in 1..=10 {
-            let regions = regions(seed);
-            let elevation =
-                assign_elevation_map(&regions, seed, DistanceFn::Diagonal, ReshapingFn::Input);
-            let moisture = assign_moisture_map(&regions, seed);
-            let r = correlation(&elevation, &moisture);
-            assert!(r.abs() < 0.8, "seed {seed}: correlation {r}");
+    fn every_octave_shapes_the_noise() {
+        let sample = |octaves| {
+            let mut noise = fractal_noise(42);
+            noise.set_fractal_octaves(octaves);
+            let at = |i: i32| noise.get_noise(i as f32 / 50., 0.3);
+            (-50..=50).map(at).collect::<Vec<_>>()
+        };
+        for octaves in 1..5 {
+            assert!(sample(octaves) != sample(octaves + 1), "octave {octaves}");
+        }
+    }
+
+    fn ocean_color(elevation: f32, sea_level: f32) -> [f32; 3] {
+        let region = Region {
+            elevation,
+            biome: Biome::Ocean,
+            ..Region::default()
+        };
+        region_color(&region, sea_level).into()
+    }
+
+    #[test]
+    fn the_ocean_darkens_with_its_depth_below_the_sea_level() {
+        assert_eq!(ocean_color(0.25, 0.5), ocean_color(0.375, 0.75));
+        let (deep, shallow) = (ocean_color(0.1, 0.5), ocean_color(0.4, 0.5));
+        assert!(deep
+            .iter()
+            .zip(&shallow)
+            .all(|(deep, shallow)| deep < shallow));
+        // The mean elevation may rise above the sea, and the sea level be null.
+        let lightest: [f32; 3] = Biome::Ocean.color().into();
+        assert_eq!(ocean_color(0.7, 0.5), lightest);
+        for sea_level in [0., 1.] {
+            let color = ocean_color(sea_level, sea_level);
+            assert!(color.iter().all(|c| (0.0..=1.0).contains(c)), "{color:?}");
         }
     }
 
     #[test]
     fn test_flat_reshaping_lowers_the_edges() {
-        let regions = regions(42);
-        let elevation = assign_elevation_map(&regions, 42, DistanceFn::Diagonal, ReshapingFn::Flat);
+        let regions = generate(42, ReshapingFn::Flat).regions;
         let mean_where = |keep: fn(f32) -> bool| {
-            let kept = regions.iter().zip(&elevation);
-            let kept = kept.filter(|(r, _)| keep(r.site().x.abs().max(r.site().y.abs())));
-            mean(&kept.map(|(_, e)| *e).collect::<Vec<_>>())
+            let kept = regions.iter();
+            let kept = kept.filter(|r| keep(r.site.x.abs().max(r.site.y.abs())));
+            mean(&kept.map(|r| r.elevation).collect::<Vec<_>>())
         };
-        // The falloff alone accounts for 0.75 between the center and the border.
         assert!(mean_where(|d| d < 8.) - mean_where(|d| d > 28.) > 0.4);
     }
 }

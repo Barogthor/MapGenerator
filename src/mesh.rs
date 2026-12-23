@@ -1,0 +1,299 @@
+//! Conversion of the map graph into vertices, independent of any window.
+
+use math::biomes::FRESH_WATER_COLOR;
+use math::color::PresetColors;
+use math::glm::Vec2;
+use math::graph::{MapGraph, Region};
+
+use crate::VertexColor;
+
+/// Height of the rivers, above the outlines that run along the same edges.
+const RIVER_Z: f32 = 2.;
+
+/// Fills every region of the map: a `Vec<VertexColor>` of counterclockwise
+/// triangles, one per edge of the cell. Ghost regions are skipped.
+pub fn region_triangles(graph: &MapGraph) -> Vec<VertexColor> {
+    let mut vertices = vec![];
+    for region in map_regions(graph) {
+        for [from, to] in edges(graph, region) {
+            for pos in [region.site, from, to] {
+                vertices.push(VertexColor::new(pos.x, pos.y, 0.0, region.color));
+            }
+        }
+    }
+    vertices
+}
+
+/// Outlines every region of the map: a `Vec<VertexColor>` holding two vertices
+/// per cell edge, as expected by a `LinesList`. Ghost regions are skipped.
+pub fn region_outlines(graph: &MapGraph) -> Vec<VertexColor> {
+    map_regions(graph)
+        .flat_map(|region| edges(graph, region))
+        .flatten()
+        .map(|pos| VertexColor::new(pos.x, pos.y, 1.0, PresetColors::BLACK.into()))
+        .collect()
+}
+
+/// Sites of the regions of the map, one `VertexColor` each. Ghost regions are skipped.
+pub fn region_sites(graph: &MapGraph) -> Vec<VertexColor> {
+    map_regions(graph)
+        .map(|region| region.site)
+        .map(|pos| VertexColor::new(pos.x, pos.y, 1.0, PresetColors::RED.into()))
+        .collect()
+}
+
+/// Draws the rivers: a `Vec<VertexColor>` of two counterclockwise triangles per
+/// corner a river leaves, as OpenGL does not guarantee thick lines.
+pub fn river_triangles(graph: &MapGraph) -> Vec<VertexColor> {
+    let mut vertices = vec![];
+    for corner in graph.corners.iter().filter(|c| c.river_flow > 0) {
+        let Some(next) = corner.downhill else {
+            continue;
+        };
+        let (from, to) = (corner.pos, graph.corners[next].pos);
+        // Nothing to draw between two corners at the same place.
+        let Some(direction) = (to - from).try_normalize(f32::EPSILON) else {
+            continue;
+        };
+        let along = direction * river_width(corner.river_flow) / 2.;
+        let side = Vec2::new(-along.y, along.x);
+        // Overlapping the next quad fills the gap where the river turns.
+        let (from, to) = (from - along, to + along);
+        let [a, b, c, d] = [from - side, to - side, to + side, from + side];
+        for pos in [a, b, c, a, c, d] {
+            vertices.push(VertexColor::new(
+                pos.x,
+                pos.y,
+                RIVER_Z,
+                FRESH_WATER_COLOR.into(),
+            ));
+        }
+    }
+    vertices
+}
+
+/// Width of a river, in map units: its section grows like its flow.
+fn river_width(flow: u32) -> f32 {
+    0.12 * (flow as f32).sqrt()
+}
+
+fn map_regions(graph: &MapGraph) -> impl Iterator<Item = &Region> {
+    graph.regions.iter().filter(|region| region.in_map)
+}
+
+/// Both ends of every edge of a region, counterclockwise.
+fn edges<'a>(graph: &'a MapGraph, region: &'a Region) -> impl Iterator<Item = [Vec2; 2]> + 'a {
+    let next = region.corners.iter().cycle().skip(1);
+    let ends = region.corners.iter().zip(next);
+    ends.map(|(&from, &to)| [graph.corners[from].pos, graph.corners[to].pos])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use math::graph::Corner;
+    use math::map::{new_map, MapSettings};
+    use math::Boundary;
+
+    const MAP_COLOR: [f32; 3] = [0.1, 0.2, 0.3];
+
+    /// A square cell of area 4 in the map, next to a ghost triangle.
+    fn square_and_ghost() -> MapGraph {
+        let corner = |x, y| Corner {
+            pos: Vec2::new(x, y),
+            ..Corner::default()
+        };
+        let region = |x, y, in_map, corners| Region {
+            site: Vec2::new(x, y),
+            in_map,
+            corners,
+            color: if in_map { MAP_COLOR } else { [1.; 3] },
+            ..Region::default()
+        };
+        MapGraph {
+            regions: vec![
+                region(2., 0., false, vec![1, 4, 2]),
+                region(0.2, 0.1, true, vec![0, 1, 2, 3]),
+            ],
+            corners: vec![
+                corner(-1., -1.),
+                corner(1., -1.),
+                corner(1., 1.),
+                corner(-1., 1.),
+                corner(3., 0.),
+            ],
+        }
+    }
+
+    fn position(vertex: &VertexColor) -> Vec2 {
+        Vec2::new(vertex.position[0], vertex.position[1])
+    }
+
+    /// Signed area of a polygon, positive when counterclockwise.
+    fn area(points: &[Vec2]) -> f32 {
+        let next = points.iter().cycle().skip(1);
+        points.iter().zip(next).map(|(a, b)| a.perp(b)).sum::<f32>() / 2.
+    }
+
+    /// Checks that `triangles` cover the outline exactly once, without any other vertex.
+    fn assert_filled(triangles: &[VertexColor], site: Vec2, outline: &[Vec2]) {
+        assert_eq!(triangles.len(), 3 * outline.len(), "site {site:?}");
+        let mut total = 0.;
+        let mut edges = vec![];
+        for triangle in triangles.chunks(3) {
+            let points: Vec<_> = triangle.iter().map(position).collect();
+            let signed = area(&points);
+            assert!(signed >= 0., "site {site:?}: clockwise triangle, culled");
+            assert_eq!(points[0], site);
+            total += signed;
+            edges.push([points[1], points[2]]);
+        }
+        let expected = area(outline);
+        assert!(
+            (total - expected).abs() < 1e-3,
+            "site {site:?}: filled area {total}, cell area {expected}"
+        );
+        for (i, &from) in outline.iter().enumerate() {
+            let edge = [from, outline[(i + 1) % outline.len()]];
+            let count = edges.iter().filter(|&&e| e == edge).count();
+            assert_eq!(
+                count, 1,
+                "site {site:?}: edge {edge:?} filled {count} times"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cell_is_filled_exactly_once() {
+        let graph = square_and_ghost();
+        let mut triangles = region_triangles(&graph);
+        triangles.retain(|v| v.color == MAP_COLOR);
+        let outline: Vec<_> = graph.corners[..4].iter().map(|c| c.pos).collect();
+        assert_filled(&triangles, graph.regions[1].site, &outline);
+    }
+
+    #[test]
+    fn ghost_cells_are_never_drawn() {
+        let graph = square_and_ghost();
+        assert_eq!(region_triangles(&graph).len(), 3 * 4);
+        assert_eq!(region_outlines(&graph).len(), 2 * 4);
+        assert_eq!(region_sites(&graph).len(), 1);
+        for vertex in region_triangles(&graph) {
+            assert_eq!(vertex.color, MAP_COLOR);
+        }
+        for vertex in region_outlines(&graph) {
+            assert_ne!(position(&vertex), graph.corners[4].pos);
+        }
+        let sites = region_sites(&graph);
+        assert_eq!(position(&sites[0]), graph.regions[1].site);
+    }
+
+    #[test]
+    fn outlines_list_both_ends_of_every_edge() {
+        let graph = square_and_ghost();
+        let outlines = region_outlines(&graph);
+        let edges: Vec<_> = outlines.chunks(2).map(|e| [&e[0], &e[1]]).collect();
+        let edges: Vec<_> = edges.iter().map(|e| e.map(position)).collect();
+        let pos = |c: usize| graph.corners[c].pos;
+        let expected = [[0, 1], [1, 2], [2, 3], [3, 0]].map(|e| e.map(pos));
+        assert_eq!(edges, expected);
+    }
+
+    #[test]
+    fn every_cell_of_a_real_map_is_filled() {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        let map = new_map(boundary, MapSettings::default());
+        let graph = map.graph();
+        let cells: Vec<_> = graph.regions.iter().filter(|r| r.in_map).collect();
+        assert!(!cells.is_empty(), "no region in the map");
+
+        let triangles = region_triangles(graph);
+        let mut rest = &triangles[..];
+        for region in cells {
+            let outline: Vec<_> = region
+                .corners
+                .iter()
+                .map(|&c| graph.corners[c].pos)
+                .collect();
+            let (own, others) = rest.split_at(3 * outline.len());
+            assert_filled(own, region.site, &outline);
+            assert!(own.iter().all(|v| v.color == region.color));
+            rest = others;
+        }
+        assert!(rest.is_empty(), "{} extra vertices", rest.len());
+    }
+
+    /// Corners linked in a row by a river, with their position and flow.
+    fn river(corners: &[(f32, f32, u32)]) -> MapGraph {
+        let corners = corners.iter().enumerate().map(|(i, &(x, y, river_flow))| {
+            let next = i + 1;
+            Corner {
+                pos: Vec2::new(x, y),
+                downhill: (next < corners.len()).then_some(next),
+                river_flow,
+                ..Corner::default()
+            }
+        });
+        MapGraph {
+            regions: vec![],
+            corners: corners.collect(),
+        }
+    }
+
+    /// Extent of a quad across and along a unit direction, relative to `origin`.
+    fn extent(quad: &[VertexColor], origin: Vec2, direction: Vec2) -> [(f32, f32); 2] {
+        [Vec2::new(-direction.y, direction.x), direction].map(|axis| {
+            let offsets = quad.iter().map(|v| (position(v) - origin).dot(&axis));
+            offsets.fold((f32::MAX, f32::MIN), |(min, max), o| {
+                (min.min(o), max.max(o))
+            })
+        })
+    }
+
+    #[test]
+    fn river_width_grows_with_the_flow() {
+        // A slanted river, twice as long as wide: 5 units per step.
+        let graph = river(&[(1., 2., 1), (4., 6., 2), (7., 10., 9), (10., 14., 9)]);
+        let direction = Vec2::new(0.6, 0.8);
+        let vertices = river_triangles(&graph);
+        assert_eq!(vertices.len(), 3 * 6, "one quad per step");
+        let mut widths = vec![];
+        for (quad, corner) in vertices.chunks(6).zip(&graph.corners) {
+            let [(left, right), (start, end)] = extent(quad, corner.pos, direction);
+            assert!((left + right).abs() < 1e-4, "off the edge: {left}, {right}");
+            assert!(start <= 0. && end >= 5., "too short: {start} to {end}");
+            let areas = quad
+                .chunks(3)
+                .map(|t| area(&[position(&t[0]), position(&t[1]), position(&t[2])]));
+            let areas: Vec<_> = areas.collect();
+            assert!(areas.iter().all(|&a| a > 0.), "clockwise triangle, culled");
+            let expected = (right - left) * (end - start);
+            assert!((areas.iter().sum::<f32>() - expected).abs() < 1e-3);
+            widths.push(right - left);
+        }
+        assert!(widths[0] > 0.);
+        assert!(widths.is_sorted_by(|a, b| a < b), "{widths:?}");
+        // The width follows the square root of the flow: 9 rivers are 3 times wider than one.
+        assert!((widths[2] / widths[0] - 3.).abs() < 1e-3, "{widths:?}");
+    }
+
+    #[test]
+    fn river_width_is_null_without_flow() {
+        assert!(river_triangles(&river(&[(0., 0., 0), (1., 0., 0)])).is_empty());
+        // Two corners at the same place leave nothing to draw, not a NaN.
+        let vertices = river_triangles(&river(&[(0., 0., 1), (0., 0., 1), (1., 0., 1)]));
+        assert_eq!(vertices.len(), 6);
+        assert!(vertices
+            .iter()
+            .all(|v| position(v).iter().all(|x| x.is_finite())));
+    }
+
+    #[test]
+    fn rivers_cover_the_outlines() {
+        let graph = river(&[(0., 0., 1), (1., 0., 1)]);
+        let outline = region_outlines(&square_and_ghost())[0].position[2];
+        assert!(river_triangles(&graph)
+            .iter()
+            .all(|v| v.position[2] > outline));
+    }
+}
