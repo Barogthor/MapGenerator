@@ -134,8 +134,9 @@ fn raw_moisture(graph: &MapGraph) -> Vec<f32> {
     while let Some(c) = queue.pop_front() {
         for &next in &graph.corners[c].adjacent {
             // The nearest source comes first: a corner is never reached wetter later.
-            if moisture[next] == 0. {
-                moisture[next] = moisture[c] * MOISTURE_DECAY;
+            let decayed = moisture[c] * MOISTURE_DECAY;
+            if decayed > moisture[next] {
+                moisture[next] = decayed;
                 queue.push_back(next);
             }
         }
@@ -354,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn without_fresh_water_the_land_is_dry() {
+    fn moisture_decays_from_fresh_water_and_is_null_without_it() {
         let mut graph = row(&[OCEAN, LAND, LAND, LAND]);
         graph.corners[2].moisture = 0.7;
         graph.regions[LAND].moisture = 0.7;
@@ -392,11 +393,9 @@ mod tests {
         let mut graph = row(&[LAND, LAND, LAND, LAND, OCEAN]);
         graph.corners[2].river_flow = 1;
         assign_moisture(&mut graph);
-        assert_close(
-            &moistures(&graph)[..4],
-            &[0., 1. / 3., 1., 2. / 3.],
-            "ranks",
-        );
+        // The salt water keeps its raw moisture, two steps away from the river.
+        let expected = [0., 1. / 3., 1., 2. / 3., 0.81];
+        assert_close(&moistures(&graph), &expected, "ranks");
 
         for seed in SEEDS {
             let graph = self::graph(seeded(seed));
