@@ -68,7 +68,10 @@ It should inspire itself with architecture coming from game engines to optimize 
 - `map.rs` - Core map generation with configurable distance/reshaping functions
 - `delaunay.rs` - Wrapper around Spade library for Delaunay triangulation  
 - `graph.rs` - `MapGraph`: Voronoi regions, corners and their adjacency, built from the triangulation
-- `color.rs` - Biome color assignment based on elevation/moisture
+- `water.rs` - Ocean, lakes and coasts, from the sea level
+- `rivers.rs` - Rivers flowing from the highlands to the ocean
+- `biomes.rs` - Moisture spread from the fresh water, then biomes and their colors
+- `color.rs` - Color types and presets
 
 **Rendering System (main crate):**
 - `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points)
@@ -81,9 +84,10 @@ It should inspire itself with architecture coming from game engines to optimize 
 2. Apply Lloyd relaxation for better distribution
 3. Create Delaunay triangulation using Spade
 4. Build the graph of Voronoi regions and corners from the triangulation
-5. Apply noise functions for elevation/moisture
-6. Assign biomes based on elevation+moisture thresholds
-7. Render in real-time with interactive camera controls
+5. Compute the elevation from noise, distance and reshaping functions
+6. Split water into ocean and lakes, then trace the rivers
+7. Spread moisture from lakes and rivers, then assign biomes from elevation and moisture
+8. Render in real-time with interactive camera controls
 
 ### Dependencies and Key Libraries
 - **Spade** - Robust 2D Delaunay triangulation
@@ -100,7 +104,6 @@ Custom GLSL shaders handle three render passes:
 
 ### State Management
 The `State` struct in `lib.rs` manages:
-- Current distance function (Euclidean, Manhattan, etc.)
-- Reshaping function (Linear, Smooth, Archipelago)
+- `MapSettings`: seed, distance and reshaping functions, sea level, number of rivers
 - UI state and camera parameters
 - Background color presets
