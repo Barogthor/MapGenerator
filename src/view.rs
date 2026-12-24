@@ -2,6 +2,7 @@
 
 use std::f32::consts::TAU;
 
+use math::boundaries::BoundaryKind;
 use math::graph::Region;
 use math::map::MapSettings;
 
@@ -60,6 +61,33 @@ fn plate_color(region: &Region, plate_count: usize) -> [f32; 3] {
         let angle = TAU * (region.plate as f32 / plate_count as f32 + channel / 3.);
         lightness + 0.24 * angle.sin()
     })
+}
+
+/// Color of a `BoundaryKind` in the view of the plates, as a `[f32; 3]`: more vivid
+/// than any plate.
+pub fn boundary_color(kind: BoundaryKind) -> [f32; 3] {
+    match kind {
+        BoundaryKind::Collision => [1., 0., 1.],
+        BoundaryKind::Cordillera => [1., 0., 0.],
+        BoundaryKind::Arc => [1., 0.5, 0.],
+        BoundaryKind::Trench => [0., 0.2, 1.],
+        BoundaryKind::Rift => [1., 1., 0.],
+        BoundaryKind::Ridge => [0., 1., 1.],
+        BoundaryKind::Transform => [1., 1., 1.],
+    }
+}
+
+/// What a `BoundaryKind` stands for, in a few words: the `&str` of the legend.
+pub fn boundary_label(kind: BoundaryKind) -> &'static str {
+    match kind {
+        BoundaryKind::Collision => "Collision: continents crash",
+        BoundaryKind::Cordillera => "Cordillera: ocean sinks under it",
+        BoundaryKind::Arc => "Island arc: ocean sinks under it",
+        BoundaryKind::Trench => "Trench: sinks under the other plate",
+        BoundaryKind::Rift => "Rift: continent splits",
+        BoundaryKind::Ridge => "Ridge: ocean spreads",
+        BoundaryKind::Transform => "Transform: plates slide",
+    }
 }
 
 /// Color between two others, `ratio: f32` going from 0 to 1.
@@ -161,6 +189,39 @@ mod tests {
                         assert!(distance(land, lands) > gap, "land of {case}");
                         assert!(distance(seas, sea) > gap, "sea of {case}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_boundaries_stand_out_from_each_other_and_from_the_plates() {
+        let color = boundary_color;
+        for (i, a) in BoundaryKind::ALL.into_iter().enumerate() {
+            assert!(color(a).iter().all(|c| (0.0..=1.0).contains(c)), "{a:?}");
+            // The line between both sides is black.
+            assert!(distance(color(a), [0.; 3]) > 0.45, "{a:?}");
+            for b in &BoundaryKind::ALL[..i] {
+                let gap = distance(color(a), color(*b));
+                assert!(gap > 0.45, "{a:?} and {b:?}: {gap}");
+                assert_ne!(boundary_label(a), boundary_label(*b));
+            }
+            // A kind only runs over the crust it changes, except the slides.
+            let crusts: &[bool] = match a {
+                BoundaryKind::Transform => &[true, false],
+                BoundaryKind::Collision | BoundaryKind::Cordillera | BoundaryKind::Rift => &[true],
+                BoundaryKind::Trench | BoundaryKind::Arc | BoundaryKind::Ridge => &[false],
+            };
+            let settings = MapSettings::default();
+            for plate in 0..settings.plate_count {
+                for &continental in crusts {
+                    let region = Region {
+                        plate,
+                        continental,
+                        ..Region::default()
+                    };
+                    let gap = distance(color(a), View::Plates.color(&region, &settings));
+                    assert!(gap > 0.25, "{a:?} on plate {plate}, {continental}: {gap}");
                 }
             }
         }

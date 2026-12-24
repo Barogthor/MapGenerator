@@ -1,11 +1,12 @@
-use egui::{Context, Grid, Layout, Rect, SidePanel, TopBottomPanel, Ui, Widget};
+use egui::{Color32, Context, Grid, Layout, Rect, SidePanel, TopBottomPanel, Ui, Widget};
 use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
+use math::boundaries::BoundaryKind;
 use math::color::PresetColors;
 use math::map::{DistanceFn, MapSettings, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use std::collections::HashMap;
-use view::View;
+use view::{boundary_color, boundary_label, View};
 
 pub mod camera;
 pub mod mesh;
@@ -271,6 +272,25 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.end_row();
 }
 
+/// Color of a `BoundaryKind` in the interface, the same as on the map.
+fn swatch_color(kind: BoundaryKind) -> Color32 {
+    let [r, g, b] = boundary_color(kind).map(|channel| (255. * channel).round() as u8);
+    Color32::from_rgb(r, g, b)
+}
+
+/// Tells what the colors along the boundaries of the plates stand for.
+fn show_boundary_legend(ui: &mut Ui) {
+    ui.separator();
+    ui.label("Boundaries");
+    for kind in BoundaryKind::ALL {
+        ui.horizontal(|ui| {
+            let (swatch, _) = ui.allocate_exact_size(egui::vec2(16., 10.), egui::Sense::hover());
+            ui.painter().rect_filled(swatch, 0., swatch_color(kind));
+            ui.label(boundary_label(kind));
+        });
+    }
+}
+
 /// Runs the interface: returns the `Rect` its panels leave free for the map.
 pub fn show_window(egui: &Context, state: &mut State) -> Rect {
     TopBottomPanel::top("my_top_bar").show(egui, |ui| {
@@ -292,6 +312,9 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
                 .show(ui, |ui| {
                     show_widgets(ui, state);
                 });
+            if state.view == View::Plates {
+                show_boundary_legend(ui);
+            }
         });
     egui.available_rect()
 }
@@ -299,6 +322,64 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{pos2, vec2, RawInput, Shape};
+
+    /// Shapes drawn by the real interface in a `View`.
+    fn shapes(view: View) -> Vec<Shape> {
+        let mut state = State {
+            view,
+            ..State::default()
+        };
+        let context = Context::default();
+        let mut shapes = vec![];
+        // The first frame only measures the interface.
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 680.))),
+                ..RawInput::default()
+            };
+            let output = context.run(input, |egui| {
+                show_window(egui, &mut state);
+            });
+            shapes = output.shapes.into_iter().map(|s| s.shape).collect();
+        }
+        shapes
+    }
+
+    /// Height of the middle of a text on the screen, `None` when it is not written.
+    fn height(shapes: &[Shape], label: &str) -> Option<f32> {
+        shapes.iter().find_map(|shape| match shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(shape.visual_bounding_rect().center().y)
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_plates_view_has_a_legend() {
+        let [plates, biomes, elevation] = [View::Plates, View::Biomes, View::Elevation].map(shapes);
+        for kind in BoundaryKind::ALL {
+            let label = boundary_label(kind);
+            let row = height(&plates, label);
+            let row = row.unwrap_or_else(|| panic!("no legend for {kind:?}"));
+            assert!((0.0..680.).contains(&row), "{kind:?} is out of the window");
+            // Its color, on the same row.
+            let [r, g, b] = boundary_color(kind).map(|channel| (255. * channel).round() as u8);
+            let swatch = plates.iter().any(|shape| match shape {
+                Shape::Rect(rect) => {
+                    rect.fill == Color32::from_rgb(r, g, b)
+                        && (rect.rect.center().y - row).abs() < 4.
+                }
+                _ => false,
+            });
+            assert!(swatch, "no color for {kind:?}");
+            for other in [&biomes, &elevation] {
+                assert!(height(other, "Generate").is_some());
+                assert_eq!(height(other, label), None);
+            }
+        }
+    }
 
     #[test]
     fn a_share_is_typed_as_a_percentage() {

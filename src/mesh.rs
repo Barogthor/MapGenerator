@@ -1,17 +1,23 @@
 //! Conversion of the map graph into vertices, independent of any window.
 
+use std::collections::HashMap;
+
 use math::biomes::FRESH_WATER_COLOR;
 use math::color::PresetColors;
 use math::glm::Vec2;
 use math::graph::{MapGraph, Region};
 
+use crate::view::boundary_color;
 use crate::VertexColor;
 
 /// Height of the rivers and arrows, above the outlines.
 const OVERLAY_Z: f32 = 2.;
 
-/// Height of the boundaries of the plates, between the outlines and the arrows.
+/// Height of the boundaries of the plates, between their strips and the arrows.
 const BOUNDARY_Z: f32 = 1.5;
+
+/// Height of the strips along the boundaries, between the outlines and the boundaries.
+const STRIP_Z: f32 = 1.25;
 
 /// Fills every region of the map: a `Vec<VertexColor>` of counterclockwise
 /// triangles, one per edge of the cell, in the color given by `color`. Ghost
@@ -87,17 +93,55 @@ pub fn plate_boundaries(graph: &MapGraph) -> Vec<VertexColor> {
     /// Width of the lines, in map units.
     const WIDTH: f32 = 0.3;
 
+    let edges = graph.plate_edges().map(|edge| edge.corners);
+    let lines = edges.flat_map(|corners| {
+        let ends = corners.map(|id| graph.corners[id].pos);
+        thick_line(ends, WIDTH, BOUNDARY_Z, PresetColors::BLACK.into())
+    });
+    lines.collect()
+}
+
+/// Colors both sides of the boundaries between the plates: a `Vec<VertexColor>` of
+/// two triangles per side of an edge, in the color of the `BoundaryKind` of its cell.
+pub fn boundary_strips(graph: &MapGraph) -> Vec<VertexColor> {
+    /// Width of a strip, in map units: the same at every size of the map.
+    const WIDTH: f32 = 0.6;
+
+    // Both sides of every edge: the cell, and the ends counterclockwise around it.
+    let sides = graph.plate_edges().flat_map(|edge| {
+        let ([first, second], [from, to]) = (edge.regions, edge.corners);
+        [(first, [from, to]), (second, [to, from])]
+    });
+    let sides: Vec<_> = sides.map(|(id, ends)| (&graph.regions[id], ends)).collect();
+
+    // Normal of the boundary of a plate at each corner, towards the plate: two strips
+    // in a row share it, which leaves neither gap nor overlap between them.
+    let mut normals: HashMap<(usize, usize), Vec2> = HashMap::new();
+    for (region, ends) in &sides {
+        let [from, to] = ends.map(|id| graph.corners[id].pos);
+        let along = to - from;
+        for corner in ends {
+            let normal = normals.entry((region.plate, *corner)).or_default();
+            *normal += Vec2::new(-along.y, along.x);
+        }
+    }
+
     let mut vertices = vec![];
-    for (id, region) in graph.regions.iter().enumerate().filter(|(_, r)| r.in_map) {
-        // The first edge is shared with the second neighbor, see `Region::corners`.
-        let neighbors = region.neighbors.iter().cycle().skip(1);
-        for (ends, &neighbor) in edges(graph, region).zip(neighbors) {
-            let other = &graph.regions[neighbor];
-            // Each edge belongs to two regions: only the first one draws it.
-            if id < neighbor && other.in_map && other.plate != region.plate {
-                let color = PresetColors::BLACK.into();
-                vertices.extend(thick_line(ends, WIDTH, BOUNDARY_Z, color));
-            }
+    for (region, ends) in sides {
+        let Some(boundary) = region.boundary else {
+            continue;
+        };
+        let [from, to] = ends.map(|id| graph.corners[id].pos);
+        let [inner_from, inner_to] = ends.map(|id| {
+            let normal = normals[&(region.plate, id)].try_normalize(f32::EPSILON);
+            graph.corners[id].pos + WIDTH * normal.unwrap_or_default()
+        });
+        let color = boundary_color(boundary.kind);
+        for [a, b, c] in [[from, to, inner_to], [from, inner_to, inner_from]] {
+            // Small cells zigzag within the strip, and may turn a triangle over.
+            let clockwise = (b - a).perp(&(c - a)) < 0.;
+            let triangle = if clockwise { [a, c, b] } else { [a, b, c] };
+            vertices.extend(triangle.map(|p| VertexColor::new(p.x, p.y, STRIP_Z, color)));
         }
     }
     vertices
@@ -414,11 +458,74 @@ mod tests {
     }
 
     #[test]
+    fn strips_show_the_kind_of_both_sides_of_the_boundaries() {
+        for size in [64, 192] {
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let settings = MapSettings {
+                size,
+                ..MapSettings::default()
+            };
+            let map = new_map(boundary, settings);
+            let graph = map.graph();
+            // Both sides of the edges between two plates: ends, then cell of this side.
+            let mut sides = vec![];
+            for region in graph.regions.iter().filter(|r| r.in_map) {
+                let neighbors = region.neighbors.iter().cycle().skip(1);
+                for (ends, &neighbor) in edges(graph, region).zip(neighbors) {
+                    let other = &graph.regions[neighbor];
+                    if other.in_map && other.plate != region.plate {
+                        sides.push((ends, region));
+                    }
+                }
+            }
+            let strips = boundary_strips(graph);
+            assert_eq!(strips.len(), 6 * sides.len(), "size {size}");
+            let mut quads: HashMap<_, Vec<_>> = HashMap::new();
+            for quad in strips.chunks(6) {
+                for vertex in quad {
+                    let key = vertex.position.map(f32::to_bits);
+                    quads.entry([key[0], key[1]]).or_default().push(quad);
+                }
+            }
+            let (mut drawn, mut length) = (0., 0.);
+            for (ends, region) in sides {
+                let kind = region.boundary.unwrap().kind;
+                let from = [ends[0].x.to_bits(), ends[0].y.to_bits()];
+                let mut near = quads.get(&from).into_iter().flatten().filter(|quad| {
+                    let holds = |end: &Vec2| quad.iter().any(|v| position(v) == *end);
+                    // Counterclockwise edges: the cell is on their left.
+                    let along = ends[1] - ends[0];
+                    let depths = quad.iter().map(|v| along.perp(&(position(v) - ends[0])));
+                    let inside = depths.sum::<f32>() >= 0.;
+                    inside && ends.iter().all(holds) && quad[0].color == boundary_color(kind)
+                });
+                let quad = near.next();
+                let quad = quad.unwrap_or_else(|| panic!("no {kind:?} at {ends:?}"));
+                for triangle in quad.chunks(3) {
+                    let area = area(&[0, 1, 2].map(|i| position(&triangle[i])));
+                    assert!(area >= 0., "clockwise triangle, culled");
+                    drawn += area;
+                }
+                length += (ends[1] - ends[0]).norm();
+            }
+            // As wide at every size.
+            let width = drawn / length;
+            assert!((0.3..0.8).contains(&width), "size {size}: {width} wide");
+            // Over the outlines, under the black line between the plates.
+            let outline = region_outlines(graph)[0].position[2];
+            let line = plate_boundaries(graph)[0].position[2];
+            let between = |v: &VertexColor| outline < v.position[2] && v.position[2] < line;
+            assert!(strips.iter().all(between));
+        }
+    }
+
+    #[test]
     fn arrows_show_where_the_plates_go() {
         let plate = |x, y, velocity| Plate {
             center: Vec2::new(x, y),
             velocity,
             rotation: 0.01,
+            density: 0.,
         };
         let graph = MapGraph {
             plates: vec![

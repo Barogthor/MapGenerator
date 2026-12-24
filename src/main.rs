@@ -17,8 +17,8 @@ use math::{float_eq, Boundary};
 use ui::{Binding, Gesture, Input};
 use MapGenerator::camera::MapCamera;
 use MapGenerator::mesh::{
-    plate_arrows, plate_boundaries, region_outlines, region_sites, region_triangles,
-    river_triangles,
+    boundary_strips, plate_arrows, plate_boundaries, region_outlines, region_sites,
+    region_triangles, river_triangles,
 };
 use MapGenerator::pipeline::{RegionPipeline, SitePipeline, WirePipeline};
 use MapGenerator::tick::{
@@ -316,7 +316,12 @@ impl ApplicationHandler for App {
 fn setup_filled_vertexes(map: &Map, view: View) -> Vec<VertexColor> {
     let mut vertexes = region_triangles(map.graph(), |region| view.color(region, map.settings()));
     vertexes.extend(match view {
-        View::Plates => [plate_boundaries(map.graph()), plate_arrows(map.graph())].concat(),
+        View::Plates => [
+            boundary_strips(map.graph()),
+            plate_boundaries(map.graph()),
+            plate_arrows(map.graph()),
+        ]
+        .concat(),
         View::Biomes | View::Elevation => river_triangles(map.graph(), map.cell_side()),
     });
     vertexes
