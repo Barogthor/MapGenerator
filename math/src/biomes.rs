@@ -25,6 +25,8 @@ pub enum Biome {
     TropicalRainForest,
     TropicalSeasonalForest,
     SubtropicalDesert,
+    /// Crater of an active volcano.
+    Lava,
 }
 
 impl Biome {
@@ -48,6 +50,7 @@ impl Biome {
             Self::TropicalRainForest => RGB::new(35, 100, 65),
             Self::TropicalSeasonalForest => RGB::new(75, 145, 60),
             Self::SubtropicalDesert => RGB::new(215, 180, 125),
+            Self::Lava => RGB::new(232, 72, 18),
         }
     }
 }
@@ -177,6 +180,39 @@ pub fn assign_biomes(graph: &mut MapGraph) {
             };
         }
     }
+    cover_volcanoes(graph);
+}
+
+/// Covers the active volcanoes of a `MapGraph` out of the water with dark rock, around a
+/// crater of lava.
+fn cover_volcanoes(graph: &mut MapGraph) {
+    /// Share of the radius of a volcano that the rock covers.
+    const ROCK: f32 = 0.5;
+
+    for volcano in graph.volcanoes.iter().filter(|v| v.active) {
+        let center = &graph.regions[volcano.region];
+        if center.water {
+            continue;
+        }
+        let (site, neighbors) = (center.site, center.neighbors.clone());
+        // In relief, the corners by the water are at its level: the lava would lie on a cliff.
+        let inland = !neighbors.iter().any(|&id| graph.regions[id].water);
+        for region in graph.regions.iter_mut().filter(|r| is_land(r)) {
+            if (region.site - site).norm() < ROCK * volcano.radius {
+                region.biome = Biome::Scorched;
+            }
+        }
+        // The cells may be larger than that.
+        for id in neighbors {
+            let region = &mut graph.regions[id];
+            if is_land(region) {
+                region.biome = Biome::Scorched;
+            }
+        }
+        if inland {
+            graph.regions[volcano.region].biome = Biome::Lava;
+        }
+    }
 }
 
 fn is_land(region: &Region) -> bool {
@@ -254,6 +290,7 @@ mod tests {
     fn row(corners: &[usize]) -> MapGraph {
         let mut graph = MapGraph {
             plates: vec![],
+            volcanoes: vec![],
             regions: vec![
                 region(true, false, false),
                 region(true, true, true),
@@ -558,6 +595,7 @@ mod tests {
     fn biomes(regions: Vec<Region>) -> Vec<Biome> {
         let mut graph = MapGraph {
             plates: vec![],
+            volcanoes: vec![],
             regions,
             corners: vec![],
         };

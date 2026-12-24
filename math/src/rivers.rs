@@ -161,6 +161,7 @@ mod tests {
         };
         let mut graph = MapGraph {
             plates: vec![],
+            volcanoes: vec![],
             regions: vec![
                 region(true, false, false),
                 region(true, true, true),

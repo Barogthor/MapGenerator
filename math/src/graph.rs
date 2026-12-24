@@ -11,6 +11,7 @@ use crate::delaunay::{
     DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
 };
 use crate::plates::Plate;
+use crate::volcanoes::Volcano;
 use crate::Boundary;
 
 /// A Voronoi cell.
@@ -83,6 +84,8 @@ pub struct MapGraph {
     pub regions: Vec<Region>,
     pub corners: Vec<Corner>,
     pub plates: Vec<Plate>,
+    /// Those along the boundaries of the plates, even under the sea.
+    pub volcanoes: Vec<Volcano>,
 }
 
 impl MapGraph {
@@ -122,6 +125,7 @@ impl MapGraph {
             regions: regions.collect(),
             corners: corners.collect(),
             plates: vec![],
+            volcanoes: vec![],
         }
     }
 

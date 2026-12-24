@@ -33,10 +33,19 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
     // A light erosion hardly changes the map, except the mouths of the rivers.
     let rough = settings.erosion.min(1.);
     let noise = roughness_noise(settings.seed);
+    let volcanoes = graph.volcanoes.iter().filter(|v| !v.active);
+    let volcanoes = volcanoes.map(|v| (graph.regions[v.region].site, v.radius));
+    let volcanoes: Vec<_> = volcanoes.collect();
     for (c, height) in heights.iter_mut().enumerate() {
         if is_land(graph.corners[c].elevation) {
+            let pos = graph.corners[c].pos;
             *height = height.max(0.);
-            *height += rough * roughness(graph.corners[c].pos, *height, &noise);
+            let rise = rough * roughness(pos, *height, &noise);
+            // The extinct volcanoes only wear: the irregularities cut into them.
+            let on_volcano = volcanoes
+                .iter()
+                .any(|&(site, radius)| (pos - site).norm() < radius);
+            *height += if on_volcano { -rise.abs() } else { rise };
         }
     }
     for _ in 0..PASSES {
