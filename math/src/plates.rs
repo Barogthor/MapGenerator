@@ -52,7 +52,7 @@ pub(crate) fn assign_plates(graph: &mut MapGraph, settings: &MapSettings) {
         assign_nearest_plate(graph, &sites, &warp);
         keep_one_piece(graph);
         // Almost always true at once: the cells rarely cut a plate that the sampling
-        // grid leaves whole.
+        // grid leaves whole. When they do, the seed gives other plates at this size.
         if sizes_within(graph, PLATE_SIZES) {
             break;
         }
