@@ -67,15 +67,16 @@ fn noise(rng: &mut StdRng, frequency: f32) -> FastNoise {
     noise
 }
 
-/// Deformation of the map, which makes the boundaries of the plates irregular.
+/// Deformation of the map, which bends the boundaries of the plates. Gentle and wide:
+/// a stronger one would give them necks and peninsulas.
 struct Warp([FastNoise; 2]);
 
 impl Warp {
     /// Largest move along each axis, in map units.
-    const STRENGTH: f32 = 9.;
+    const STRENGTH: f32 = 3.5;
 
     fn new(rng: &mut StdRng) -> Self {
-        Self([noise(rng, 1.5), noise(rng, 1.5)])
+        Self([noise(rng, 1.), noise(rng, 1.)])
     }
 
     fn apply(&self, point: Vec2) -> Vec2 {
@@ -239,7 +240,7 @@ fn piece_around(regions: &[Region], start: usize, seen: &mut [bool]) -> Vec<usiz
 /// score, away from the frame.
 fn assign_crust(graph: &mut MapGraph, noise: &FastNoise, share: f32) {
     /// Leaning of the plates: a third is oceanic, a third mixed and a third continental.
-    const LEANINGS: [f32; 3] = [-1., 0.05, 0.38];
+    const LEANINGS: [f32; 3] = [-1.3, 0.05, 0.38];
     /// Weight of the distance to the center of the map.
     const EDGE_WEIGHT: f32 = 1.3;
 
@@ -426,6 +427,107 @@ mod tests {
             mean > 1.4,
             "the largest plates are only {mean} times the mean"
         );
+    }
+
+    /// Area of a set of points over that of their convex hull, each point standing
+    /// for an area of `cell_area: f32`.
+    fn hull_filling(mut points: Vec<Vec2>, cell_area: f32) -> f32 {
+        let filled = points.len() as f32 * cell_area;
+        points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        let half = |points: Vec<Vec2>| {
+            let mut hull: Vec<Vec2> = vec![];
+            for point in points {
+                while let [.., a, b] = hull[..] {
+                    if (b - a).perp(&(point - b)) > 0. {
+                        break;
+                    }
+                    hull.pop();
+                }
+                hull.push(point);
+            }
+            hull.pop();
+            hull
+        };
+        let mut hull = half(points.clone());
+        points.reverse();
+        hull.extend(half(points));
+        let next = hull.iter().cycle().skip(1);
+        let area = hull.iter().zip(next).map(|(a, b)| a.perp(b)).sum::<f32>() / 2.;
+        filled / area
+    }
+
+    #[test]
+    fn hull_filling_drops_with_a_hollow() {
+        let grid = |keep: fn(i32, i32) -> bool| {
+            let cells = (0..400).map(|i| (i % 20, i / 20));
+            let kept = cells.filter(|&(x, y)| keep(x, y));
+            hull_filling(
+                kept.map(|(x, y)| Vec2::new(x as f32, y as f32)).collect(),
+                1.,
+            )
+        };
+        assert!((grid(|_, _| true) - 400. / 361.).abs() < 1e-3);
+        // A U whose hollow is half as wide.
+        assert!((grid(|x, y| y < 5 || !(5..15).contains(&x)) - 250. / 361.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn plates_have_regular_shapes() {
+        /// Half the smallest width of a plate, in map units.
+        const HALF_NECK: f32 = 1.5;
+
+        let mut cases = vec![];
+        for plate_count in [4, 12, 24] {
+            cases.extend((1..=40).chain([4000]).map(|seed| MapSettings {
+                plate_count,
+                ..small(seed)
+            }));
+        }
+        check_all(&cases, |settings, graph| {
+            let regions = &graph.regions;
+            let cells: Vec<_> = (0..regions.len()).filter(|&i| regions[i].in_map).collect();
+            let cell_area = 64. * 64. / cells.len() as f32;
+            let on_border = |i: usize| {
+                let mut neighbors = regions[i].neighbors.iter().map(|&j| &regions[j]);
+                neighbors.any(|r| r.in_map && r.plate != regions[i].plate)
+            };
+            let border: Vec<_> = cells.iter().copied().filter(|&i| on_border(i)).collect();
+            // Cells that no other plate comes close to.
+            let mut eroded = graph.clone();
+            for &i in &cells {
+                let mut others = border.iter().map(|&j| &regions[j]);
+                eroded.regions[i].in_map = !others.any(|other| {
+                    other.plate != regions[i].plate
+                        && (other.site - regions[i].site).norm() < HALF_NECK
+                });
+            }
+            for plate in 0..settings.plate_count {
+                let own = cells.iter().map(|&i| &regions[i]);
+                let own: Vec<_> = own.filter(|r| r.plate == plate).map(|r| r.site).collect();
+                let filling = hull_filling(own.clone(), cell_area);
+                assert!(
+                    filling >= 0.75,
+                    "{settings:?}: plate {plate} fills {filling} of its hull"
+                );
+                // A neck would leave two pieces, the smaller one being more than crumbs.
+                let mut seen = vec![false; regions.len()];
+                let starts = cells.iter().filter(|&&i| eroded.regions[i].in_map);
+                let mut pieces = vec![];
+                for &start in starts.filter(|&&i| regions[i].plate == plate) {
+                    if !seen[start] {
+                        pieces.push(piece_around(&eroded.regions, start, &mut seen).len());
+                    }
+                }
+                let large = pieces
+                    .iter()
+                    .filter(|&&n| n as f32 > 0.03 * own.len() as f32);
+                assert_eq!(
+                    large.count(),
+                    1,
+                    "{settings:?}: plate {plate} has a neck, {pieces:?}"
+                );
+            }
+        });
     }
 
     #[test]

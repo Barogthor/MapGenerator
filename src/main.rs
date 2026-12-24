@@ -17,7 +17,8 @@ use math::{float_eq, Boundary};
 use ui::{Binding, Gesture, Input};
 use MapGenerator::camera::MapCamera;
 use MapGenerator::mesh::{
-    plate_arrows, region_outlines, region_sites, region_triangles, river_triangles,
+    plate_arrows, plate_boundaries, region_outlines, region_sites, region_triangles,
+    river_triangles,
 };
 use MapGenerator::pipeline::{RegionPipeline, SitePipeline, WirePipeline};
 use MapGenerator::tick::{
@@ -311,12 +312,11 @@ impl ApplicationHandler for App {
 }
 
 /// Triangles of the regions in the colors of the `View`, then what runs over them:
-/// the movements of the plates, or the rivers.
+/// the boundaries and movements of the plates, or the rivers.
 fn setup_filled_vertexes(map: &Map, view: View) -> Vec<VertexColor> {
-    let sea_level = map.settings().sea_level;
-    let mut vertexes = region_triangles(map.graph(), |region| view.color(region, sea_level));
+    let mut vertexes = region_triangles(map.graph(), |region| view.color(region, map.settings()));
     vertexes.extend(match view {
-        View::Plates => plate_arrows(map.graph()),
+        View::Plates => [plate_boundaries(map.graph()), plate_arrows(map.graph())].concat(),
         View::Biomes | View::Elevation => river_triangles(map.graph(), map.cell_side()),
     });
     vertexes

@@ -3,6 +3,7 @@
 use std::f32::consts::TAU;
 
 use math::graph::Region;
+use math::map::MapSettings;
 
 /// What the map shows, chosen by the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,13 +18,13 @@ impl View {
     /// Every view, in the order of the interface.
     pub const ALL: [Self; 3] = [Self::Biomes, Self::Elevation, Self::Plates];
 
-    /// Color of a `Region` in this view, as a `[f32; 3]`. The `sea_level: f32`
-    /// is that of the generation of the map.
-    pub fn color(self, region: &Region, sea_level: f32) -> [f32; 3] {
+    /// Color of a `Region` in this view, as a `[f32; 3]`, with the
+    /// `MapSettings` the map was generated from.
+    pub fn color(self, region: &Region, settings: &MapSettings) -> [f32; 3] {
         match self {
             Self::Biomes => region.color,
-            Self::Elevation => elevation_color(region.elevation, sea_level),
-            Self::Plates => plate_color(region.plate, region.continental),
+            Self::Elevation => elevation_color(region.elevation, settings.sea_level),
+            Self::Plates => plate_color(region, settings.plate_count),
         }
     }
 }
@@ -48,17 +49,15 @@ fn elevation_color(elevation: f32, sea_level: f32) -> [f32; 3] {
     }
 }
 
-/// One hue per plate, light on its continents and dark in its oceans.
-fn plate_color(plate: usize, continental: bool) -> [f32; 3] {
-    /// Turn between two plates: multiples of the golden ratio never overlap.
-    const HUE_STEP: f32 = 0.618_034;
+/// One hue per plate, evenly spread, light on its continents and dark in its oceans.
+fn plate_color(region: &Region, plate_count: usize) -> [f32; 3] {
     /// Tells apart the plates whose hues are the closest.
     const ODD_SHADE: f32 = 0.07;
 
-    let lightness = if continental { 0.65 } else { 0.25 };
-    let lightness = lightness + ODD_SHADE * (plate % 2) as f32;
+    let lightness = if region.continental { 0.65 } else { 0.25 };
+    let lightness = lightness + ODD_SHADE * (region.plate % 2) as f32;
     [0., 1., 2.].map(|channel| {
-        let angle = TAU * (plate as f32 * HUE_STEP + channel / 3.);
+        let angle = TAU * (region.plate as f32 / plate_count as f32 + channel / 3.);
         lightness + 0.24 * angle.sin()
     })
 }
@@ -93,7 +92,8 @@ mod tests {
             ..Region::default()
         };
         assert_eq!(View::default(), View::Biomes);
-        assert_eq!(View::Biomes.color(&region, 0.5), region.color);
+        let settings = MapSettings::default();
+        assert_eq!(View::Biomes.color(&region, &settings), region.color);
     }
 
     #[test]
@@ -103,7 +103,11 @@ mod tests {
                 elevation,
                 ..Region::default()
             };
-            View::Elevation.color(&region, sea_level)
+            let settings = MapSettings {
+                sea_level,
+                ..MapSettings::default()
+            };
+            View::Elevation.color(&region, &settings)
         };
         let is_sea = |[r, _, b]: [f32; 3]| b > r + 0.1;
         for sea_level in [0.3, 0.5, 0.8] {
@@ -132,23 +136,31 @@ mod tests {
 
     #[test]
     fn the_plates_view_tells_the_plates_and_their_crust_apart() {
-        let color = |plate, continental| {
-            let region = Region {
-                plate,
-                continental,
-                ..Region::default()
+        // Fewer plates leave more room between their colors.
+        for (count, gap) in [(4, 0.25), (12, 0.18), (*PLATE_COUNTS.end(), 0.1)] {
+            let settings = MapSettings {
+                plate_count: count,
+                ..MapSettings::default()
             };
-            View::Plates.color(&region, 0.5)
-        };
-        for a in 0..*PLATE_COUNTS.end() {
-            for b in 0..*PLATE_COUNTS.end() {
-                let (land, sea) = (color(a, true), color(b, false));
-                assert!(land.iter().chain(&sea).all(|c| (0.0..=1.0).contains(c)));
-                assert!(luminance(land) > luminance(sea) + 0.6, "{a}, {b}");
-                if a != b {
-                    let (lands, seas) = (color(b, true), color(a, false));
-                    assert!(distance(land, lands) > 0.1, "land of {a} and {b}");
-                    assert!(distance(seas, sea) > 0.1, "sea of {a} and {b}");
+            let color = |plate, continental| {
+                let region = Region {
+                    plate,
+                    continental,
+                    ..Region::default()
+                };
+                View::Plates.color(&region, &settings)
+            };
+            for a in 0..count {
+                for b in 0..count {
+                    let (land, sea) = (color(a, true), color(b, false));
+                    assert!(land.iter().chain(&sea).all(|c| (0.0..=1.0).contains(c)));
+                    assert!(luminance(land) > luminance(sea) + 0.6, "{a}, {b}");
+                    if a != b {
+                        let (lands, seas) = (color(b, true), color(a, false));
+                        let case = format!("{a} and {b} of {count}");
+                        assert!(distance(land, lands) > gap, "land of {case}");
+                        assert!(distance(seas, sea) > gap, "sea of {case}");
+                    }
                 }
             }
         }
