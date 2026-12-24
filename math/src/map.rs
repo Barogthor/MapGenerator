@@ -11,7 +11,7 @@ use crate::{
     graph::{MapGraph, Region},
     plates::{assign_plates, PLATE_COUNTS},
     rivers::assign_rivers,
-    tectonics::assign_tectonic_elevation,
+    tectonics::{assign_tectonic_elevation, EPOCHS, ITERATIONS},
     water::assign_water,
     Boundary,
 };
@@ -59,6 +59,12 @@ pub struct MapSettings {
     pub plate_count: usize,
     /// Share of the cells of the map with a continental crust, in `[0, 1]`.
     pub continent_share: f32,
+    /// Steps of growth of the crust, shared between the epochs, in `ITERATIONS`. Only
+    /// used by `ReliefSource::Tectonic`, like `epochs`.
+    pub iterations: u32,
+    /// Number of times the plates changed their movements, in `EPOCHS`. Those of the
+    /// last one are in `MapGraph::plates`.
+    pub epochs: u32,
 }
 
 impl MapSettings {
@@ -80,6 +86,8 @@ impl Default for MapSettings {
             river_count: 10,
             plate_count: 12,
             continent_share: 0.35,
+            iterations: 120,
+            epochs: 3,
         }
     }
 }
@@ -132,6 +140,10 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         PLATE_COUNTS.contains(&settings.plate_count),
         "the number of plates is out of range"
     );
+    debug_assert!(
+        ITERATIONS.contains(&settings.iterations) && EPOCHS.contains(&settings.epochs),
+        "the history of the plates is out of range"
+    );
     let cell_side = settings.cell_side();
     let points = generate_random_points(&settings);
     let triangulation = init_triangulation_points(points).unwrap();
@@ -142,7 +154,7 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     assign_plates(&mut graph, &settings);
     assign_boundaries(&mut graph);
     match settings.relief {
-        ReliefSource::Tectonic => assign_tectonic_elevation(&mut graph, settings.seed),
+        ReliefSource::Tectonic => assign_tectonic_elevation(&mut graph, &settings),
         ReliefSource::Noise => assign_elevation(&mut graph, &settings),
     }
     assign_water(&mut graph, settings.sea_level);

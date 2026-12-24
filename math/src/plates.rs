@@ -23,6 +23,9 @@ const OCEAN_MARGIN: f32 = 3.;
 /// Derives the seed of the plates from that of the map.
 const SEED_MASK: u64 = 0x7EC7_0A1C;
 
+/// Derives the seed of the past movements from that of the map.
+const PAST_SEED_MASK: u64 = 0x01D0_FA57;
+
 /// A piece of crust moving as a whole.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Plate {
@@ -43,6 +46,31 @@ impl Plate {
         let arm = point - self.center;
         self.velocity + self.rotation * Vec2::new(-arm.y, arm.x)
     }
+
+    /// Returns the same plate with another movement, drawn from `rng: &mut StdRng`.
+    fn moved(self, rng: &mut StdRng) -> Self {
+        const MIN_SPEED: f32 = 0.4;
+        const MAX_ROTATION: f32 = 0.03;
+
+        let direction = rng.random_range(0.0..TAU);
+        let speed = rng.random_range(MIN_SPEED..1.0);
+        Self {
+            velocity: speed * Vec2::new(direction.cos(), direction.sin()),
+            rotation: rng.random_range(-MAX_ROTATION..MAX_ROTATION),
+            ..self
+        }
+    }
+}
+
+/// The same `plates: &[Plate]` with the movements of `count: usize` epochs of the past,
+/// the oldest first. `seed: u64` is that of the map. One more epoch only adds an older
+/// one: the recent past stays.
+pub(crate) fn past_plates(plates: &[Plate], seed: u64, count: usize) -> Vec<Vec<Plate>> {
+    let mut rng = StdRng::seed_from_u64(seed ^ PAST_SEED_MASK);
+    let mut draw = || plates.iter().map(|plate| plate.moved(&mut rng)).collect();
+    let mut past: Vec<_> = (0..count).map(|_| draw()).collect();
+    past.reverse();
+    past
 }
 
 /// Splits the regions into plates, then chooses which ones are continental.
@@ -158,8 +186,6 @@ fn sampling_grid() -> MapGraph {
 fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
     /// Relative to the side of a square plate of the mean size.
     const MIN_SPACING: f32 = 0.6;
-    const MIN_SPEED: f32 = 0.4;
-    const MAX_ROTATION: f32 = 0.03;
 
     let min_spacing = MIN_SPACING * 2. * MAP_HALF_EXTENT / (count as f32).sqrt();
     let mut plates: Vec<Plate> = vec![];
@@ -170,14 +196,11 @@ fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
         if plates.iter().any(|plate| spacing(plate) < min_spacing) {
             continue;
         }
-        let direction = rng.random_range(0.0..TAU);
-        let speed = rng.random_range(MIN_SPEED..1.0);
-        plates.push(Plate {
+        let plate = Plate {
             center,
-            velocity: speed * Vec2::new(direction.cos(), direction.sin()),
-            rotation: rng.random_range(-MAX_ROTATION..MAX_ROTATION),
             ..Plate::default()
-        });
+        };
+        plates.push(plate.moved(rng));
     }
     plates
 }
@@ -786,6 +809,25 @@ pub(crate) mod tests {
         for (a, b) in plates.iter().zip(other_plates) {
             assert!(a.center != b.center && a.velocity != b.velocity && a.rotation != b.rotation);
         }
+    }
+
+    #[test]
+    fn the_past_only_changes_the_movements() {
+        let plates = generate(small(1)).plates;
+        let past = past_plates(&plates, 1, 4);
+        assert_eq!(past.len(), 4);
+        for (i, epoch) in past.iter().enumerate() {
+            for later in past[i + 1..].iter().chain([&plates]) {
+                assert_eq!(epoch.len(), plates.len());
+                for (a, b) in epoch.iter().zip(later) {
+                    assert_eq!((a.center, a.density), (b.center, b.density));
+                    assert!(a.velocity != b.velocity && a.rotation != b.rotation);
+                }
+            }
+        }
+        // One more epoch is older than the others; another seed has another past.
+        assert!(past_plates(&plates, 1, 3) == past[1..]);
+        assert!(past_plates(&plates, 2, 4)[3] != past[3]);
     }
 
     #[test]

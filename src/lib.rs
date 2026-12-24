@@ -5,6 +5,7 @@ use math::boundaries::BoundaryKind;
 use math::color::PresetColors;
 use math::map::{DistanceFn, MapSettings, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
+use math::tectonics::{EPOCHS, ITERATIONS};
 use std::collections::HashMap;
 use view::{boundary_color, boundary_label, View};
 
@@ -125,6 +126,19 @@ fn label<'a>(title: &'a str) -> impl Widget + 'a {
 fn parse_percentage(text: &str) -> Option<f64> {
     let number = text.trim().trim_end_matches('%').trim_end();
     number.parse::<f64>().ok().map(|percent| percent / 100.)
+}
+
+/// Settings only used by `ReliefSource::Tectonic`.
+fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
+    ui.add(label("Iterations"));
+    ui.add(egui::Slider::new(
+        &mut state.settings.iterations,
+        ITERATIONS,
+    ));
+    ui.end_row();
+    ui.add(label("Epochs"));
+    ui.add(egui::Slider::new(&mut state.settings.epochs, EPOCHS));
+    ui.end_row();
 }
 
 /// Settings only used by `ReliefSource::Noise`.
@@ -262,8 +276,9 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         }
     });
     ui.end_row();
-    if state.settings.relief == ReliefSource::Noise {
-        show_noise_widgets(ui, state);
+    match state.settings.relief {
+        ReliefSource::Tectonic => show_growth_widgets(ui, state),
+        ReliefSource::Noise => show_noise_widgets(ui, state),
     }
     ui.add(label("Sea level"));
     ui.add(egui::Slider::new(&mut state.settings.sea_level, 0.0..=1.0).step_by(0.01));
@@ -411,6 +426,14 @@ mod tests {
                 assert_eq!(
                     height(&shapes, label).is_some(),
                     shown,
+                    "{relief:?}: {label}"
+                );
+            }
+            // Those of the growth only show with the plates.
+            for label in ["Iterations:", "Epochs:"] {
+                assert_eq!(
+                    height(&shapes, label).is_some(),
+                    !shown,
                     "{relief:?}: {label}"
                 );
             }

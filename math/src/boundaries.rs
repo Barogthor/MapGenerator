@@ -43,49 +43,58 @@ pub struct PlateBoundary {
     pub intensity: f32,
 }
 
-/// Sets the boundary of every cell of the map next to another plate. A cell facing
-/// several interactions keeps the strongest: an arc or a range then always faces a
-/// trench, and a collision another one.
+/// Sets the boundary of every cell of the map next to another plate.
 pub(crate) fn assign_boundaries(graph: &mut MapGraph) {
+    let boundaries = boundaries_between(graph, &graph.plates);
+    for (region, boundary) in graph.regions.iter_mut().zip(boundaries) {
+        region.boundary = boundary;
+    }
+}
+
+/// Boundary of every region of the graph if its plates moved like `plates: &[Plate]`,
+/// `None` away from the other plates. A cell facing several interactions keeps the
+/// strongest: an arc or a range then always faces a trench, and a collision another one.
+pub(crate) fn boundaries_between(graph: &MapGraph, plates: &[Plate]) -> Vec<Option<PlateBoundary>> {
+    let mut boundaries = vec![None; graph.regions.len()];
     let mut fronts: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for edge in graph.plate_edges() {
         let plates = edge.regions.map(|id| graph.regions[id].plate);
         let front = fronts.entry(plates).or_default();
         front.push(Contact::new(graph, &edge));
     }
-    for (plates, front) in fronts {
-        let plates = plates.map(|id| graph.plates[id]);
+    for (ids, front) in fronts {
+        let plates = ids.map(|id| plates[id]);
         for contact in &front {
             let continental = contact.regions.map(|id| graph.regions[id].continental);
             let normal = smooth_normal(&front, contact.middle);
             let sides = interaction(&plates, continental, contact.middle, normal);
             for (id, side) in contact.regions.into_iter().zip(sides) {
-                let boundary = &mut graph.regions[id].boundary;
-                if *boundary < Some(side) {
-                    *boundary = Some(side);
+                if boundaries[id] < Some(side) {
+                    boundaries[id] = Some(side);
                 }
             }
         }
     }
-    close_lone_openings(graph);
+    close_lone_openings(graph, &mut boundaries);
+    boundaries
 }
 
 /// Turns into a `BoundaryKind::Transform` every ridge or rift whose other side only
 /// gets closer to something: one cell where a boundary goes from opening to closing,
 /// or where three plates meet.
-fn close_lone_openings(graph: &mut MapGraph) {
+fn close_lone_openings(graph: &MapGraph, boundaries: &mut [Option<PlateBoundary>]) {
     let opening = |id: usize| {
-        let boundary = graph.regions[id].boundary;
+        let boundary: Option<PlateBoundary> = boundaries[id];
         boundary.is_some_and(|b| matches!(b.kind, Ridge | Rift))
     };
-    let mut lone: Vec<_> = (0..graph.regions.len()).map(opening).collect();
+    let mut lone: Vec<_> = (0..boundaries.len()).map(opening).collect();
     for edge in graph.plate_edges() {
         if edge.regions.into_iter().all(opening) {
             edge.regions.into_iter().for_each(|id| lone[id] = false);
         }
     }
-    for (region, _) in graph.regions.iter_mut().zip(lone).filter(|(_, lone)| *lone) {
-        if let Some(boundary) = &mut region.boundary {
+    for (boundary, _) in boundaries.iter_mut().zip(lone).filter(|(_, lone)| *lone) {
+        if let Some(boundary) = boundary {
             boundary.kind = Transform;
         }
     }
