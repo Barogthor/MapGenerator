@@ -186,8 +186,10 @@ pub fn assign_biomes(graph: &mut MapGraph) {
 /// Covers the active volcanoes of a `MapGraph` out of the water with dark rock, around a
 /// crater of lava.
 fn cover_volcanoes(graph: &mut MapGraph) {
-    /// Share of the radius of a volcano that the rock covers.
+    /// Share of the radius of a volcano that the rock covers, along a boundary and over a
+    /// hotspot: only the top of these ones stands out of the sea.
     const ROCK: f32 = 0.5;
+    const HOTSPOT_ROCK: f32 = 0.2;
 
     for volcano in graph.volcanoes.iter().filter(|v| v.active) {
         let center = &graph.regions[volcano.region];
@@ -195,10 +197,15 @@ fn cover_volcanoes(graph: &mut MapGraph) {
             continue;
         }
         let (site, neighbors) = (center.site, center.neighbors.clone());
+        let rock = if volcano.hotspot.is_some() {
+            HOTSPOT_ROCK
+        } else {
+            ROCK
+        };
         // In relief, the corners by the water are at its level: the lava would lie on a cliff.
         let inland = !neighbors.iter().any(|&id| graph.regions[id].water);
         for region in graph.regions.iter_mut().filter(|r| is_land(r)) {
-            if (region.site - site).norm() < ROCK * volcano.radius {
+            if (region.site - site).norm() < rock * volcano.radius {
                 region.biome = Biome::Scorched;
             }
         }

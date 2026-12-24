@@ -638,13 +638,19 @@ mod tests {
     fn the_plates_show_the_volcanoes() {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
         let mut hidden = 0;
-        for (seed, size) in [(12345, 64), (12345, 128), (4000, 128)] {
+        for (seed, size, volcano_share, hotspot_count) in [
+            (12345, 64, 1., 0),
+            (12345, 128, 1., 0),
+            (4000, 128, 1., 0),
+            (4000, 128, 0., 3),
+        ] {
             let settings = MapSettings {
                 seed,
                 size,
                 relief: ReliefSource::Tectonic,
                 erosion: 1.,
-                volcano_share: 1.,
+                volcano_share,
+                hotspot_count,
                 ..MapSettings::default()
             };
             let map = new_map(boundary.clone(), settings);

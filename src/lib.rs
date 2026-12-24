@@ -8,7 +8,7 @@ use math::erosion::EROSIONS;
 use math::map::{DistanceFn, MapSettings, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use math::tectonics::{EPOCHS, ITERATIONS};
-use math::volcanoes::VOLCANO_SHARES;
+use math::volcanoes::{HOTSPOT_COUNTS, VOLCANO_SHARES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use view::{boundary_color, boundary_label, volcano_color, volcano_label, View};
@@ -143,6 +143,7 @@ impl Default for State {
                 relief: ReliefSource::Tectonic,
                 erosion: 1.,
                 volcano_share: 0.5,
+                hotspot_count: 3,
                 ..MapSettings::default()
             },
         }
@@ -186,6 +187,12 @@ fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(percentage_slider(
         &mut state.settings.volcano_share,
         VOLCANO_SHARES,
+    ));
+    ui.end_row();
+    ui.add(label("Hotspots"));
+    ui.add(egui::Slider::new(
+        &mut state.settings.hotspot_count,
+        HOTSPOT_COUNTS,
     ));
     ui.end_row();
 }
@@ -585,6 +592,27 @@ mod tests {
     fn the_volcanoes_only_show_with_the_plates() {
         assert_eq!(State::default().settings.volcano_share, 0.5);
         assert_eq!(VOLCANO_SHARES, 0.0..=1.0);
+        assert_eq!(State::default().settings.hotspot_count, 3);
+        assert_eq!(HOTSPOT_COUNTS, 0..=8);
+        for (count, text) in [(0, "0"), (3, "3"), (8, "8")] {
+            for (relief, shown) in [(ReliefSource::Tectonic, true), (ReliefSource::Noise, false)] {
+                let mut state = State::default();
+                state.settings.relief = relief;
+                state.settings.hotspot_count = count;
+                let shapes = shapes_of(state);
+                let row = height(&shapes, "Hotspots:");
+                assert_eq!(row.is_some(), shown, "{relief:?}");
+                let Some(row) = row else { continue };
+                // The other rows may hold the same number.
+                let value = shapes.iter().any(|shape| match shape {
+                    Shape::Text(label) if label.galley.text() == text => {
+                        (shape.visual_bounding_rect().center().y - row).abs() < 4.
+                    }
+                    _ => false,
+                });
+                assert!(value, "no {text} on the row of the hotspots");
+            }
+        }
         for (share, percentage) in [(0., "0 %"), (0.43, "43 %"), (1., "100 %")] {
             for (relief, shown) in [(ReliefSource::Tectonic, true), (ReliefSource::Noise, false)] {
                 let mut state = State::default();

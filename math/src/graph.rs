@@ -84,7 +84,8 @@ pub struct MapGraph {
     pub regions: Vec<Region>,
     pub corners: Vec<Corner>,
     pub plates: Vec<Plate>,
-    /// Those along the boundaries of the plates, even under the sea.
+    /// Those along the boundaries of the plates, then the chains of the hotspots, even under
+    /// the sea.
     pub volcanoes: Vec<Volcano>,
 }
 

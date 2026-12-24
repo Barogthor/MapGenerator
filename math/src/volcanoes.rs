@@ -9,10 +9,14 @@ use rand::{rngs::StdRng, RngExt, SeedableRng};
 use crate::boundaries::BoundaryKind::{self, *};
 use crate::graph::MapGraph;
 use crate::map::{average_elevation, MapSettings, MAP_HALF_EXTENT};
+use crate::plates::{past_plates, Plate};
 use crate::tectonics::to_elevation;
 
 /// Shares of the possible volcanoes offered to the user, see `MapSettings::volcano_share`.
 pub const VOLCANO_SHARES: RangeInclusive<f32> = 0.0..=1.0;
+
+/// Numbers of hotspots offered to the user, see `MapSettings::hotspot_count`.
+pub const HOTSPOT_COUNTS: RangeInclusive<usize> = 0..=8;
 
 /// A volcano raised over the relief of the plates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,46 +29,64 @@ pub struct Volcano {
     pub height: f32,
     /// `false` for an extinct one, worn by the erosion.
     pub active: bool,
+    /// Rank of the hotspot it was born over, `None` along a boundary. Those of a hotspot
+    /// follow one another in `MapGraph::volcanoes`, from the youngest to the oldest.
+    pub hotspot: Option<usize>,
 }
 
 /// Derives the seed of the volcanoes from that of the map.
 const SEED_MASK: u64 = 0x701C_A405;
 
-/// Sets the volcanoes of a `MapGraph` whose boundaries are assigned: places drawn all over
-/// the map, kept where the plates may raise a volcano far enough from the previous ones.
-/// `MapSettings::volcano_share` then tells which of them hold one, so that changing it
-/// moves neither the places nor the volcanoes left.
-pub(crate) fn assign_volcanoes(graph: &mut MapGraph, settings: &MapSettings) {
-    /// Places drawn: enough to fill the boundaries.
-    const DRAWS: usize = 6000;
-    /// No volcano reaches the border of the map, where the ocean closes it.
-    const BORDER: f32 = 4.;
-    /// Lowest intensity of a boundary with volcanoes.
-    const MIN_INTENSITY: f32 = 0.15;
+/// Derives the seed of the hotspots from that of the map: another stream than that of the
+/// other volcanoes, so that neither setting moves the volcanoes of the other one.
+const HOTSPOT_SEED_MASK: u64 = 0x4075_9075;
 
-    graph.volcanoes.clear();
-    if settings.volcano_share <= 0. {
-        return;
-    }
+/// Farthest from the center of the map a volcano is, along each axis: none reaches the
+/// border, where the ocean closes the map.
+const REACH: f32 = MAP_HALF_EXTENT - 4.;
+
+/// Sets the volcanoes of a `MapGraph` whose boundaries are assigned.
+pub(crate) fn assign_volcanoes(graph: &mut MapGraph, settings: &MapSettings) {
     let regions = graph.regions.iter().enumerate();
     let regions = Tiles::new(
         regions
             .filter(|(_, r)| r.in_map)
             .map(|(id, r)| (r.site, id)),
     );
+    let mut volcanoes = boundary_volcanoes(graph, &regions, settings);
+    volcanoes.extend(hotspot_volcanoes(graph, &regions, settings));
+    graph.volcanoes = volcanoes;
+}
+
+/// Volcanoes along the boundaries of the plates: places drawn all over the map, kept where
+/// the plates may raise a volcano far enough from the previous ones.
+/// `MapSettings::volcano_share` then tells which of them hold one, so that changing it
+/// moves neither the places nor the volcanoes left.
+fn boundary_volcanoes(
+    graph: &MapGraph,
+    regions: &Tiles<usize>,
+    settings: &MapSettings,
+) -> Vec<Volcano> {
+    /// Places drawn: enough to fill the boundaries.
+    const DRAWS: usize = 6000;
+    /// Lowest intensity of a boundary with volcanoes.
+    const MIN_INTENSITY: f32 = 0.15;
+
+    if settings.volcano_share <= 0. {
+        return vec![];
+    }
     let fronts = Tiles::new(graph.plate_edges().map(|edge| {
         let [from, to] = edge.corners.map(|id| graph.corners[id].pos);
         ((from + to) / 2., edge.regions)
     }));
 
     let mut rng = StdRng::seed_from_u64(settings.seed ^ SEED_MASK);
-    let reach = MAP_HALF_EXTENT - BORDER;
     let mut places: Vec<Vec2> = vec![];
     let mut volcanoes = vec![];
     for _ in 0..DRAWS {
         let place = Vec2::new(
-            rng.random_range(-reach..reach),
-            rng.random_range(-reach..reach),
+            rng.random_range(-REACH..REACH),
+            rng.random_range(-REACH..REACH),
         );
         // Drawn even for nothing: a place never changes the next ones.
         let [chance, width, rise]: [f32; 3] = rng.random();
@@ -102,10 +124,135 @@ pub(crate) fn assign_volcanoes(graph: &mut MapGraph, settings: &MapSettings) {
                 height: within(family.heights, rise),
                 // The largest two thirds: the others had time to wear.
                 active: width + rise > 0.8,
+                hotspot: None,
             });
         }
     }
-    graph.volcanoes = volcanoes;
+    volcanoes
+}
+
+/// Chains left by the hotspots, one after the other: places drawn all over the map, kept
+/// where there is room for a chain, until there are `MapSettings::hotspot_count`.
+fn hotspot_volcanoes(
+    graph: &MapGraph,
+    regions: &Tiles<usize>,
+    settings: &MapSettings,
+) -> Vec<Volcano> {
+    /// Places drawn at most, on a map without enough room.
+    const DRAWS: usize = 1000;
+    /// Least distances of a hotspot to the boundaries and to the other hotspots.
+    const FROM_BOUNDARIES: f32 = 4.;
+    const FROM_HOTSPOTS: f32 = 12.;
+    /// Fewest volcanoes of a chain.
+    const SHORTEST: usize = 4;
+
+    if settings.hotspot_count == 0 {
+        return vec![];
+    }
+    let fronts = graph.plate_edges().map(|edge| {
+        let [from, to] = edge.corners.map(|id| graph.corners[id].pos);
+        (from + to) / 2.
+    });
+    let fronts: Vec<_> = fronts.collect();
+    // Movements of the plates, back in time.
+    let past = past_plates(&graph.plates, settings.seed, settings.epochs as usize - 1);
+    let past = past.iter().rev().map(Vec::as_slice);
+    let history: Vec<_> = [&graph.plates[..]].into_iter().chain(past).collect();
+
+    let mut rng = StdRng::seed_from_u64(settings.seed ^ HOTSPOT_SEED_MASK);
+    let mut chains: Vec<Vec<Vec2>> = vec![];
+    let mut volcanoes = vec![];
+    for _ in 0..DRAWS {
+        if chains.len() == settings.hotspot_count {
+            break;
+        }
+        let place = Vec2::new(
+            rng.random_range(-REACH..REACH),
+            rng.random_range(-REACH..REACH),
+        );
+        let near = |other: &Vec2, distance: f32| (other - place).norm() < distance;
+        if chains.iter().any(|chain| near(&chain[0], FROM_HOTSPOTS))
+            || fronts.iter().any(|front| near(front, FROM_BOUNDARIES))
+        {
+            continue;
+        }
+        let chain = chain_from(place, graph, regions, &history, &chains.concat());
+        if chain.len() < SHORTEST {
+            continue;
+        }
+        volcanoes.extend(chain.iter().enumerate().map(|(age, &(_, region))| {
+            // The older, the more it wore and sank.
+            let size = 1. - 0.2 * age as f32 / LONGEST_CHAIN as f32;
+            let [radius, height] = if graph.regions[region].continental {
+                [2.1, 4.]
+            } else {
+                // From the bottom of the sea.
+                [4.2, 9.]
+            };
+            Volcano {
+                region,
+                radius: radius * size.sqrt(),
+                height: height * size,
+                active: age == 0,
+                hotspot: Some(chains.len()),
+            }
+        }));
+        chains.push(chain.into_iter().map(|(pos, _)| pos).collect());
+    }
+    volcanoes
+}
+
+/// Most volcanoes left by a hotspot.
+const LONGEST_CHAIN: usize = 8;
+
+/// Positions of the volcanoes left by a hotspot at `head: Vec2`, from the youngest, with
+/// the ids of their regions. The older ones went away with their plate: from the hotspot,
+/// they follow its movements `history: &[&[Plate]]`, the present one first. The chain ends
+/// with the plate or its crust, and before coming back or reaching the `others: &[Vec2]`.
+fn chain_from(
+    head: Vec2,
+    graph: &MapGraph,
+    regions: &Tiles<usize>,
+    history: &[&[Plate]],
+    others: &[Vec2],
+) -> Vec<(Vec2, usize)> {
+    /// Distance between two volcanoes.
+    const STEP: f32 = 3.4;
+    /// Least distance to the other crust: along a continent, the islands would join it.
+    const FROM_SHORE: f32 = 3.;
+    /// Least distance to the volcanoes other than the previous one.
+    const SPACING: f32 = 3.;
+
+    let mut chain: Vec<(Vec2, usize)> = vec![];
+    let mut pos = head;
+    for age in 0..LONGEST_CHAIN {
+        let Some((_, id)) = regions.nearest(pos, |_| true) else {
+            break;
+        };
+        let region = &graph.regions[id];
+        let first = &graph.regions[chain.first().map_or(id, |&(_, first)| first)];
+        let other_crust = |&id: &usize| graph.regions[id].continental != first.continental;
+        let shore = regions.nearest(pos, other_crust);
+        let older = chain.iter().rev().skip(1).map(|(pos, _)| pos);
+        let back = chain
+            .last()
+            .is_some_and(|(last, _)| (pos - head).norm() < (last - head).norm() + STEP / 3.);
+        if pos.amax() > REACH
+            || region.plate != first.plate
+            || shore.is_some_and(|(distance, _)| distance < FROM_SHORE)
+            || back
+            || older
+                .chain(others)
+                .any(|other| (other - pos).norm() < SPACING)
+        {
+            break;
+        }
+        chain.push((pos, id));
+        let epoch = age * history.len() / LONGEST_CHAIN;
+        let movement = history[epoch][region.plate].velocity_at(pos);
+        pos += STEP * movement.try_normalize(f32::EPSILON).unwrap_or_default();
+    }
+    chain
 }
 
 /// The volcanoes of a `BoundaryKind`, in map units and in km.
@@ -159,7 +306,7 @@ struct Tiles<T>(HashMap<[i32; 2], Vec<(Vec2, T)>>);
 
 impl<T: Copy> Tiles<T> {
     /// Side of a tile, in map units: over any distance looked for.
-    const SIDE: f32 = 2.5;
+    const SIDE: f32 = 3.;
 
     fn new(values: impl Iterator<Item = (Vec2, T)>) -> Self {
         let mut tiles: HashMap<_, Vec<_>> = HashMap::new();
@@ -194,11 +341,40 @@ pub(crate) fn raise_volcanoes(
     active: bool,
     cell_side: f32,
 ) {
+    let mut cones = cones(graph, |v| v.active == active, cell_side);
+    if active {
+        for volcano in graph.volcanoes.iter().filter(|v| v.active) {
+            let corners = &graph.regions[volcano.region].corners;
+            let ground = corners.iter().map(|&c| heights[c]).sum::<f32>();
+            let ground = ground / corners.len() as f32;
+            corners.iter().for_each(|&c| heights[c] = ground);
+        }
+    } else if graph.volcanoes.iter().any(|v| v.hotspot.is_some()) {
+        // The head of a chain rises later, over the slopes of the next volcano: they would
+        // add up, and join both islands.
+        let heads = self::cones(graph, |v| v.active && v.hotspot.is_some(), cell_side);
+        for (cone, head) in cones.iter_mut().zip(heads) {
+            *cone = (*cone - head).max(0.);
+        }
+    }
+    for ((corner, height), cone) in graph.corners.iter_mut().zip(heights).zip(cones) {
+        // The elevations of the other corners do not even change by a rounding.
+        if cone > 0. {
+            *height += cone;
+            corner.elevation = to_elevation(*height);
+        }
+    }
+    average_elevation(graph);
+}
+
+/// Height that the volcanoes kept by a predicate add to every corner, in km: that of the
+/// highest cone over it. `cell_side: f32` is the side of a cell in map units.
+fn cones(graph: &MapGraph, keep: impl Fn(&Volcano) -> bool, cell_side: f32) -> Vec<f32> {
     /// Distance from the center to the rim of the crater, in cells.
     const RIM: f32 = 0.75;
 
-    let mut cones = vec![0f32; heights.len()];
-    for volcano in graph.volcanoes.iter().filter(|v| v.active == active) {
+    let mut cones = vec![0f32; graph.corners.len()];
+    for volcano in graph.volcanoes.iter().filter(|v| keep(v)) {
         let center = &graph.regions[volcano.region];
         let cone = |distance: f32| {
             let ratio = distance.max(RIM * cell_side) / volcano.radius;
@@ -214,20 +390,8 @@ pub(crate) fn raise_volcanoes(
         for &c in &center.corners {
             cones[c] = cones[c].max(cone(0.));
         }
-        if active {
-            let ground = center.corners.iter().map(|&c| heights[c]).sum::<f32>();
-            let ground = ground / center.corners.len() as f32;
-            center.corners.iter().for_each(|&c| heights[c] = ground);
-        }
     }
-    for ((corner, height), cone) in graph.corners.iter_mut().zip(heights).zip(cones) {
-        // The elevations of the other corners do not even change by a rounding.
-        if cone > 0. {
-            *height += cone;
-            corner.elevation = to_elevation(*height);
-        }
-    }
-    average_elevation(graph);
+    cones
 }
 
 #[cfg(test)]
@@ -267,6 +431,44 @@ mod tests {
             size,
             ..volcanic(seed, 1.)
         }
+    }
+
+    /// Maps of the seeds 1 to 20 with the settings of the application, but with every
+    /// hotspot there is room for, at sizes 64 and 128: generated once for all the tests.
+    static HOTSPOT_MAPS: LazyLock<[Vec<SeededMap>; 2]> = LazyLock::new(|| {
+        [64, 128].map(|size| {
+            let settings = |seed| MapSettings {
+                size,
+                hotspot_count: *HOTSPOT_COUNTS.end(),
+                ..volcanic(seed, 0.5)
+            };
+            let cases: Vec<_> = (1..=20).map(settings).collect();
+            check_all(&cases, |settings, graph| (*settings, graph.clone()))
+        })
+    });
+
+    /// Volcanoes of each hotspot, from the youngest to the oldest.
+    fn chains(graph: &MapGraph) -> Vec<Vec<Volcano>> {
+        let mut chains: Vec<Vec<Volcano>> = vec![];
+        for volcano in &graph.volcanoes {
+            let Some(hotspot) = volcano.hotspot else {
+                assert!(chains.is_empty(), "the hotspots come last");
+                continue;
+            };
+            if hotspot == chains.len() {
+                chains.push(vec![]);
+            }
+            assert_eq!(hotspot + 1, chains.len(), "{volcano:?}");
+            chains[hotspot].push(*volcano);
+        }
+        chains
+    }
+
+    /// Returns the volcanoes of a map with other settings. Its relief stays.
+    fn volcanoes_with(graph: &MapGraph, settings: MapSettings) -> Vec<Volcano> {
+        let mut graph = graph.clone();
+        assign_volcanoes(&mut graph, &settings);
+        graph.volcanoes
     }
 
     /// Applies `check` to every map, on one thread each.
@@ -434,7 +636,7 @@ mod tests {
     fn craters_are_never_on_the_coast() {
         let large: Vec<_> = (1..=8).map(|seed| sized(seed, MAP_SIZES[2])).collect();
         let large = check_all(&large, |settings, graph| (*settings, graph.clone()));
-        for maps in MAPS.iter().chain([&large]) {
+        for maps in MAPS.iter().chain([&large]).chain(HOTSPOT_MAPS.iter()) {
             let size = maps[0].0.size;
             let maps = check_maps(maps, |settings, graph| {
                 let mut craters = vec![];
@@ -472,40 +674,44 @@ mod tests {
         }
     }
 
+    /// Checks the sea and the rivers of a map: returns the numbers of stretches of river
+    /// that climb, of all of them, and of volcanoes out of the water.
+    fn check_waters(settings: &MapSettings, graph: &MapGraph) -> [usize; 3] {
+        let case = format!("{settings:?}");
+        let shown = graph.volcanoes.iter();
+        let shown = shown.filter(|v| !graph.regions[v.region].water).count();
+        let border = graph
+            .regions
+            .iter()
+            .filter(|r| r.in_map && r.neighbors.iter().any(|&i| !graph.regions[i].in_map));
+        border.for_each(|r| assert!(r.ocean, "{case}: {:?} is dry", r.site));
+        let (mut climbs, mut stretches, mut arrived) = (0, 0, 0);
+        for (c, corner) in graph.corners.iter().enumerate() {
+            if corner.river_flow == 0 {
+                continue;
+            }
+            if let Some(next) = corner.downhill {
+                stretches += 1;
+                climbs += usize::from(graph.corners[next].elevation > corner.elevation);
+            } else {
+                assert!(graph.touches(c, |r| r.ocean), "{case}");
+                arrived += corner.river_flow as usize;
+            }
+        }
+        assert_eq!(arrived, settings.river_count, "{case}");
+        // The sea and the rivers are those of the final relief.
+        let mut again = graph.clone();
+        assign_water(&mut again, settings.sea_level);
+        assign_rivers(&mut again, settings.seed, settings.river_count);
+        assert!(again == *graph, "{case}");
+        [climbs, stretches, shown]
+    }
+
     #[test]
     fn volcanoes_keep_the_waters_flowing() {
         for share in [0.5, 1.] {
             let cases: Vec<_> = (1..=20).map(|seed| volcanic(seed, share)).collect();
-            let rivers = check_all(&cases, |settings, graph| {
-                let case = format!("{settings:?}");
-                let shown = graph.volcanoes.iter();
-                let shown = shown.filter(|v| !graph.regions[v.region].water).count();
-                let border = graph
-                    .regions
-                    .iter()
-                    .filter(|r| r.in_map && r.neighbors.iter().any(|&i| !graph.regions[i].in_map));
-                border.for_each(|r| assert!(r.ocean, "{case}: {:?} is dry", r.site));
-                let (mut climbs, mut stretches, mut arrived) = (0, 0, 0);
-                for (c, corner) in graph.corners.iter().enumerate() {
-                    if corner.river_flow == 0 {
-                        continue;
-                    }
-                    if let Some(next) = corner.downhill {
-                        stretches += 1;
-                        climbs += usize::from(graph.corners[next].elevation > corner.elevation);
-                    } else {
-                        assert!(graph.touches(c, |r| r.ocean), "{case}");
-                        arrived += corner.river_flow as usize;
-                    }
-                }
-                assert_eq!(arrived, settings.river_count, "{case}");
-                // The sea and the rivers are those of the final relief.
-                let mut again = graph.clone();
-                assign_water(&mut again, settings.sea_level);
-                assign_rivers(&mut again, settings.seed, settings.river_count);
-                assert!(again == *graph, "{case}");
-                [climbs, stretches, shown]
-            });
+            let rivers = check_all(&cases, check_waters);
             let [climbs, stretches, shown] =
                 [0, 1, 2].map(|i| rivers.iter().map(|r| r[i]).sum::<usize>());
             assert!(shown > 50, "{shown} volcanoes over the water only");
@@ -545,5 +751,223 @@ mod tests {
         assert!(all > 100, "{all} volcanoes");
         let share = half as f32 / all as f32;
         assert!((0.4..=0.6).contains(&share), "{share} at 50 %");
+    }
+
+    #[test]
+    fn hotspots_keep_the_waters_flowing() {
+        for maps in HOTSPOT_MAPS.iter() {
+            let size = maps[0].0.size;
+            let rivers = check_maps(maps, check_waters);
+            let [climbs, stretches] = [0, 1].map(|i| rivers.iter().map(|r| r[i]).sum::<usize>());
+            let shown = maps.iter().map(|(_, graph)| {
+                let volcanoes = graph.volcanoes.iter().filter(|v| v.hotspot.is_some());
+                volcanoes.filter(|v| !graph.regions[v.region].water).count()
+            });
+            let shown = shown.sum::<usize>();
+            assert!(
+                shown > 200,
+                "size {size}: {shown} volcanoes of hotspots shown"
+            );
+            assert!(stretches > 1000, "{stretches} stretches only");
+            assert!(
+                100 * climbs <= 12 * stretches,
+                "size {size}: {climbs} stretches of {stretches} climb"
+            );
+        }
+    }
+
+    #[test]
+    fn hotspots_leave_chains_behind_the_plates() {
+        for epochs in [1, 3, 5] {
+            for maps in HOTSPOT_MAPS.iter() {
+                let size = maps[0].0.size;
+                let turned = check_maps(maps, |settings, graph| {
+                    let settings = MapSettings {
+                        epochs,
+                        ..*settings
+                    };
+                    // Movements of the plates, back in time.
+                    let past = past_plates(&graph.plates, settings.seed, epochs as usize - 1);
+                    let past = past.into_iter().rev();
+                    let history: Vec<_> = [graph.plates.clone()].into_iter().chain(past).collect();
+                    let mut graph = graph.clone();
+                    assign_volcanoes(&mut graph, &settings);
+                    let site = |volcano: &Volcano| graph.regions[volcano.region].site;
+                    let chains = chains(&graph);
+                    let mut counts = [chains.len(), 0];
+                    for (rank, chain) in chains.iter().enumerate() {
+                        let case = format!("{settings:?}: {chain:?}");
+                        assert!((4..=8).contains(&chain.len()), "{case}");
+                        let head = site(&chain[0]);
+                        for other in &chains[..rank] {
+                            let gap = (site(&other[0]) - head).norm();
+                            assert!(gap > 11., "{case}: {gap} away from another hotspot");
+                        }
+                        let start = &graph.regions[chain[0].region];
+                        let (plate, crust) = (start.plate, start.continental);
+                        for (i, volcano) in chain.iter().enumerate() {
+                            let region = &graph.regions[volcano.region];
+                            assert!(region.in_map && region.plate == plate, "{case}");
+                            assert_eq!(region.continental, crust, "{case}");
+                            assert_eq!(volcano.active, i == 0, "{case}");
+                            // Never back over itself, nor over another chain.
+                            let others = chains[..rank].concat();
+                            let older = &chain[..i.saturating_sub(1)];
+                            for other in others.iter().chain(older) {
+                                let gap = (site(other) - region.site).norm();
+                                assert!(gap >= 2.5, "{case}: {gap} away from {other:?}");
+                            }
+                        }
+                        // Each step follows the plate, during the same epoch as the previous
+                        // one or the one before: those that two epochs explain count for both.
+                        let mut epochs = vec![0];
+                        for pair in chain.windows(2) {
+                            let [from, to] = [0, 1].map(|i| site(&pair[i]));
+                            assert!((to - head).norm() > (from - head).norm(), "{case}");
+                            // The centers of the cells are not exactly on the way.
+                            let step = to - from;
+                            assert!((2.2..4.6).contains(&step.norm()), "{case}: {step:?}");
+                            let follows = |&epoch: &usize| {
+                                history.get(epoch).is_some_and(|plates| {
+                                    let movement = plates[plate].velocity_at(from);
+                                    step.normalize().dot(&movement.normalize()) > 0.85
+                                })
+                            };
+                            // The first volcano was born during the present epoch.
+                            if pair[0] != chain[0] {
+                                epochs.extend(epochs.clone().iter().map(|epoch| epoch + 1));
+                            }
+                            epochs.retain(follows);
+                            assert!(!epochs.is_empty(), "{case}: {pair:?}");
+                        }
+                        counts[1] += usize::from(!epochs.contains(&0));
+                    }
+                    counts
+                });
+                let [chains, turned] = [0, 1].map(|i| turned.iter().map(|c| c[i]).sum::<usize>());
+                assert!(chains >= 40, "size {size}: {chains} chains");
+                assert_eq!(turned > 0, epochs > 1, "size {size}: {turned} chains turn");
+            }
+        }
+    }
+
+    /// Islands holding at least one of the `volcanoes: &[Volcano]`: the pieces of land,
+    /// however many volcanoes share them, except the continents.
+    fn islands(graph: &MapGraph, volcanoes: &[Volcano]) -> usize {
+        // A hundredth of the map.
+        let continent = graph.regions.iter().filter(|r| r.in_map).count() / 100;
+        let mut seen = vec![false; graph.regions.len()];
+        let mut count = 0;
+        for volcano in volcanoes {
+            let mut stack = vec![volcano.region];
+            let mut cells = 0;
+            while let Some(id) = stack.pop() {
+                let region = &graph.regions[id];
+                if region.in_map && !region.water && !std::mem::replace(&mut seen[id], true) {
+                    cells += 1;
+                    stack.extend(&region.neighbors);
+                }
+            }
+            count += usize::from((1..continent).contains(&cells));
+        }
+        count
+    }
+
+    #[test]
+    fn hotspots_raise_islands() {
+        for maps in HOTSPOT_MAPS.iter() {
+            let size = maps[0].0.size;
+            let counts = check_maps(maps, |settings, graph| {
+                let chains = chains(graph).into_iter();
+                let at_sea = chains.filter(|chain| !graph.regions[chain[0].region].continental);
+                let counts = at_sea.map(|chain| {
+                    let case = format!("{settings:?}: {chain:?}");
+                    assert!(!graph.regions[chain[0].region].water, "{case}: sunk");
+                    let count = islands(graph, &chain);
+                    assert!(count >= 2, "{case}: {count} islands");
+                    count
+                });
+                counts.collect::<Vec<_>>()
+            });
+            let counts = counts.concat();
+            assert!(counts.len() >= 40, "size {size}: {} chains", counts.len());
+            let mean = counts.iter().sum::<usize>() as f32 / counts.len() as f32;
+            assert!(mean >= 3., "size {size}: {mean} islands");
+        }
+    }
+
+    #[test]
+    fn old_hotspot_volcanoes_are_lower() {
+        for maps in HOTSPOT_MAPS.iter() {
+            let size = maps[0].0.size;
+            let lost = check_maps(maps, |settings, graph| {
+                let chains = chains(graph).into_iter();
+                let lost = chains.map(|chain| {
+                    for pair in chain.windows(2) {
+                        let case = format!("{settings:?}: {pair:?}");
+                        assert!(pair[1].height < pair[0].height, "{case}");
+                        assert!(pair[1].radius <= pair[0].radius, "{case}");
+                    }
+                    // It shows on the map too.
+                    let [young, old] =
+                        [chain[0], chain[chain.len() - 1]].map(|v| height_of(graph, v.region));
+                    young - old
+                });
+                lost.collect::<Vec<_>>()
+            });
+            let lost = median(lost.concat());
+            assert!(lost > 0.5, "size {size}: {lost} km between both ends");
+        }
+    }
+
+    #[test]
+    fn more_hotspots_keep_the_others() {
+        let missing = check_maps(&HOTSPOT_MAPS[0], |settings, graph| {
+            let all = chains(graph);
+            assert!(all.len() <= settings.hotspot_count);
+            for volcano_share in [0., 0.5, 1.] {
+                let bounds = MapSettings {
+                    volcano_share,
+                    hotspot_count: 0,
+                    ..*settings
+                };
+                let bounds = volcanoes_with(graph, bounds);
+                assert!(bounds.iter().all(|v| v.hotspot.is_none()));
+                assert_eq!(bounds.is_empty(), volcano_share == 0.);
+                for hotspot_count in HOTSPOT_COUNTS {
+                    let settings = MapSettings {
+                        volcano_share,
+                        hotspot_count,
+                        ..*settings
+                    };
+                    // Neither setting moves the volcanoes of the other one.
+                    let kept = &all[..hotspot_count.min(all.len())];
+                    let expected = [&bounds[..], &kept.concat()].concat();
+                    assert!(volcanoes_with(graph, settings) == expected, "{settings:?}");
+                }
+            }
+            // Crowded plates have less room.
+            settings.hotspot_count - all.len()
+        });
+        assert!(missing.iter().any(|&m| m > 0), "there is always room");
+        assert!(missing.iter().any(|&m| m == 0), "there is never room");
+    }
+
+    #[test]
+    fn hotspots_need_no_other_volcano() {
+        let settings = MapSettings {
+            hotspot_count: 3,
+            ..volcanic(1, 0.)
+        };
+        let [chains, active] = check_all(&[settings], |_, graph| {
+            let heads = graph.volcanoes.iter().filter(|v| v.active);
+            let shown = heads.filter(|v| {
+                let region = &graph.regions[v.region];
+                !region.water && [Biome::Lava, Biome::Scorched].contains(&region.biome)
+            });
+            assert!(graph.volcanoes.iter().all(|v| v.hotspot.is_some()));
+            [chains(graph).len(), shown.count()]
+        })[0];
+        assert_eq!([chains, active], [3, 3]);
     }
 }
