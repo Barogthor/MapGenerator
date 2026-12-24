@@ -43,8 +43,9 @@ pub(crate) fn assign_plates(graph: &mut MapGraph, settings: &MapSettings) {
     let warp = Warp::new(&mut rng);
     let crust_noise = noise(&mut rng, 1.3);
 
-    graph.plates = draw_plates(settings.plate_count, &warp, &mut rng);
-    assign_nearest_plate(graph, &warp);
+    graph.plates = draw_balanced_plates(settings.plate_count, &warp, &mut rng);
+    let sites = warp.apply_to_sites(graph);
+    assign_nearest_plate(graph, &sites, &warp);
     keep_one_piece(graph);
     assign_crust(graph, &crust_noise, settings.continent_share);
 }
@@ -72,22 +73,78 @@ impl Warp {
         let [x, y] = self.0.each_ref().map(|n| n.get_noise(pos.x, pos.y));
         point + Self::STRENGTH * Vec2::new(x, y)
     }
+
+    fn apply_to_sites(&self, graph: &MapGraph) -> Vec<Vec2> {
+        graph.regions.iter().map(|r| self.apply(r.site)).collect()
+    }
+}
+
+/// Draws plates until none is too small nor too large: from 25 % to 250 % of the
+/// mean size on the final map.
+fn draw_balanced_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
+    /// Slightly tighter than on the final map, whose cells differ from the sample.
+    const SIZES: RangeInclusive<f32> = 0.35..=2.3;
+
+    let mut sample = sampling_grid();
+    let sites = warp.apply_to_sites(&sample);
+    let mean = sample.regions.len() as f32 / count as f32;
+    loop {
+        sample.plates = draw_plates(count, warp, rng);
+        assign_nearest_plate(&mut sample, &sites, warp);
+        keep_one_piece(&mut sample);
+        let mut sizes = vec![0.; count];
+        for region in &sample.regions {
+            sizes[region.plate] += 1.;
+        }
+        if sizes.iter().all(|size| SIZES.contains(&(size / mean))) {
+            return sample.plates;
+        }
+    }
+}
+
+/// Square cells covering the map. Judging the plates on them, whatever the size of
+/// the map, keeps the same plates at every size.
+fn sampling_grid() -> MapGraph {
+    const SIDE: usize = 64;
+    let cell_side = 2. * MAP_HALF_EXTENT / SIDE as f32;
+    let coordinate = |i: usize| (i as f32 + 0.5) * cell_side - MAP_HALF_EXTENT;
+    let regions = (0..SIDE * SIDE).map(|i| {
+        let (x, y) = (i % SIDE, i / SIDE);
+        let sides = [
+            (x > 0).then(|| i - 1),
+            (x + 1 < SIDE).then(|| i + 1),
+            (y > 0).then(|| i - SIDE),
+            (y + 1 < SIDE).then(|| i + SIDE),
+        ];
+        Region {
+            site: Vec2::new(coordinate(x), coordinate(y)),
+            in_map: true,
+            neighbors: sides.into_iter().flatten().collect(),
+            ..Region::default()
+        }
+    });
+    MapGraph {
+        regions: regions.collect(),
+        ..MapGraph::default()
+    }
 }
 
 /// Draws `count: usize` plates, whose centers stay apart once deformed: each one
 /// is thus the nearest to the area around it. There is room for `PLATE_COUNTS`,
 /// not for hundreds.
 fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
-    const MIN_SPACING: f32 = 4.;
+    /// Relative to the side of a square plate of the mean size.
+    const MIN_SPACING: f32 = 0.6;
     const MIN_SPEED: f32 = 0.4;
     const MAX_ROTATION: f32 = 0.03;
 
+    let min_spacing = MIN_SPACING * 2. * MAP_HALF_EXTENT / (count as f32).sqrt();
     let mut plates: Vec<Plate> = vec![];
     while plates.len() < count {
         let mut coordinate = || MAP_HALF_EXTENT * rng.random_range(-1.0..1.0);
         let center = Vec2::new(coordinate(), coordinate());
         let spacing = |p: &Plate| (warp.apply(p.center) - warp.apply(center)).norm();
-        if plates.iter().any(|plate| spacing(plate) < MIN_SPACING) {
+        if plates.iter().any(|plate| spacing(plate) < min_spacing) {
             continue;
         }
         let direction = rng.random_range(0.0..TAU);
@@ -101,11 +158,11 @@ fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
     plates
 }
 
-/// Gives every region to the plate with the nearest center, on the deformed map.
-fn assign_nearest_plate(graph: &mut MapGraph, warp: &Warp) {
+/// Gives every region to the plate with the nearest center, on the deformed map
+/// where the regions lie at `sites: &[Vec2]`.
+fn assign_nearest_plate(graph: &mut MapGraph, sites: &[Vec2], warp: &Warp) {
     let centers: Vec<_> = graph.plates.iter().map(|p| warp.apply(p.center)).collect();
-    for region in &mut graph.regions {
-        let site = warp.apply(region.site);
+    for (region, site) in graph.regions.iter_mut().zip(sites) {
         let distance = |&plate: &usize| (centers[plate] - site).norm_squared();
         let nearest = (0..centers.len()).min_by(|a, b| distance(a).total_cmp(&distance(b)));
         region.plate = nearest.unwrap_or_default();
@@ -312,6 +369,40 @@ mod tests {
                 assert_eq!(reached, total, "{settings:?}: plate {plate}, with ghosts");
             }
         });
+    }
+
+    #[test]
+    fn plate_sizes_are_bounded() {
+        let mut cases = vec![];
+        for plate_count in [4, 12, 24] {
+            for (size, seeds) in [(64, 1..=40), (128, 1..=4), (192, 1..=4)] {
+                cases.extend(seeds.map(|seed| MapSettings {
+                    size,
+                    plate_count,
+                    ..small(seed)
+                }));
+            }
+        }
+        let largest = check_all(&cases, |settings, graph| {
+            let mut sizes = vec![0.; settings.plate_count];
+            let cells = graph.regions.iter().filter(|r| r.in_map);
+            cells.for_each(|r| sizes[r.plate] += 1.);
+            let mean = sizes.iter().sum::<f32>() / sizes.len() as f32;
+            let ratios = sizes.iter().map(|size| size / mean);
+            for (plate, ratio) in ratios.clone().enumerate() {
+                assert!(
+                    (0.25..=2.5).contains(&ratio),
+                    "{settings:?}: plate {plate} is {ratio} times the mean size"
+                );
+            }
+            ratios.fold(0., f32::max)
+        });
+        // They still differ: real plates are not regular tiles.
+        let mean = largest.iter().sum::<f32>() / largest.len() as f32;
+        assert!(
+            mean > 1.4,
+            "the largest plates are only {mean} times the mean"
+        );
     }
 
     #[test]
