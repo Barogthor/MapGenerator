@@ -202,8 +202,10 @@ mod tests {
                         assert_eq!(new.elevation, old.elevation, "{case}: the bottom moved");
                     } else {
                         assert!(new.elevation >= sea, "{case}: {}", new.elevation);
-                        // The roughness alone may raise the land, by less than 0.8 km.
-                        assert!(new.elevation < old.elevation + 0.07, "{case}: raised");
+                        // The roughness alone may raise the land: by less than 0.8 km, and
+                        // hardly when the erosion is light.
+                        let raised = new.elevation - old.elevation;
+                        assert!(raised < 0.07 * erosion.min(1.), "{case}: {raised}");
                         carved += usize::from(new.elevation < old.elevation);
                     }
                 }
