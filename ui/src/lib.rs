@@ -161,6 +161,10 @@ impl Input {
                         Released(self.current_index)
                 }
             },
+            // Its buttons may be released elsewhere, without any event.
+            winit::event::WindowEvent::Focused(false) => {
+                self.mouse_buttons = [Released(self.current_index); MAX_MOUSE_BUTTONS];
+            }
             winit::event::WindowEvent::CloseRequested => {
                 self.quit_requested_index = self.current_index
             }
@@ -363,5 +367,27 @@ impl Binding {
             speedup: Gesture::KeyTrigger(Key::Character("+".into())),
             speeddown: Gesture::KeyTrigger(Key::Character("-".into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::event::{DeviceId, ElementState};
+
+    #[test]
+    fn a_window_left_during_a_drag_releases_the_buttons() {
+        let mut input = Input::create();
+        let turn = Binding::create().toggle_mouse;
+        input.update_window_event(&WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Right,
+        });
+        input.update_window_event(&WindowEvent::Focused(true));
+        assert!(input.poll_gesture(&turn));
+        // The button is then released over another window, which hides it from this one.
+        input.update_window_event(&WindowEvent::Focused(false));
+        assert!(!input.poll_gesture(&turn));
     }
 }
