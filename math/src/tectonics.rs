@@ -47,8 +47,9 @@ fn to_elevation(height: f32) -> f32 {
 fn region_heights(graph: &MapGraph, seed: u64) -> Vec<f32> {
     /// Side of the squares whose regions look for the boundaries together, in map units.
     const TILE: f32 = 4.;
-    /// Distance to the center of a tile, in map units, beyond which no boundary matters.
-    const RANGE: f32 = 18.;
+    /// Distance to the center of a tile, in map units, beyond which no boundary matters:
+    /// reach of the widest profile, `SMOOTHING`, largest `BEND` and half a tile.
+    const RANGE: f32 = 20.;
 
     let noise = ReliefNoise::new(seed);
     let fronts: Vec<_> = fronts(graph).collect();
@@ -188,12 +189,13 @@ impl ReliefNoise {
 fn continent_height(region: &Region, fronts: &[Front], noise: &ReliefNoise) -> f32 {
     /// Height of a crust of the normal thickness, in km.
     const PLAIN: f32 = 0.6;
-    /// Thickness gained or lost at an intensity of 1, in km.
-    const MOUNTAIN_GROWTH: f32 = 60.;
+    /// Push at an intensity of 1, in km, see `thicken`.
+    const MOUNTAIN_PUSH: f32 = 60.;
+    /// Thickness lost at an intensity of 1, in km.
     const RIFT_THINNING: f32 = 20.;
     /// Thickness a rift leaves at least, in km.
     const MIN_THICKNESS: f32 = 18.;
-    /// Largest move of the ranges away from the boundaries, in map units.
+    /// Largest move of the ranges along each axis, in map units.
     const BEND: f32 = 3.;
 
     let site = region.site;
@@ -202,7 +204,7 @@ fn continent_height(region: &Region, fronts: &[Front], noise: &ReliefNoise) -> f
     let bend = BEND * Vec2::new(x, y);
     // The boundaries are rather straight: the ranges would look like walls.
     let mountain = |profile: Profile| profile.strength(site + bend, region.plate, fronts);
-    let growth = MOUNTAIN_GROWTH * (0.8 + 1.2 * noise.growth.get_noise(pos.x, pos.y)).max(0.);
+    let growth = MOUNTAIN_PUSH * (0.8 + 1.2 * noise.growth.get_noise(pos.x, pos.y)).max(0.);
     let push = growth * (mountain(COLLISION) + mountain(CORDILLERA));
     // Bent less, to stay between the ridges at its ends.
     let rift = RIFT.strength(site + bend / 2., region.plate, fronts);
@@ -219,8 +221,8 @@ fn ocean_height(region: &Region, fronts: &[Front], noise: &ReliefNoise) -> f32 {
     const SINKING: f32 = 3.3;
     /// Distance to a ridge at which the floor stops sinking, in map units.
     const OLD_FLOOR: f32 = 10.;
-    /// Thickness gained by an arc at an intensity of 1, in km.
-    const ARC_GROWTH: f32 = 120.;
+    /// Push of an arc at an intensity of 1, in km, see `thicken`.
+    const ARC_PUSH: f32 = 120.;
     /// Depth of the deepest trenches below the floor, in km, and lowest intensity they need.
     const TRENCH_DEPTH: f32 = 5.;
     const FULL_TRENCH: f32 = 0.5;
@@ -236,7 +238,7 @@ fn ocean_height(region: &Region, fronts: &[Front], noise: &ReliefNoise) -> f32 {
     // The noise breaks the arcs into islands; none by the frame of the map.
     let islands = (0.9 + 4. * noise.islands.get_noise(pos.x, pos.y)).clamp(0., 1.6);
     let from_frame = ((MAP_HALF_EXTENT - site.amax()) / 4. - 0.5).clamp(0., 1.);
-    let push = ARC_GROWTH * islands * from_frame * ARC.strength(site, region.plate, fronts);
+    let push = ARC_PUSH * islands * from_frame * ARC.strength(site, region.plate, fronts);
     let arc = buoyancy(thicken(OCEAN_THICKNESS, push) - OCEAN_THICKNESS);
 
     let trench = TRENCH.strength(site, region.plate, fronts) / FULL_TRENCH;
@@ -298,7 +300,7 @@ mod tests {
         let cases: Vec<_> = (1..=20).map(tectonic).collect();
         // Crust, nearest boundary and elevation of every cell of the map.
         let maps = check_all(&cases, |settings, graph| {
-            let (mut cells, mut crashes) = (vec![], 0);
+            let (mut cells, mut crashes) = (vec![], [0; 2]);
             for region in graph.regions.iter().filter(|r| r.in_map) {
                 let Some((kind, distance)) = nearest_boundary(graph, region) else {
                     continue;
@@ -312,19 +314,22 @@ mod tests {
                     let mut rifts = rifts.filter(|r| boundary_kind(r) == Some(Rift));
                     rifts.any(|r| (r.site - region.site).norm() < 3.)
                 };
-                if boundary_kind(region) == Some(Collision)
-                    && around.all(|r| r.continental)
-                    && !near_rift()
-                {
-                    crashes += 1;
-                    let case = format!("seed {}: {:?}", settings.seed, region.site);
-                    let elevation = region.elevation;
-                    assert!(elevation > 0.52, "{case}: {elevation} along a collision");
+                if boundary_kind(region) == Some(Collision) && around.all(|r| r.continental) {
+                    crashes[0] += 1;
+                    if region.elevation < 0.52 {
+                        let case = format!("seed {}: {:?}", settings.seed, region.site);
+                        assert!(near_rift(), "{case}: a trench along a collision");
+                        crashes[1] += 1;
+                    }
                 }
             }
             (cells, crashes)
         });
-        assert!(maps.iter().map(|map| map.1).sum::<usize>() > 500);
+        let [crashes, low] = [0, 1].map(|i| maps.iter().map(|map| map.1[i]).sum::<usize>());
+        assert!(
+            crashes > 500 && low * 100 < crashes,
+            "{low} low cells of {crashes}"
+        );
         let cells: Vec<_> = maps.into_iter().flat_map(|map| map.0).collect();
         let inside = |land| {
             let cells = cells.iter().filter(|c| c.0 == land && c.2 > INSIDE);
@@ -489,6 +494,43 @@ mod tests {
         assert!(
             long > plain + 0.8 * (range - plain),
             "{plain}, {long}, {range}"
+        );
+    }
+
+    #[test]
+    fn a_range_is_not_a_wall() {
+        // Along a straight boundary, by strips of 4 units: distance from the boundary to
+        // the highest cell, and its elevation.
+        let still = [Plate::default(); 2];
+        let mut crest = vec![];
+        for seed in 1..=4 {
+            let map = generate(small(seed));
+            let mut graph = two_plates(&map, Vec2::new(1., 0.), |_, _| true, still);
+            for region in &mut graph.regions {
+                if let Some(boundary) = &mut region.boundary {
+                    boundary.kind = Collision;
+                    boundary.intensity = 0.7;
+                }
+            }
+            assign_tectonic_elevation(&mut graph, seed);
+            for strip in -6..6 {
+                let cells = graph.regions.iter();
+                let cells = cells.filter(|r| (r.site.y / 4.).floor() as i32 == strip);
+                let highest = cells.max_by(|a, b| a.elevation.total_cmp(&b.elevation));
+                crest.push(highest.map(|r| (r.site.x, r.elevation)).unwrap());
+            }
+        }
+        let deviation = |value: fn(&(f32, f32)) -> f32| {
+            let mean = crest.iter().map(value).sum::<f32>() / crest.len() as f32;
+            let squares = crest.iter().map(|c| (value(c) - mean).powi(2));
+            (squares.sum::<f32>() / crest.len() as f32).sqrt()
+        };
+        let (aside, height) = (deviation(|c| c.0), deviation(|c| c.1));
+        assert!(aside > 0.8, "the crest is straight: {aside}");
+        assert!(height > 0.02, "the crest is flat: {height}");
+        assert!(
+            crest.iter().all(|c| c.1 > 0.6),
+            "the range is broken: {crest:?}"
         );
     }
 

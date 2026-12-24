@@ -476,7 +476,8 @@ mod tests {
         let island = |seed, size| MapSettings { seed, size, ..base };
         let bay = MapSettings {
             distance_fn: DistanceFn::Manhattan,
-            reshape_fn: ReshapingFn::Smooth2,
+            // The powers of the smooth ones are not rounded the same in release.
+            reshape_fn: ReshapingFn::LinearSteep,
             sea_level: 0.4,
             river_count: 25,
             ..island(4000, 128)
@@ -492,7 +493,7 @@ mod tests {
             (island(12345, 64), 0x032c_a633_eeef_f283),
             (island(15, 128), 0x42af_effa_86e3_cbeb),
             (island(12345, 192), 0x40d7_009a_3e3b_b7e9),
-            (bay, 0x2846_501a_7bed_1019),
+            (bay, 0x5942_71d7_cc51_08fa),
             (lakes, 0x5351_503d_ed94_4d54),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
