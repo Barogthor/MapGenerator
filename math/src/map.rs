@@ -66,6 +66,7 @@ impl Default for MapSettings {
 pub struct Map {
     boundary: Boundary,
     graph: MapGraph,
+    cell_side: f32,
 }
 impl Map {
     /// Returns the `MapGraph` linking the regions and corners of the map.
@@ -75,6 +76,11 @@ impl Map {
 
     pub fn get_boundary(&self) -> &Boundary {
         &self.boundary
+    }
+
+    /// Returns the side of a cell in map units, as a `f32`.
+    pub fn cell_side(&self) -> f32 {
+        self.cell_side
     }
 
     /// Generates another `Map` in the same `Boundary`, from new `MapSettings`.
@@ -106,13 +112,17 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     assign_elevation(&mut graph, &settings);
     assign_water(&mut graph, settings.sea_level);
     assign_rivers(&mut graph, settings.seed, settings.river_count);
-    assign_moisture(&mut graph);
+    assign_moisture(&mut graph, cell_side);
     assign_biomes(&mut graph);
     for region in &mut graph.regions {
         region.color = region_color(region, settings.sea_level).into();
     }
 
-    Map { boundary, graph }
+    Map {
+        boundary,
+        graph,
+        cell_side,
+    }
 }
 
 /// Returns one jittered `Vec2` per cell of the map and of its ghost rings.
@@ -413,6 +423,18 @@ mod tests {
             let actual = fingerprint(&generate(seed, reshape_fn));
             assert_eq!(actual, expected, "seed {seed}, {reshape_fn:?}: {actual:#x}");
         }
+    }
+
+    #[test]
+    fn the_relaxation_scales_with_the_cells() {
+        // Halving is exact on floats: the smaller sites must be the same ones, halved.
+        let points = generate_random_points(&MapSettings::default());
+        let relax = |scale: f32| {
+            let scaled = points.iter().map(|&point| point * scale).collect();
+            relax_sites(init_triangulation_points(scaled).unwrap(), scale)
+        };
+        let halved: Vec<_> = relax(1.).into_iter().map(|site| site * 0.5).collect();
+        assert!(relax(0.5) == halved);
     }
 
     #[test]
