@@ -353,7 +353,7 @@ impl Binding {
                 ]),
                 step: 0.15,
             },
-            look: Analog2d::Mouse { sensitivity: 0.015 },
+            look: Analog2d::Mouse { sensitivity: 0.005 },
             jump: Gesture::KeyHold(Key::Named(NamedKey::Space)),
             fall: Gesture::KeyHold(Key::Character("c".into())),
             fullscreen: Gesture::KeyTrigger(Key::Character("f".into())),
