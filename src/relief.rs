@@ -8,7 +8,7 @@ use math::glm::{vec3, Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::Map;
 
-use crate::mesh::{edge_corners, map_regions, MapMesh};
+use crate::mesh::{edge_corners, map_regions, MapMesh, FRAME_VERTICES};
 use crate::view::View;
 use crate::VertexColor;
 
@@ -23,9 +23,23 @@ pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
     MapMesh {
         ground: relief.ground(|region| view.color(region, map.settings())),
         layers: relief.drape(&flat.layers),
-        sites: relief.lift(flat.sites),
-        outlines: relief.lift(flat.outlines),
+        sites: raise(flat.sites, relief.site_heights()),
+        // The frame of the map stays at the sea level.
+        outlines: raise(
+            flat.outlines,
+            [0.; FRAME_VERTICES]
+                .into_iter()
+                .chain(relief.outline_heights()),
+        ),
     }
+}
+
+/// Moves vertices to the given heights.
+fn raise(mut vertices: Vec<VertexColor>, heights: impl Iterator<Item = f32>) -> Vec<VertexColor> {
+    for (vertex, height) in vertices.iter_mut().zip(heights) {
+        vertex.position[2] = height;
+    }
+    vertices
 }
 
 /// Heights of a `MapGraph`: a single one per site and per corner.
@@ -114,17 +128,16 @@ impl<'a> Relief<'a> {
         vertices
     }
 
-    /// Puts vertices on the ground: those of a site or a corner at its height, the
-    /// others at the sea level.
-    fn lift(&self, mut vertices: Vec<VertexColor>) -> Vec<VertexColor> {
-        let key = |x: f32, y: f32| [x, y].map(f32::to_bits);
-        let points = self.sites.iter().chain(&self.corners);
-        let heights: HashMap<_, _> = points.map(|p| (key(p.x, p.y), p.z)).collect();
-        for vertex in &mut vertices {
-            let [x, y, _] = vertex.position;
-            vertex.position[2] = heights.get(&key(x, y)).copied().unwrap_or(0.);
-        }
-        vertices
+    /// Heights of the sites of the map, in the order of `region_sites`.
+    fn site_heights(&self) -> impl Iterator<Item = f32> + '_ {
+        let sites = self.graph.regions.iter().zip(&self.sites);
+        sites.filter(|(region, _)| region.in_map).map(|(_, p)| p.z)
+    }
+
+    /// Heights of the ends of the edges of the map, in the order of `region_outlines`.
+    fn outline_heights(&self) -> impl Iterator<Item = f32> + '_ {
+        let ends = map_regions(self.graph).flat_map(edge_corners).flatten();
+        ends.map(|corner| self.corners[corner].z)
     }
 
     /// Lays flat counterclockwise triangles on the ground: cuts them along its
@@ -148,15 +161,24 @@ impl<'a> Relief<'a> {
         }
 
         let mut vertices = vec![];
-        for triangle in layer.chunks_exact(3) {
-            let points = [0, 1, 2].map(|i| Vec3::from(triangle[i].position).xy());
+        for triangle in layer.as_chunks::<3>().0 {
+            let points = triangle.map(|vertex| Vec3::from(vertex.position).xy());
             let low = points[0].inf(&points[1]).inf(&points[2]);
             let high = points[0].sup(&points[1]).sup(&points[2]);
             let reach = |axis: usize| square(low[axis] - radius)..=square(high[axis] + radius);
             let keys = reach(0).flat_map(|x| reach(1).map(move |y| [x, y]));
             for &region in keys.filter_map(|key| squares.get(&key)).flatten() {
                 for ground in self.triangles(region) {
-                    let piece = clip(&points, ground.map(|p| p.xy()));
+                    let [a, b, c] = ground.map(|p| p.xy());
+                    let apart = |axis: usize| {
+                        a[axis].max(b[axis]).max(c[axis]) < low[axis]
+                            || a[axis].min(b[axis]).min(c[axis]) > high[axis]
+                    };
+                    // Much faster than finding that nothing is left.
+                    if apart(0) || apart(1) {
+                        continue;
+                    }
+                    let piece = clip(&points, [a, b, c]);
                     // A convex piece is a fan of triangles around its first point.
                     for i in 2..piece.len() {
                         vertices.extend([0, i - 1, i].map(|i| {
@@ -492,7 +514,7 @@ mod tests {
             (&relief.layers, 3, "layer"),
             (&relief.sites, 1, "site"),
             // The frame of the map stays around it.
-            (&relief.outlines[8..].to_vec(), 2, "outline"),
+            (&relief.outlines[FRAME_VERTICES..].to_vec(), 2, "outline"),
         ] {
             // Only the layers depend on the view.
             if what != "layer" && view != View::default() {

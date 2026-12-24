@@ -21,6 +21,9 @@ const BOUNDARY_Z: f32 = 1.5;
 /// Height of the strips along the boundaries, between the outlines and the boundaries.
 const STRIP_Z: f32 = 1.25;
 
+/// Number of vertices of the frame of the map, at the start of `MapMesh::outlines`.
+pub(crate) const FRAME_VERTICES: usize = 8;
+
 /// Everything drawn for a map, as vertices.
 pub struct MapMesh {
     /// Triangles filling the regions.
