@@ -181,9 +181,19 @@ mod tests {
         continental: impl Fn(usize, Vec2) -> bool,
         plates: [Plate; 2],
     ) -> MapGraph {
+        split(map, |site| site.dot(&across) > 0., continental, plates)
+    }
+
+    /// Same as `two_plates`, plate 1 being wherever `in_second` is `true`.
+    fn split(
+        map: &MapGraph,
+        in_second: impl Fn(Vec2) -> bool,
+        continental: impl Fn(usize, Vec2) -> bool,
+        plates: [Plate; 2],
+    ) -> MapGraph {
         let mut graph = map.clone();
         for region in &mut graph.regions {
-            region.plate = usize::from(region.site.dot(&across) > 0.);
+            region.plate = usize::from(in_second(region.site));
             region.continental = continental(region.plate, region.site);
             region.boundary = None;
         }
@@ -302,6 +312,48 @@ mod tests {
                     assert_eq!(boundary.kind, expected[region.plate], "at {site:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_boundary_changes_where_it_bends() {
+        // Plate 1 is the upper right quarter of the map, plate 0 moves to the right:
+        // it crashes into the left side of plate 1 and slides along its lower side.
+        let map = generate(small(1));
+        let moving = Plate {
+            velocity: Vec2::new(1., 0.),
+            ..Plate::default()
+        };
+        let quarter = |site: Vec2| site.x > 0. && site.y > 0.;
+        let graph = split(&map, quarter, |_, _| true, [moving, Plate::default()]);
+        let mut seen = [0; 2];
+        for (region, boundary) in boundary_cells(&graph) {
+            // The direction is smoothed around the bend.
+            if region.site.amax() > 5. {
+                let left_side = region.site.y > region.site.x;
+                let expected = if left_side { Collision } else { Transform };
+                assert_eq!(boundary.kind, expected, "at {:?}", region.site);
+                seen[usize::from(left_side)] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 40), "{seen:?}");
+    }
+
+    #[test]
+    fn normals_are_smoothed_over_the_same_distance_at_every_size() {
+        for size in MAP_SIZES {
+            let settings = MapSettings { size, ..small(1) };
+            let still = [Plate::default(); 2];
+            // Plate 1 is the upper right quarter of the map.
+            let quarter = |site: Vec2| site.x > 0. && site.y > 0.;
+            let graph = split(&generate(settings), quarter, |_, _| true, still);
+            let contacts = graph.plate_edges().map(|edge| Contact::new(&graph, &edge));
+            let front: Vec<_> = contacts.collect();
+            // On its left side, 2 units from the bend: the lower side tilts the normal.
+            let normal = smooth_normal(&front, Vec2::new(0., 2.));
+            assert!((0.12..0.4).contains(&normal.y), "size {size}: {normal:?}");
+            let normal = smooth_normal(&front, Vec2::new(0., 8.));
+            assert!(normal.y.abs() < 0.12, "size {size}: {normal:?} far from it");
         }
     }
 
