@@ -113,7 +113,9 @@ mod tests {
     use super::*;
     use crate::biomes::Biome;
     use crate::graph::{Corner, Region};
-    use crate::map::{assign_elevation, new_map, DistanceFn, MapSettings, ReshapingFn};
+    use crate::map::{
+        assign_elevation, new_map, DistanceFn, MapSettings, ReliefSource, ReshapingFn,
+    };
     use crate::water::assign_water;
     use crate::Boundary;
     use nalgebra_glm::Vec2;
@@ -195,6 +197,47 @@ mod tests {
         springs
     }
 
+    /// Checks that every river of a `map: &str` flows down to the ocean. Returns how many
+    /// reach it, and how many times they climb out of a pit.
+    fn follow_rivers(graph: &MapGraph, map: &str) -> (u32, usize) {
+        let (mut arrived, mut climbs) = (0, 0);
+        for start in 0..graph.corners.len() {
+            if graph.corners[start].river_flow == 0 {
+                continue;
+            }
+            let mut at = start;
+            let mut steps = 0;
+            while let Some(next) = graph.corners[at].downhill {
+                let corner = &graph.corners[at];
+                assert!(corner.adjacent.contains(&next), "{map}: {at} -> {next}");
+                assert!(
+                    graph.corners[next].river_flow > 0,
+                    "{map}: dries up at {next}"
+                );
+                assert!(
+                    !touches(graph, at, |r| r.ocean),
+                    "{map}: goes on at sea from {at}"
+                );
+                climbs += usize::from(graph.corners[next].elevation > corner.elevation);
+                at = next;
+                steps += 1;
+                assert!(steps < graph.corners.len(), "{map}: cycle from {start}");
+            }
+            assert!(
+                touches(graph, at, |r| r.ocean),
+                "{map}: the river of {start} is stuck at {at}"
+            );
+            assert!(
+                !touches(graph, start, |r| !r.in_map),
+                "{map}: river among the ghosts at {start}"
+            );
+            if start == at {
+                arrived += graph.corners[at].river_flow;
+            }
+        }
+        (arrived, climbs)
+    }
+
     #[test]
     fn rivers_reach_the_ocean() {
         let mut climbs = 0;
@@ -217,45 +260,27 @@ mod tests {
                 assign_rivers(&mut graph, seed, settings.river_count);
 
                 let map = format!("seed {seed}, {distance_fn:?}, {reshape_fn:?}");
-                let mut arrived = 0;
-                for start in 0..graph.corners.len() {
-                    if graph.corners[start].river_flow == 0 {
-                        continue;
-                    }
-                    let mut at = start;
-                    let mut steps = 0;
-                    while let Some(next) = graph.corners[at].downhill {
-                        let corner = &graph.corners[at];
-                        assert!(corner.adjacent.contains(&next), "{map}: {at} -> {next}");
-                        assert!(
-                            graph.corners[next].river_flow > 0,
-                            "{map}: dries up at {next}"
-                        );
-                        assert!(
-                            !touches(&graph, at, |r| r.ocean),
-                            "{map}: goes on at sea from {at}"
-                        );
-                        climbs += usize::from(graph.corners[next].elevation > corner.elevation);
-                        at = next;
-                        steps += 1;
-                        assert!(steps < graph.corners.len(), "{map}: cycle from {start}");
-                    }
-                    assert!(
-                        touches(&graph, at, |r| r.ocean),
-                        "{map}: the river of {start} is stuck at {at}"
-                    );
-                    assert!(
-                        !touches(&graph, start, |r| !r.in_map),
-                        "{map}: river among the ghosts at {start}"
-                    );
-                    if start == at {
-                        arrived += graph.corners[at].river_flow;
-                    }
-                }
+                let (arrived, climbed) = follow_rivers(&graph, &map);
+                climbs += climbed;
                 assert_eq!(arrived, 10, "{map}: rivers reaching the ocean");
             }
         }
         assert!(climbs > 0, "no river met a pit: nothing was checked");
+    }
+
+    #[test]
+    fn tectonic_rivers_reach_the_ocean() {
+        for seed in SEEDS {
+            for river_count in [MapSettings::default().river_count, 50] {
+                let graph = graph(MapSettings {
+                    relief: ReliefSource::Tectonic,
+                    river_count,
+                    ..seeded(seed)
+                });
+                let (arrived, _) = follow_rivers(&graph, &format!("seed {seed}"));
+                assert_eq!(arrived as usize, river_count, "seed {seed}");
+            }
+        }
     }
 
     #[test]

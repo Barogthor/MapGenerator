@@ -166,7 +166,7 @@ fn colliding(continental: [bool; 2], first_sinks: bool) -> [BoundaryKind; 2] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::graph::Region;
     use crate::map::{MapSettings, MAP_SIZES};
@@ -175,7 +175,7 @@ mod tests {
     /// Splits the cells of a real map between two plates, by the line through the
     /// origin that `across: Vec2`, a unit vector, crosses from plate 0 to plate 1.
     /// `continental` tells the crust of a cell from its plate and its site.
-    fn two_plates(
+    pub(crate) fn two_plates(
         map: &MapGraph,
         across: Vec2,
         continental: impl Fn(usize, Vec2) -> bool,
