@@ -4,10 +4,12 @@ use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
 use math::boundaries::BoundaryKind;
 use math::color::PresetColors;
+use math::erosion::EROSIONS;
 use math::map::{DistanceFn, MapSettings, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use math::tectonics::{EPOCHS, ITERATIONS};
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use view::{boundary_color, boundary_label, View};
 
 pub mod camera;
@@ -138,6 +140,7 @@ impl Default for State {
             settings: MapSettings {
                 size: 128,
                 relief: ReliefSource::Tectonic,
+                erosion: 1.,
                 ..MapSettings::default()
             },
         }
@@ -155,6 +158,14 @@ fn parse_percentage(text: &str) -> Option<f64> {
     number.parse::<f64>().ok().map(|percent| percent / 100.)
 }
 
+/// Slider of a share shown as a percentage, by steps of 1 %.
+fn percentage_slider(share: &mut f32, range: RangeInclusive<f32>) -> egui::Slider<'_> {
+    egui::Slider::new(share, range)
+        .step_by(0.01)
+        .custom_formatter(|share, _| format!("{:.0} %", 100. * share))
+        .custom_parser(parse_percentage)
+}
+
 /// Settings only used by `ReliefSource::Tectonic`.
 fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Iterations"));
@@ -165,6 +176,9 @@ fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.end_row();
     ui.add(label("Epochs"));
     ui.add(egui::Slider::new(&mut state.settings.epochs, EPOCHS));
+    ui.end_row();
+    ui.add(label("Erosion"));
+    ui.add(percentage_slider(&mut state.settings.erosion, EROSIONS));
     ui.end_row();
 }
 
@@ -326,12 +340,10 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ));
     ui.end_row();
     ui.add(label("Continents"));
-    ui.add(
-        egui::Slider::new(&mut state.settings.continent_share, CONTINENT_SHARES)
-            .step_by(0.01)
-            .custom_formatter(|share, _| format!("{:.0} %", 100. * share))
-            .custom_parser(parse_percentage),
-    );
+    ui.add(percentage_slider(
+        &mut state.settings.continent_share,
+        CONTINENT_SHARES,
+    ));
     ui.end_row();
 }
 
@@ -522,6 +534,26 @@ mod tests {
             }
             for label in ["Relief:", "Tectonic", "Noise", "Sea level:", "Plates:"] {
                 assert!(height(&shapes, label).is_some(), "{relief:?}: no {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_erosion_only_shows_with_the_plates() {
+        assert_eq!(State::default().settings.erosion, 1.);
+        assert_eq!(EROSIONS, 0.0..=2.0);
+        for (erosion, percentage) in [(0., "0 %"), (1., "100 %"), (2., "200 %")] {
+            for (relief, shown) in [(ReliefSource::Tectonic, true), (ReliefSource::Noise, false)] {
+                let mut state = State::default();
+                state.settings.relief = relief;
+                state.settings.erosion = erosion;
+                let shapes = shapes_of(state);
+                let row = height(&shapes, "Erosion:");
+                assert_eq!(row.is_some(), shown, "{relief:?}");
+                assert_eq!(height(&shapes, percentage).is_some(), shown, "{relief:?}");
+                if let (Some(row), Some(value)) = (row, height(&shapes, percentage)) {
+                    assert!((row - value).abs() < 4., "{percentage} is on another row");
+                }
             }
         }
     }

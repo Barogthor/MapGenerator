@@ -42,7 +42,10 @@ type Boundaries = Vec<Option<PlateBoundary>>;
 /// Sets the elevation of every corner and region of a `MapGraph` whose boundaries are
 /// assigned, the sea lying at 0.5. These are the boundaries of the last epoch: they
 /// alone leave ridges and trenches, while the crust remembers all of them.
-pub(crate) fn assign_tectonic_elevation(graph: &mut MapGraph, settings: &MapSettings) {
+///
+/// Returns the height of every corner above that sea, in km: a `Vec<f32>` free from the
+/// bounds of the elevations.
+pub(crate) fn assign_tectonic_elevation(graph: &mut MapGraph, settings: &MapSettings) -> Vec<f32> {
     let noise = ReliefNoise::new(settings.seed);
     let history = history(graph, settings);
     let thicknesses = crust_thicknesses(graph, &history, settings.iterations, &noise, WEAR);
@@ -50,21 +53,30 @@ pub(crate) fn assign_tectonic_elevation(graph: &mut MapGraph, settings: &MapSett
     let heights = near_fronts(graph, present, |id, region, fronts| {
         region_height(region, thicknesses[id], fronts, &noise)
     });
-    for corner in &mut graph.corners {
+    let heights = graph.corners.iter_mut().map(|corner| {
         let height = corner.touches.iter().map(|&id| heights[id]).sum::<f32>() / 3.;
         corner.elevation = to_elevation(height);
-    }
+        height
+    });
+    let heights = heights.collect();
     average_elevation(graph);
+    heights
 }
 
-/// Elevation, in `[0, 1]`, of a `height: f32` above the sea, in km.
-fn to_elevation(height: f32) -> f32 {
-    /// Heights of the elevations 1 and 0, in km.
-    const SUMMIT: f32 = 6.5;
-    const ABYSS: f32 = -12.;
+/// Heights of the elevations 1 and 0, in km.
+const SUMMIT: f32 = 6.5;
+const ABYSS: f32 = -12.;
 
+/// Elevation, in `[0, 1]`, of a `height: f32` above the sea, in km.
+pub(crate) fn to_elevation(height: f32) -> f32 {
     let ratio = height / if height > 0. { SUMMIT } else { -ABYSS };
     (0.5 + ratio / 2.).clamp(0., 1.)
+}
+
+/// Height above the sea, in km, of an `elevation: f32`: the inverse of `to_elevation`.
+pub(crate) fn to_height(elevation: f32) -> f32 {
+    let ratio = 2. * elevation - 1.;
+    ratio * if ratio > 0. { SUMMIT } else { -ABYSS }
 }
 
 /// Boundaries of every epoch, the last one being that of the regions.

@@ -6,6 +6,7 @@ pub mod biomes;
 pub mod boundaries;
 pub mod color;
 pub mod delaunay;
+pub mod erosion;
 pub mod graph;
 pub mod map;
 pub mod plates;

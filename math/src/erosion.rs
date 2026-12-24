@@ -1,0 +1,336 @@
+//! Erosion pass: the rivers carve valleys into the relief of the plates.
+
+use std::ops::RangeInclusive;
+
+use bracket_noise::prelude::FastNoise;
+use nalgebra_glm::Vec2;
+
+use crate::graph::MapGraph;
+use crate::map::{average_elevation, fractal_noise, MapSettings, MAP_HALF_EXTENT};
+use crate::rivers::Drainage;
+use crate::tectonics::{to_elevation, to_height};
+
+/// Strengths of the erosion offered to the user, see `MapSettings::erosion`.
+pub const EROSIONS: RangeInclusive<f32> = 0.0..=2.0;
+
+/// Derives the seed of the roughness from that of the map.
+const SEED_MASK: u64 = 0xE20D_ED00;
+
+/// Lowers the land of a `MapGraph` whose elevation and water are assigned, the more water
+/// flows there the lower. `heights: Vec<f32>` are those of its corners, in km, as given by
+/// `assign_tectonic_elevation`: unlike the elevations, they are not cut at the summits.
+/// Neither the bottom of the water nor the outline of the land changes.
+pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSettings) {
+    /// The more passes, the better the valleys follow the water they gather.
+    const PASSES: usize = 10;
+
+    if settings.erosion <= 0. || !graph.regions.iter().any(|r| r.ocean) {
+        return;
+    }
+    let sea = to_height(settings.sea_level);
+    let is_land = |elevation: f32| elevation >= settings.sea_level;
+    let mut heights: Vec<_> = heights.iter().map(|height| height - sea).collect();
+    // A light erosion hardly changes the map.
+    let rough = settings.erosion.min(1.);
+    let noise = roughness_noise(settings.seed);
+    for (c, height) in heights.iter_mut().enumerate() {
+        if is_land(graph.corners[c].elevation) {
+            *height = height.max(0.);
+            *height += rough * roughness(graph.corners[c].pos, *height, &noise);
+        }
+    }
+    for _ in 0..PASSES {
+        let strength = settings.erosion / PASSES as f32;
+        carve(graph, &mut heights, strength, settings.cell_side());
+    }
+    for (corner, height) in graph.corners.iter_mut().zip(heights) {
+        if is_land(corner.elevation) {
+            corner.elevation = to_elevation(sea + height).max(settings.sea_level);
+        }
+    }
+    average_elevation(graph);
+}
+
+/// Smooth irregularities, as large at every size of the map.
+fn roughness_noise(seed: u64) -> FastNoise {
+    let mut noise = fractal_noise(seed ^ SEED_MASK);
+    noise.set_frequency(12.8);
+    noise.set_fractal_octaves(3);
+    noise
+}
+
+/// Irregularity of the land at a `pos: Vec2` and a `height: f32` above the sea, in km. The
+/// valleys branch out around it, instead of running side by side. Null on the coast.
+fn roughness(pos: Vec2, height: f32, noise: &FastNoise) -> f32 {
+    /// Largest irregularity, in km, and height from which it is reached.
+    const ROUGHNESS: f32 = 0.8;
+    const FULL_HEIGHT: f32 = 1.5;
+
+    let pos = pos / MAP_HALF_EXTENT;
+    ROUGHNESS * noise.get_noise(pos.x, pos.y) * (height / FULL_HEIGHT).min(1.)
+}
+
+/// One pass: every corner linked to the ocean gets closer to the next one downhill, the
+/// more so as the area it drains is large. `heights: &mut [f32]` are those of the corners
+/// above the sea, in km. Never digs below the sea, nor below the next corner.
+fn carve(graph: &MapGraph, heights: &mut [f32], strength: f32, cell_side: f32) {
+    /// Least area drained by a corner, in square map units: without it, the smaller the
+    /// cells, the less they would erode.
+    const MIN_AREA: f32 = 0.5;
+
+    let Drainage { downhill, order } = Drainage::new(graph, heights);
+    // There are two corners per cell.
+    let mut areas = vec![cell_side.powi(2) / 2.; heights.len()];
+    for &c in order.iter().rev() {
+        if let Some(next) = downhill[c] {
+            areas[next] += areas[c];
+        }
+    }
+    // From the ocean up: the next corner already has its new height, so that no strength
+    // is too much.
+    for c in order {
+        let Some(next) = downhill[c] else { continue };
+        // The mouths touch the ocean: the valleys start from the sea.
+        let is_mouth = downhill[next].is_none();
+        let base = if is_mouth { 0. } else { heights[next].max(0.) };
+        if heights[c] > base {
+            let length = (graph.corners[c].pos - graph.corners[next].pos).norm();
+            // Some corners nearly coincide.
+            let length = length.max(0.2 * cell_side);
+            let factor = strength * areas[c].max(MIN_AREA).sqrt() / length;
+            heights[c] = ((heights[c] + factor * base) / (1. + factor)).max(base);
+        }
+        if is_mouth {
+            // The coast opens where the water comes from.
+            heights[next] = heights[next].min(heights[c].max(0.));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boundaries::BoundaryKind::{self, *};
+    use crate::graph::Region;
+    use crate::map::{ReliefSource, MAP_SIZES};
+    use crate::plates::tests::{check_all, generate, small};
+
+    fn eroded(seed: u64, erosion: f32) -> MapSettings {
+        MapSettings {
+            relief: ReliefSource::Tectonic,
+            erosion,
+            ..small(seed)
+        }
+    }
+
+    fn mean(values: &[f32]) -> f32 {
+        assert!(values.len() > 100, "{} cells only", values.len());
+        values.iter().sum::<f32>() / values.len() as f32
+    }
+
+    #[test]
+    fn erosion_carves_the_valleys_of_the_rivers() {
+        let cases: Vec<_> = (1..=20).map(|seed| eroded(seed, 1.)).collect();
+        let rivers = check_all(&cases, |settings, graph| {
+            let (mut climbs, mut stretches, mut arrived) = (0, 0, 0);
+            let (mut falls, mut banks) = (0, vec![]);
+            for (c, corner) in graph.corners.iter().enumerate() {
+                if corner.river_flow == 0 {
+                    continue;
+                }
+                match corner.downhill {
+                    Some(next) => {
+                        stretches += 1;
+                        climbs += usize::from(graph.corners[next].elevation > corner.elevation);
+                        falls += usize::from(graph.corners[next].elevation < corner.elevation);
+                        let around = corner.adjacent.iter().map(|&d| &graph.corners[d]);
+                        let dry = around.filter(|d| d.river_flow == 0);
+                        banks.extend(dry.map(|d| d.elevation - corner.elevation));
+                    }
+                    None => {
+                        assert!(graph.touches(c, |r| r.ocean), "seed {}", settings.seed);
+                        arrived += corner.river_flow as usize;
+                    }
+                }
+            }
+            assert_eq!(arrived, settings.river_count, "seed {}", settings.seed);
+            (climbs, stretches, falls, banks)
+        });
+        let climbs: usize = rivers.iter().map(|r| r.0).sum();
+        let stretches: usize = rivers.iter().map(|r| r.1).sum();
+        assert!(stretches > 1000, "{stretches} stretches only");
+        assert!(
+            climbs * 10 <= stretches,
+            "{climbs} stretches of {stretches} climb"
+        );
+        // Neither flat nor on the crests: they run down valleys.
+        let falls: usize = rivers.iter().map(|r| r.2).sum();
+        assert!(falls * 10 >= stretches * 8, "{falls} of {stretches} fall");
+        let banks: Vec<_> = rivers.into_iter().flat_map(|r| r.3).collect();
+        let bank = mean(&banks);
+        assert!(bank > 0.01, "banks {bank} over the rivers");
+    }
+
+    #[test]
+    fn erosion_keeps_the_seas_and_the_lands() {
+        let mut cases = vec![];
+        for seed in 1..=5 {
+            for sea_level in [0., 0.2, 0.4, 0.5, 0.65, 0.8, 1.] {
+                cases.push(MapSettings {
+                    sea_level,
+                    ..eroded(seed, 0.)
+                });
+            }
+        }
+        let flags = |g: &MapGraph| {
+            let flags = g.regions.iter().map(|r| (r.water, r.ocean, r.coast));
+            flags.collect::<Vec<_>>()
+        };
+        let maps = check_all(&cases, |settings, before| {
+            let sea = settings.sea_level;
+            let mut carved = 0;
+            for erosion in [0.01, 1., 2.] {
+                let settings = MapSettings {
+                    erosion,
+                    ..*settings
+                };
+                let graph = generate(settings);
+                assert!(flags(&graph) == flags(before), "{settings:?}: seas moved");
+                for (old, new) in before.corners.iter().zip(&graph.corners) {
+                    let case = format!("{settings:?}, {:?}", new.pos);
+                    if old.elevation < sea {
+                        assert_eq!(new.elevation, old.elevation, "{case}: the bottom moved");
+                    } else {
+                        assert!(new.elevation >= sea, "{case}: {}", new.elevation);
+                        // The roughness alone may raise the land, by less than 0.8 km.
+                        assert!(new.elevation < old.elevation + 0.07, "{case}: raised");
+                        carved += usize::from(new.elevation < old.elevation);
+                    }
+                }
+            }
+            let lakes = before.regions.iter().filter(|r| r.water && !r.ocean);
+            (lakes.count(), carved)
+        });
+        let [lakes, carved] = [
+            maps.iter().map(|m| m.0).sum::<usize>(),
+            maps.iter().map(|m| m.1).sum(),
+        ];
+        assert!(lakes > 100, "{lakes} cells of lake only");
+        assert!(carved > 10_000, "{carved} corners carved only");
+    }
+
+    #[test]
+    fn erosion_is_alike_at_every_size() {
+        // Mean share of their height above the sea that the mountains keep.
+        let kept = MAP_SIZES.map(|size| {
+            let cases: Vec<_> = (1..=10)
+                .map(|seed| MapSettings {
+                    size,
+                    ..eroded(seed, 0.)
+                })
+                .collect();
+            let heights = check_all(&cases, |settings, before| {
+                let graph = generate(MapSettings {
+                    erosion: 1.,
+                    ..*settings
+                });
+                let cells = before.regions.iter().zip(&graph.regions);
+                let high = cells.filter(|(r, _)| r.in_map && !r.water && r.elevation > 0.8);
+                high.map(|(old, new)| (old.elevation - 0.5, new.elevation - 0.5))
+                    .collect::<Vec<_>>()
+            });
+            let (old, new): (Vec<_>, Vec<_>) = heights.into_iter().flatten().unzip();
+            mean(&new) / mean(&old)
+        });
+        assert!(kept.iter().all(|k| (0.5..=0.85).contains(k)), "{kept:?}");
+        let (low, high) = (
+            kept.iter().copied().fold(f32::MAX, f32::min),
+            kept.iter().copied().fold(f32::MIN, f32::max),
+        );
+        assert!(high - low <= 0.05, "{kept:?}");
+    }
+
+    #[test]
+    fn eroded_boundaries_keep_their_relief() {
+        let cases: Vec<_> = (1..=20).map(|seed| eroded(seed, 1.)).collect();
+        // Kind and elevation of the cells near a boundary, `None` far inside a continent.
+        let maps = check_all(&cases, |settings, graph| {
+            let on_border = |r: &Region| r.neighbors.iter().any(|&j| !graph.regions[j].in_map);
+            let cells = graph.regions.iter().filter(|r| r.in_map);
+            let (sea, land): (Vec<_>, Vec<_>) =
+                cells.filter(|r| on_border(r)).partition(|r| r.ocean);
+            assert!(
+                sea.len() > 200 && land.is_empty(),
+                "seed {}: {} dry cells on the border",
+                settings.seed,
+                land.len()
+            );
+            let mut cells = vec![];
+            for region in graph.regions.iter().filter(|r| r.in_map && r.continental) {
+                let plate = graph.regions.iter().filter(|r| r.plate == region.plate);
+                let sides =
+                    plate.filter_map(|r| Some((r.boundary?.kind, (r.site - region.site).norm())));
+                let nearest = sides.min_by(|a, b| a.1.total_cmp(&b.1));
+                // The same distances as in the tests of the plates.
+                let place = match nearest {
+                    Some((_, distance)) if distance > 6. => None,
+                    Some((Collision, distance)) if distance <= 2. => Some(Collision),
+                    Some((Cordillera, distance)) if distance <= 3. => Some(Cordillera),
+                    Some((Rift, 0.)) => Some(Rift),
+                    _ => continue,
+                };
+                cells.push((place, region.elevation));
+            }
+            cells
+        });
+        let cells: Vec<_> = maps.into_iter().flatten().collect();
+        let along = |place: Option<BoundaryKind>| {
+            let cells = cells.iter().filter(|c| c.0 == place);
+            mean(&cells.map(|c| c.1).collect::<Vec<_>>())
+        };
+        let inside = along(None);
+        for kind in [Collision, Cordillera] {
+            let elevation = along(Some(kind));
+            assert!(
+                elevation >= inside + 0.05,
+                "{kind:?}: {elevation}, {inside} inside"
+            );
+        }
+        let rift = along(Some(Rift));
+        assert!(rift <= inside - 0.03, "rift: {rift}, {inside} inside");
+    }
+
+    #[test]
+    fn no_strength_digs_below_the_next_corner() {
+        for (settings, graph) in [0.4, 0.5, 0.65].map(|sea_level| {
+            let settings = MapSettings {
+                sea_level,
+                ..eroded(3, 0.)
+            };
+            (settings, generate(settings))
+        }) {
+            let sea = to_height(settings.sea_level);
+            let corners = graph.corners.iter();
+            let before: Vec<_> = corners.map(|c| to_height(c.elevation) - sea).collect();
+            let downhill = Drainage::new(&graph, &before).downhill;
+            for strength in [0.1, 1., 1e6] {
+                let mut after = before.clone();
+                carve(&graph, &mut after, strength, settings.cell_side());
+                let mut carved = 0;
+                for (c, next) in downhill.iter().enumerate() {
+                    let case = format!("{strength}, {:?}", graph.corners[c].pos);
+                    assert!(after[c] <= before[c], "{case}: raised");
+                    let Some(next) = *next else { continue };
+                    if downhill[next].is_none() && after[c] >= 0. {
+                        assert!(after[next] <= after[c], "{case}: a cliff at the mouth");
+                    }
+                    if after[c] < before[c] {
+                        carved += 1;
+                        assert!(after[c] >= after[next].max(0.), "{case}: too deep");
+                    }
+                }
+                assert!(carved > 300, "{strength}: {carved} corners");
+            }
+        }
+    }
+}

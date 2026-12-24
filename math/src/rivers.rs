@@ -11,8 +11,10 @@ use crate::graph::MapGraph;
 /// elevation and water are assigned. `seed: u64` draws the sources of the
 /// `count: usize` rivers; a higher count only adds rivers to the previous ones.
 pub fn assign_rivers(graph: &mut MapGraph, seed: u64, count: usize) {
-    flood_from_ocean(graph);
-    for corner in &mut graph.corners {
+    let elevations: Vec<_> = graph.corners.iter().map(|c| c.elevation).collect();
+    let downhill = Drainage::new(graph, &elevations).downhill;
+    for (corner, downhill) in graph.corners.iter_mut().zip(downhill) {
+        corner.downhill = downhill;
         corner.river_flow = 0;
     }
     let mut sources = highlands(graph);
@@ -26,35 +28,50 @@ pub fn assign_rivers(graph: &mut MapGraph, seed: u64, count: usize) {
     }
 }
 
-/// Sets `downhill` with a priority flood: starting from the ocean, the lowest
-/// corner reached so far always spreads first. Each corner then drains into the
-/// neighbor that reached it first: the lowest one, unless that one lies in a pit
-/// flooded later. A pit is left by its lowest pass, so a river may climb out of
-/// it. Ghost cells are never crossed.
-fn flood_from_ocean(graph: &mut MapGraph) {
-    for corner in &mut graph.corners {
-        corner.downhill = None;
-    }
-    // Marking the ghosts as reached keeps the flood out of them.
-    let mut reached: Vec<_> = (0..graph.corners.len())
-        .map(|c| graph.touches(c, |r| !r.in_map))
-        .collect();
-    let mut queue = BinaryHeap::new();
-    for (c, reached) in reached.iter_mut().enumerate() {
-        if !*reached && graph.touches(c, |r| r.ocean) {
-            *reached = true;
-            queue.push(Reached::new(graph, c));
-        }
-    }
-    while let Some(Reached { corner: c, .. }) = queue.pop() {
-        for k in 0..graph.corners[c].adjacent.len() {
-            let next = graph.corners[c].adjacent[k];
-            if !reached[next] {
-                reached[next] = true;
-                graph.corners[next].downhill = Some(c);
-                queue.push(Reached::new(graph, next));
+/// How the water of every corner flows to the ocean.
+pub(crate) struct Drainage {
+    /// Next corner on the way to the ocean, see `Corner::downhill`.
+    pub(crate) downhill: Vec<Option<usize>>,
+    /// Ids of the corners with a `downhill`, each one after it, and of those of the ocean
+    /// they flow to.
+    pub(crate) order: Vec<usize>,
+}
+
+impl Drainage {
+    /// Priority flood of a `MapGraph` whose water is assigned, over the
+    /// `heights: &[f32]` of its corners: starting from the ocean, the lowest corner
+    /// reached so far always spreads first. Each corner then drains into the neighbor
+    /// that reached it first: the lowest one, unless that one lies in a pit flooded
+    /// later. A pit is left by its lowest pass, so a river may climb out of it. Ghost
+    /// cells are never crossed.
+    pub(crate) fn new(graph: &MapGraph, heights: &[f32]) -> Self {
+        let mut downhill = vec![None; heights.len()];
+        let mut order = Vec::with_capacity(heights.len());
+        // Marking the ghosts as reached keeps the flood out of them.
+        let mut reached: Vec<_> = (0..heights.len())
+            .map(|c| graph.touches(c, |r| !r.in_map))
+            .collect();
+        let at = |corner: usize| Reached {
+            elevation: heights[corner],
+            corner,
+        };
+        let mouths = (0..heights.len()).filter(|&c| !reached[c] && graph.touches(c, |r| r.ocean));
+        let mut mouths: Vec<_> = mouths.collect();
+        mouths.iter().for_each(|&c| reached[c] = true);
+        // Most of the ocean is far from the land: nothing flows there.
+        mouths.retain(|&c| graph.corners[c].adjacent.iter().any(|&next| !reached[next]));
+        let mut queue: BinaryHeap<_> = mouths.into_iter().map(at).collect();
+        while let Some(Reached { corner: c, .. }) = queue.pop() {
+            order.push(c);
+            for &next in &graph.corners[c].adjacent {
+                if !reached[next] {
+                    reached[next] = true;
+                    downhill[next] = Some(c);
+                    queue.push(at(next));
+                }
             }
         }
+        Self { downhill, order }
     }
 }
 
@@ -78,13 +95,6 @@ fn highlands(graph: &MapGraph) -> Vec<usize> {
 struct Reached {
     elevation: f32,
     corner: usize,
-}
-
-impl Reached {
-    fn new(graph: &MapGraph, corner: usize) -> Self {
-        let elevation = graph.corners[corner].elevation;
-        Self { elevation, corner }
-    }
 }
 
 impl Ord for Reached {
