@@ -96,14 +96,15 @@ const LAND_BIOMES: [[Biome; 6]; 4] = {
 /// thresholds of Amit Patel's mapgen2.
 const ELEVATION_ZONES: [f32; 3] = [0.49, 0.82, 0.94];
 
-/// Share of the moisture left after each step away from the fresh water.
+/// Share of the moisture left one map unit away from the fresh water.
 const MOISTURE_DECAY: f32 = 0.9;
 
 /// Sets the `moisture` of every corner and region of a `MapGraph` whose water
 /// and rivers are assigned. With fresh water, the corners of the land are spread
 /// evenly over `[0, 1]`, so that any map has as much dry land as wet land.
-pub fn assign_moisture(graph: &mut MapGraph) {
-    let mut moisture = raw_moisture(graph);
+/// `cell_side: f32` is the side of a cell in map units.
+pub fn assign_moisture(graph: &mut MapGraph, cell_side: f32) {
+    let mut moisture = raw_moisture(graph, cell_side);
     // Ranking a map without fresh water would make some of its land wet.
     if moisture.iter().any(|&m| m > 0.) {
         let mut land: Vec<_> = (0..moisture.len())
@@ -126,8 +127,10 @@ pub fn assign_moisture(graph: &mut MapGraph) {
 }
 
 /// Moisture of every corner before its redistribution: 1 on lakes and rivers,
-/// then a constant decay per step from the nearest one, across land and sea.
-fn raw_moisture(graph: &MapGraph) -> Vec<f32> {
+/// then a constant decay per step from the nearest one, across land and sea. A
+/// step counts for a whole `cell_side: f32`, whatever the length of its edge.
+fn raw_moisture(graph: &MapGraph, cell_side: f32) -> Vec<f32> {
+    let decay = MOISTURE_DECAY.powf(cell_side);
     let mut moisture = vec![0.; graph.corners.len()];
     let mut queue = VecDeque::new();
     for (c, corner) in graph.corners.iter().enumerate() {
@@ -139,7 +142,7 @@ fn raw_moisture(graph: &MapGraph) -> Vec<f32> {
     while let Some(c) = queue.pop_front() {
         for &next in &graph.corners[c].adjacent {
             // The nearest source comes first: a corner is never reached wetter later.
-            let decayed = moisture[c] * MOISTURE_DECAY;
+            let decayed = moisture[c] * decay;
             if decayed > moisture[next] {
                 moisture[next] = decayed;
                 queue.push_back(next);
@@ -250,6 +253,7 @@ mod tests {
     /// Corners in a row, each linked to the next one and lying inside the given region.
     fn row(corners: &[usize]) -> MapGraph {
         let mut graph = MapGraph {
+            plates: vec![],
             regions: vec![
                 region(true, false, false),
                 region(true, true, true),
@@ -309,13 +313,13 @@ mod tests {
         let mut graph = row(&[LAKE, LAND, LAND, LAND, OCEAN, LAND, LAND]);
         graph.corners[6].river_flow = 1;
         let expected = [1., 0.9, 0.81, 0.729, 0.81, 0.9, 1.];
-        assert_close(&raw_moisture(&graph), &expected, "row");
+        assert_close(&raw_moisture(&graph, 1.), &expected, "row");
 
         // The ocean and the ghosts are no source, even when the water is out of reach.
         let mut graph = row(&[LAKE, LAND, OCEAN, GHOST, LAND]);
         graph.corners[1].adjacent = vec![0];
         graph.corners[2].adjacent = vec![3];
-        assert_close(&raw_moisture(&graph), &[1., 0.9, 0., 0., 0.], "cut row");
+        assert_close(&raw_moisture(&graph, 1.), &[1., 0.9, 0., 0., 0.], "cut row");
 
         let (mut lakes, mut rivers) = (0, 0);
         for seed in SEEDS {
@@ -354,10 +358,69 @@ mod tests {
                     .map(|steps| steps.map_or(0., |n| 0.9f32.powi(n)))
                     .collect();
                 let context = format!("seed {seed}, {reshape_fn:?}");
-                assert_close(&raw_moisture(&graph), &expected, &context);
+                assert_close(&raw_moisture(&graph, 1.), &expected, &context);
             }
         }
         assert!(lakes > 0 && rivers > 0, "a kind of source was not checked");
+    }
+
+    /// Raw moisture of the salt water, the only one left by the ranking, with its
+    /// distance in map units to the nearest corner of fresh water. One corner in
+    /// `step: usize` is sampled.
+    fn salt_moistures(size: u32, seed: u64, step: usize) -> Vec<(f32, f32)> {
+        let graph = graph(MapSettings {
+            size,
+            ..seeded(seed)
+        });
+        let pos = |c: usize| (graph.corners[c].pos.x, graph.corners[c].pos.y);
+        let is_fresh = |&c: &usize| graph.corners[c].river_flow > 0 || touches(&graph, c, is_lake);
+        let fresh: Vec<_> = (0..graph.corners.len()).filter(is_fresh).map(pos).collect();
+        let salt = (0..graph.corners.len())
+            .filter(|&c| !touches(&graph, c, |r| r.in_map && !r.water))
+            .step_by(step);
+        salt.map(|c| {
+            let (x, y) = pos(c);
+            let mut nearest = f32::MAX;
+            for &(fx, fy) in &fresh {
+                nearest = nearest.min((fx - x) * (fx - x) + (fy - y) * (fy - y));
+            }
+            (nearest.sqrt(), graph.corners[c].moisture)
+        })
+        .collect()
+    }
+
+    /// Mean of the `salt_moistures` of five maps, by distance rounded to a map unit.
+    fn moisture_by_distance(size: u32, step: usize) -> [f32; 16] {
+        let mut sums = [(0., 0); 16];
+        // One thread per map: the largest ones are slow to generate.
+        std::thread::scope(|scope| {
+            let maps =
+                [1, 2, 3, 4, 5].map(|seed| scope.spawn(move || salt_moistures(size, seed, step)));
+            for (distance, moisture) in maps.into_iter().flat_map(|map| map.join().unwrap()) {
+                if let Some((sum, count)) = sums.get_mut(distance.round() as usize) {
+                    *sum += moisture;
+                    *count += 1;
+                }
+            }
+        });
+        sums.map(|(sum, count)| {
+            assert!(count >= 20, "size {size}: {sums:?}");
+            sum / count as f32
+        })
+    }
+
+    #[test]
+    fn moisture_does_not_depend_on_the_size() {
+        // The sampling gives both sizes as many corners.
+        let (coarse, fine) = (moisture_by_distance(64, 1), moisture_by_distance(192, 9));
+        assert_ne!(coarse, fine, "the size is ignored: nothing was checked");
+        for (distance, (coarse, fine)) in coarse.iter().zip(&fine).enumerate() {
+            let gap = (coarse - fine).abs();
+            assert!(
+                gap <= 0.1,
+                "{coarse} at size 64, {fine} at 192, {distance} units from the water"
+            );
+        }
     }
 
     #[test]
@@ -365,7 +428,7 @@ mod tests {
         let mut graph = row(&[OCEAN, LAND, LAND, LAND]);
         graph.corners[2].moisture = 0.7;
         graph.regions[LAND].moisture = 0.7;
-        assign_moisture(&mut graph);
+        assign_moisture(&mut graph, 1.);
         assert_eq!(moistures(&graph), [0.; 4]);
         assert_eq!(graph.regions[LAND].moisture, 0.);
 
@@ -398,14 +461,14 @@ mod tests {
         // Corners 1 and 3 are as wet: the lowest id comes first.
         let mut graph = row(&[LAND, LAND, LAND, LAND, OCEAN]);
         graph.corners[2].river_flow = 1;
-        assign_moisture(&mut graph);
+        assign_moisture(&mut graph, 1.);
         // The salt water keeps its raw moisture, two steps away from the river.
         let expected = [0., 1. / 3., 1., 2. / 3., 0.81];
         assert_close(&moistures(&graph), &expected, "ranks");
 
         for seed in SEEDS {
             let graph = self::graph(seeded(seed));
-            let raw = raw_moisture(&graph);
+            let raw = raw_moisture(&graph, 1.);
             let mut land = land_corners(&graph);
             assert!(land.len() > 100, "seed {seed}: {} corners", land.len());
             // A stable sort: the ids stay in order among equals.
@@ -433,7 +496,7 @@ mod tests {
     #[test]
     fn a_single_land_corner_has_a_finite_moisture() {
         let mut graph = row(&[LAKE, LAND, OCEAN]);
-        assign_moisture(&mut graph);
+        assign_moisture(&mut graph, 1.);
         assert_eq!(graph.corners[1].moisture, 0.);
         assert_eq!(graph.regions[LAND].moisture, 0.);
         assert_eq!(graph.regions[LAKE].moisture, 1.);
@@ -450,13 +513,13 @@ mod tests {
         assert!(cells.all(|r| r.biome == Ocean));
 
         let mut empty = MapGraph::default();
-        assign_moisture(&mut empty);
+        assign_moisture(&mut empty, 1.);
         assign_biomes(&mut empty);
         assert_eq!(empty, MapGraph::default());
 
         // The land of the ghosts is not on the map.
         let mut graph = row(&[LAKE, GHOST]);
-        assign_moisture(&mut graph);
+        assign_moisture(&mut graph, 1.);
         assign_biomes(&mut graph);
         assert_eq!(graph.regions[LAKE].biome, Lake);
     }
@@ -477,7 +540,7 @@ mod tests {
             for region in &mut graph.regions {
                 region.elevation = 1. - region.elevation;
             }
-            assign_moisture(&mut graph);
+            assign_moisture(&mut graph, 1.);
             assert_eq!(moistures(&graph), before, "seed {seed}");
         }
     }
@@ -494,6 +557,7 @@ mod tests {
 
     fn biomes(regions: Vec<Region>) -> Vec<Biome> {
         let mut graph = MapGraph {
+            plates: vec![],
             regions,
             corners: vec![],
         };

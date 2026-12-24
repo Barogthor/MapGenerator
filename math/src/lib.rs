@@ -3,11 +3,14 @@ use nalgebra_glm::Vec2;
 pub use rand;
 pub use spade;
 pub mod biomes;
+pub mod boundaries;
 pub mod color;
 pub mod delaunay;
 pub mod graph;
 pub mod map;
+pub mod plates;
 pub mod rivers;
+pub mod tectonics;
 pub mod water;
 
 pub type RawMat4 = [[f32; 4]; 4];

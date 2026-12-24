@@ -6,9 +6,11 @@ use spade::handles::{FaceHandle, InnerTag};
 use spade::Triangulation;
 
 use crate::biomes::Biome;
+use crate::boundaries::PlateBoundary;
 use crate::delaunay::{
     DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
 };
+use crate::plates::Plate;
 use crate::Boundary;
 
 /// A Voronoi cell.
@@ -24,6 +26,14 @@ pub struct Region {
     /// The edge from `corners[i]` to the next corner is shared with
     /// `neighbors[i + 1]` (wrapping), not `neighbors[i]`.
     pub corners: Vec<usize>,
+    /// Id of its tectonic plate, in `MapGraph::plates`.
+    pub plate: usize,
+    /// `true` for the thick crust of the continents, `false` for that of the oceans.
+    /// Carried by the cell: a plate may hold both.
+    pub continental: bool,
+    /// What happens where it meets another plate. `None` for the cells away from the
+    /// boundaries, and for the ghosts.
+    pub boundary: Option<PlateBoundary>,
     /// Mean elevation of the corners.
     pub elevation: f32,
     /// `true` when most corners lie below the sea level: ocean or lake.
@@ -58,17 +68,27 @@ pub struct Corner {
     pub moisture: f32,
 }
 
-/// Regions and corners, both addressed by their index.
+/// A Voronoi edge between two regions of the map lying on different plates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlateEdge {
+    /// Ids of both regions: the first one is on the plate with the lowest id.
+    pub regions: [usize; 2],
+    /// Ids of the corners at both ends, counterclockwise around the first region.
+    pub corners: [usize; 2],
+}
+
+/// Regions, corners and plates, all addressed by their index.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MapGraph {
     pub regions: Vec<Region>,
     pub corners: Vec<Corner>,
+    pub plates: Vec<Plate>,
 }
 
 impl MapGraph {
     /// Builds the graph of a `NormalTriangulation`. Regions whose site lies in
     /// the `Boundary` are flagged `in_map`; the fields filled by the later passes
-    /// (elevation, water, rivers, moisture, biome, color) keep their default value.
+    /// (plates, elevation, water, rivers, moisture, biome, color) keep their default value.
     pub fn from_triangulation(triangulation: &NormalTriangulation, boundary: &Boundary) -> Self {
         let regions = triangulation.vertices().map(|vertex| {
             let site = vertex.data().position;
@@ -101,7 +121,27 @@ impl MapGraph {
         Self {
             regions: regions.collect(),
             corners: corners.collect(),
+            plates: vec![],
         }
+    }
+
+    /// Every edge where two plates of the map meet, each one once: an iterator of `PlateEdge`.
+    pub fn plate_edges(&self) -> impl Iterator<Item = PlateEdge> + '_ {
+        let regions = self.regions.iter().enumerate().filter(|(_, r)| r.in_map);
+        regions.flat_map(move |(id, region)| {
+            let next = region.corners.iter().cycle().skip(1);
+            // The first edge is shared with the second neighbor, see `Region::corners`.
+            let neighbors = region.neighbors.iter().cycle().skip(1);
+            let edges = region.corners.iter().zip(next).zip(neighbors);
+            let edges = edges.map(move |((&from, &to), &neighbor)| PlateEdge {
+                regions: [id, neighbor],
+                corners: [from, to],
+            });
+            edges.filter(move |edge| {
+                let other = &self.regions[edge.regions[1]];
+                other.in_map && region.plate < other.plate
+            })
+        })
     }
 
     /// Returns `true` when one of the regions meeting at `corner: usize`
@@ -123,17 +163,18 @@ fn corner_id(face: InnerFace) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::{new_map, MapSettings, ReshapingFn};
+    use crate::map::{new_map, MapSettings, ReshapingFn, MAP_SIZES};
 
     const SEEDS: std::ops::RangeInclusive<u64> = 1..=40;
 
     /// Coordinate of a position along the direction leaving the map by one side.
     type Outward = fn(Vec2) -> f32;
 
-    fn graph(seed: u64) -> MapGraph {
+    fn graph(seed: u64, size: u32) -> MapGraph {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
         let settings = MapSettings {
             seed,
+            size,
             reshape_fn: ReshapingFn::Flat,
             ..MapSettings::default()
         };
@@ -143,46 +184,76 @@ mod tests {
     #[test]
     fn map_cells_are_closed() {
         for seed in SEEDS {
-            let graph = graph(seed);
-            let cells: Vec<_> = graph.regions.iter().filter(|r| r.in_map).collect();
-            assert!(!cells.is_empty(), "seed {seed}: no region in the map");
-            assert!(
-                (3900..=4200).contains(&cells.len()),
-                "seed {seed}: {} cells",
-                cells.len()
-            );
-
-            // The map is 64 units wide with one cell per unit: every side must be lined with cells.
-            let sides: [(&str, Outward); 4] = [
-                ("left", |p| -p.x),
-                ("right", |p| p.x),
-                ("bottom", |p| -p.y),
-                ("top", |p| p.y),
-            ];
-            for (side, outward) in sides {
-                let count = cells.iter().filter(|r| outward(r.site) > 31.).count();
-                assert!(count >= 60, "seed {seed}: {count} cells on the {side} side");
-            }
-
-            for region in cells {
-                let site = region.site;
+            let graph = graph(seed, 64);
+            assert_cells_are_closed(&graph, 64, seed);
+            for region in graph.regions.iter().filter(|r| r.in_map) {
                 assert!(region.corners.len() >= 4, "seed {seed}: {region:?}");
-                for (i, &id) in region.corners.iter().enumerate() {
-                    let next = region.corners[(i + 1) % region.corners.len()];
-                    let corner = &graph.corners[id];
-                    let to_corner = corner.pos - site;
-                    let to_next = graph.corners[next].pos - site;
-                    assert!(corner.pos.iter().all(|v| v.is_finite()), "seed {seed}");
-                    assert!(to_corner.norm() < 2., "seed {seed}: {site:?} {corner:?}");
-                    assert!(
-                        corner.adjacent.contains(&next),
-                        "seed {seed}: the outline of {site:?} is open"
-                    );
-                    assert!(
-                        to_corner.perp(&to_next) >= 0.,
-                        "seed {seed}: the corners of {site:?} are not counterclockwise"
-                    );
+            }
+        }
+    }
+
+    #[test]
+    fn cells_are_closed_at_every_size() {
+        // One thread per map: the largest ones are slow to check.
+        std::thread::scope(|scope| {
+            for size in MAP_SIZES {
+                for seed in 1..=5 {
+                    scope.spawn(move || assert_cells_are_closed(&graph(seed, size), size, seed));
                 }
+            }
+        });
+    }
+
+    fn assert_cells_are_closed(graph: &MapGraph, size: u32, seed: u64) {
+        let cell_side = 64. / size as f32;
+        let seed = format!("{seed}, size {size}");
+        let cells: Vec<_> = graph.regions.iter().filter(|r| r.in_map).collect();
+        assert!(!cells.is_empty(), "seed {seed}: no region in the map");
+        assert!(
+            (0.952..=1.0255).contains(&(cells.len() as f32 / size.pow(2) as f32)),
+            "seed {seed}: {} cells",
+            cells.len()
+        );
+
+        // The map is `size` cells wide, whatever their side: every side must be lined with cells.
+        let sides: [(&str, Outward); 4] = [
+            ("left", |p| -p.x),
+            ("right", |p| p.x),
+            ("bottom", |p| -p.y),
+            ("top", |p| p.y),
+        ];
+        for (side, outward) in sides {
+            let count = cells
+                .iter()
+                .filter(|r| outward(r.site) > 32. - cell_side)
+                .count();
+            assert!(
+                count as f32 >= 0.93 * size as f32,
+                "seed {seed}: {count} cells on the {side} side"
+            );
+        }
+
+        for region in cells {
+            let site = region.site;
+            assert!(region.corners.len() >= 3, "seed {seed}: {region:?}");
+            for (i, &id) in region.corners.iter().enumerate() {
+                let next = region.corners[(i + 1) % region.corners.len()];
+                let corner = &graph.corners[id];
+                let to_corner = corner.pos - site;
+                let to_next = graph.corners[next].pos - site;
+                assert!(corner.pos.iter().all(|v| v.is_finite()), "seed {seed}");
+                assert!(
+                    to_corner.norm() < 2. * cell_side,
+                    "seed {seed}: {site:?} {corner:?}"
+                );
+                assert!(
+                    corner.adjacent.contains(&next),
+                    "seed {seed}: the outline of {site:?} is open"
+                );
+                assert!(
+                    to_corner.perp(&to_next) >= 0.,
+                    "seed {seed}: the corners of {site:?} are not counterclockwise"
+                );
             }
         }
     }
@@ -190,7 +261,9 @@ mod tests {
     #[test]
     fn graph_is_consistent() {
         for seed in SEEDS {
-            let MapGraph { regions, corners } = graph(seed);
+            let MapGraph {
+                regions, corners, ..
+            } = graph(seed, 64);
             assert!(!regions.is_empty(), "seed {seed}: no region");
             assert!(!corners.is_empty(), "seed {seed}: no corner");
 

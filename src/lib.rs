@@ -1,13 +1,19 @@
-use egui::{Context, Grid, Layout, SidePanel, TopBottomPanel, Ui, Widget};
+use egui::{Color32, Context, Grid, Layout, Rect, SidePanel, TopBottomPanel, Ui, Widget};
 use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
+use math::boundaries::BoundaryKind;
 use math::color::PresetColors;
-use math::map::{DistanceFn, MapSettings, ReshapingFn};
+use math::map::{DistanceFn, MapSettings, ReliefSource, ReshapingFn, MAP_SIZES};
+use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
+use math::tectonics::{EPOCHS, ITERATIONS};
 use std::collections::HashMap;
+use view::{boundary_color, boundary_label, View};
 
+pub mod camera;
 pub mod mesh;
 pub mod pipeline;
 pub mod tick;
+pub mod view;
 
 pub fn draw_params() -> DrawParameters<'static> {
     use glium::{BackfaceCullingMode, Depth, DepthTest};
@@ -82,6 +88,10 @@ pub struct State {
     pub frame_time: u128,
     pub quit: bool,
     pub show_sites: bool,
+    /// Whether the edges of the cells and the frame of the map are drawn.
+    pub show_outlines: bool,
+    /// What the colors of the map stand for.
+    pub view: View,
     pub regenerate: bool,
     /// Settings of the next generation.
     pub settings: MapSettings,
@@ -95,8 +105,14 @@ impl Default for State {
             frame_time: 0,
             quit: false,
             show_sites: false,
+            show_outlines: true,
+            view: View::default(),
             regenerate: false,
-            settings: MapSettings::default(),
+            settings: MapSettings {
+                size: 128,
+                relief: ReliefSource::Tectonic,
+                ..MapSettings::default()
+            },
         }
     }
 }
@@ -106,13 +122,27 @@ fn label<'a>(title: &'a str) -> impl Widget + 'a {
     move |ui: &mut Ui| ui.label(label)
 }
 
-fn show_widgets(ui: &mut Ui, state: &mut State) {
-    ui.add(label("Background"));
-    ui.color_edit_button_rgba_unmultiplied(&mut state.background_color);
+/// Reads a share typed as a percentage, with or without its sign: "40 %" is 0.4.
+fn parse_percentage(text: &str) -> Option<f64> {
+    let number = text.trim().trim_end_matches('%').trim_end();
+    number.parse::<f64>().ok().map(|percent| percent / 100.)
+}
+
+/// Settings only used by `ReliefSource::Tectonic`.
+fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
+    ui.add(label("Iterations"));
+    ui.add(egui::Slider::new(
+        &mut state.settings.iterations,
+        ITERATIONS,
+    ));
     ui.end_row();
-    ui.add(label("Show sites"));
-    ui.checkbox(&mut state.show_sites, "");
+    ui.add(label("Epochs"));
+    ui.add(egui::Slider::new(&mut state.settings.epochs, EPOCHS));
     ui.end_row();
+}
+
+/// Settings only used by `ReliefSource::Noise`.
+fn show_noise_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Distance"));
     egui::ComboBox::from_id_salt("distancefn").show_ui(ui, |ui| {
         ui.selectable_value(
@@ -213,15 +243,86 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         );
     });
     ui.end_row();
+}
+
+fn show_widgets(ui: &mut Ui, state: &mut State) {
+    ui.add(label("Background"));
+    ui.color_edit_button_rgba_unmultiplied(&mut state.background_color);
+    ui.end_row();
+    ui.add(label("Show sites"));
+    ui.checkbox(&mut state.show_sites, "");
+    ui.end_row();
+    ui.add(label("Outlines"));
+    ui.checkbox(&mut state.show_outlines, "");
+    ui.end_row();
+    ui.add(label("View"));
+    ui.horizontal(|ui| {
+        for view in View::ALL {
+            ui.selectable_value(&mut state.view, view, format!("{view:?}"));
+        }
+    });
+    ui.end_row();
+    ui.add(label("Size"));
+    ui.horizontal(|ui| {
+        for size in MAP_SIZES {
+            ui.selectable_value(&mut state.settings.size, size, size.to_string());
+        }
+    });
+    ui.end_row();
+    ui.add(label("Relief"));
+    ui.horizontal(|ui| {
+        for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
+            ui.selectable_value(&mut state.settings.relief, relief, format!("{relief:?}"));
+        }
+    });
+    ui.end_row();
+    match state.settings.relief {
+        ReliefSource::Tectonic => show_growth_widgets(ui, state),
+        ReliefSource::Noise => show_noise_widgets(ui, state),
+    }
     ui.add(label("Sea level"));
     ui.add(egui::Slider::new(&mut state.settings.sea_level, 0.0..=1.0).step_by(0.01));
     ui.end_row();
     ui.add(label("Rivers"));
     ui.add(egui::Slider::new(&mut state.settings.river_count, 0..=50));
     ui.end_row();
+    ui.add(label("Plates"));
+    ui.add(egui::Slider::new(
+        &mut state.settings.plate_count,
+        PLATE_COUNTS,
+    ));
+    ui.end_row();
+    ui.add(label("Continents"));
+    ui.add(
+        egui::Slider::new(&mut state.settings.continent_share, CONTINENT_SHARES)
+            .step_by(0.01)
+            .custom_formatter(|share, _| format!("{:.0} %", 100. * share))
+            .custom_parser(parse_percentage),
+    );
+    ui.end_row();
 }
 
-pub fn show_window(egui: &Context, state: &mut State) {
+/// Color of a `BoundaryKind` in the interface, the same as on the map.
+fn swatch_color(kind: BoundaryKind) -> Color32 {
+    let [r, g, b] = boundary_color(kind).map(|channel| (255. * channel).round() as u8);
+    Color32::from_rgb(r, g, b)
+}
+
+/// Tells what the colors along the boundaries of the plates stand for.
+fn show_boundary_legend(ui: &mut Ui) {
+    ui.separator();
+    ui.label("Boundaries");
+    for kind in BoundaryKind::ALL {
+        ui.horizontal(|ui| {
+            let (swatch, _) = ui.allocate_exact_size(egui::vec2(16., 10.), egui::Sense::hover());
+            ui.painter().rect_filled(swatch, 0., swatch_color(kind));
+            ui.label(boundary_label(kind));
+        });
+    }
+}
+
+/// Runs the interface: returns the `Rect` its panels leave free for the map.
+pub fn show_window(egui: &Context, state: &mut State) -> Rect {
     TopBottomPanel::top("my_top_bar").show(egui, |ui| {
         ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
             if ui.button("Generate").clicked() {
@@ -241,5 +342,112 @@ pub fn show_window(egui: &Context, state: &mut State) {
                 .show(ui, |ui| {
                     show_widgets(ui, state);
                 });
+            if state.view == View::Plates {
+                show_boundary_legend(ui);
+            }
         });
+    egui.available_rect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, RawInput, Shape};
+
+    /// Shapes drawn by the real interface in a `View`.
+    fn shapes(view: View) -> Vec<Shape> {
+        shapes_of(State {
+            view,
+            ..State::default()
+        })
+    }
+
+    /// Shapes drawn by the real interface in a given `State`.
+    fn shapes_of(mut state: State) -> Vec<Shape> {
+        let context = Context::default();
+        let mut shapes = vec![];
+        // The first frame only measures the interface.
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 680.))),
+                ..RawInput::default()
+            };
+            let output = context.run(input, |egui| {
+                show_window(egui, &mut state);
+            });
+            shapes = output.shapes.into_iter().map(|s| s.shape).collect();
+        }
+        shapes
+    }
+
+    /// Height of the middle of a text on the screen, `None` when it is not written.
+    fn height(shapes: &[Shape], label: &str) -> Option<f32> {
+        shapes.iter().find_map(|shape| match shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(shape.visual_bounding_rect().center().y)
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_plates_view_has_a_legend() {
+        let [plates, biomes, elevation] = [View::Plates, View::Biomes, View::Elevation].map(shapes);
+        for kind in BoundaryKind::ALL {
+            let label = boundary_label(kind);
+            let row = height(&plates, label);
+            let row = row.unwrap_or_else(|| panic!("no legend for {kind:?}"));
+            assert!((0.0..680.).contains(&row), "{kind:?} is out of the window");
+            // Its color, on the same row.
+            let [r, g, b] = boundary_color(kind).map(|channel| (255. * channel).round() as u8);
+            let swatch = plates.iter().any(|shape| match shape {
+                Shape::Rect(rect) => {
+                    rect.fill == Color32::from_rgb(r, g, b)
+                        && (rect.rect.center().y - row).abs() < 4.
+                }
+                _ => false,
+            });
+            assert!(swatch, "no color for {kind:?}");
+            for other in [&biomes, &elevation] {
+                assert!(height(other, "Generate").is_some());
+                assert_eq!(height(other, label), None);
+            }
+        }
+    }
+
+    #[test]
+    fn the_settings_of_the_noise_only_show_with_it() {
+        assert_eq!(State::default().settings.relief, ReliefSource::Tectonic);
+        for (relief, shown) in [(ReliefSource::Tectonic, false), (ReliefSource::Noise, true)] {
+            let mut state = State::default();
+            state.settings.relief = relief;
+            let shapes = shapes_of(state);
+            for label in ["Distance:", "Reshaping:"] {
+                assert_eq!(
+                    height(&shapes, label).is_some(),
+                    shown,
+                    "{relief:?}: {label}"
+                );
+            }
+            // Those of the growth only show with the plates.
+            for label in ["Iterations:", "Epochs:"] {
+                assert_eq!(
+                    height(&shapes, label).is_some(),
+                    !shown,
+                    "{relief:?}: {label}"
+                );
+            }
+            for label in ["Relief:", "Tectonic", "Noise", "Sea level:", "Plates:"] {
+                assert!(height(&shapes, label).is_some(), "{relief:?}: no {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_share_is_typed_as_a_percentage() {
+        for text in ["40", "40%", " 40 % "] {
+            assert_eq!(parse_percentage(text), Some(0.4), "{text:?}");
+        }
+        assert_eq!(parse_percentage("many"), None);
+    }
 }

@@ -1,14 +1,17 @@
-//! Generation of a map: sites, graph, then elevation, water, rivers, biomes and colors.
+//! Generation of a map: sites, graph, plates and their boundaries, then elevation, water, rivers, biomes and colors.
 
 use std::f32::consts::FRAC_PI_2;
 
 use crate::spade::{InsertionError, Triangulation};
 use crate::{
     biomes::{assign_biomes, assign_moisture, Biome},
+    boundaries::assign_boundaries,
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
     graph::{MapGraph, Region},
+    plates::{assign_plates, PLATE_COUNTS},
     rivers::assign_rivers,
+    tectonics::{assign_tectonic_elevation, EPOCHS, ITERATIONS},
     water::assign_water,
     Boundary,
 };
@@ -21,31 +24,70 @@ type CsTriangulation = NormalTriangulation;
 
 /// Half the map side: dividing a site by it maps the map area to `[-1, 1]`,
 /// the domain expected by `DistanceFn`.
-const MAP_HALF_EXTENT: f32 = 32.0;
+pub(crate) const MAP_HALF_EXTENT: f32 = 32.0;
 
 /// Rings of ghost cells around the map: they close the cells of its border.
 const GHOST_RINGS: i32 = 2;
+
+/// Sizes offered to the user, see `MapSettings::size`.
+pub const MAP_SIZES: [u32; 3] = [64, 128, 192];
+
+/// What the elevation comes from, chosen by the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReliefSource {
+    /// The crust and the boundaries of the plates.
+    Tectonic,
+    /// A noise, lowered away from the center by a `DistanceFn` and a `ReshapingFn`.
+    Noise,
+}
 
 /// Every parameter of a generation, set by the user.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapSettings {
     pub seed: u64,
+    /// Number of cells along each side of the map, whose area never changes. Even.
+    pub size: u32,
+    pub relief: ReliefSource,
+    /// Only used by `ReliefSource::Noise`, like `reshape_fn`.
     pub distance_fn: DistanceFn,
     pub reshape_fn: ReshapingFn,
     /// Elevation under which a corner is below water, usually in `[0, 1]`.
     pub sea_level: f32,
     /// Number of river sources, fewer when the highlands are too small.
     pub river_count: usize,
+    /// Number of tectonic plates, in `PLATE_COUNTS`.
+    pub plate_count: usize,
+    /// Share of the cells of the map with a continental crust, in `[0, 1]`.
+    pub continent_share: f32,
+    /// Steps of growth of the crust, shared between the epochs, in `ITERATIONS`. Only
+    /// used by `ReliefSource::Tectonic`, like `epochs`.
+    pub iterations: u32,
+    /// Number of times the plates changed their movements, in `EPOCHS`. Those of the
+    /// last one are in `MapGraph::plates`.
+    pub epochs: u32,
+}
+
+impl MapSettings {
+    /// Side of a cell in map units, as a `f32`: 1 at size 64.
+    fn cell_side(&self) -> f32 {
+        2. * MAP_HALF_EXTENT / self.size as f32
+    }
 }
 
 impl Default for MapSettings {
     fn default() -> Self {
         Self {
             seed: 12345,
+            size: MAP_SIZES[0],
+            relief: ReliefSource::Noise,
             distance_fn: DistanceFn::Diagonal,
             reshape_fn: ReshapingFn::Linear,
             sea_level: 0.5,
             river_count: 10,
+            plate_count: 12,
+            continent_share: 0.35,
+            iterations: 120,
+            epochs: 3,
         }
     }
 }
@@ -53,6 +95,7 @@ impl Default for MapSettings {
 pub struct Map {
     boundary: Boundary,
     graph: MapGraph,
+    settings: MapSettings,
 }
 impl Map {
     /// Returns the `MapGraph` linking the regions and corners of the map.
@@ -62,6 +105,16 @@ impl Map {
 
     pub fn get_boundary(&self) -> &Boundary {
         &self.boundary
+    }
+
+    /// Returns the side of a cell in map units, as a `f32`.
+    pub fn cell_side(&self) -> f32 {
+        self.settings.cell_side()
+    }
+
+    /// Returns the `MapSettings` the map was generated from.
+    pub fn settings(&self) -> &MapSettings {
+        &self.settings
     }
 
     /// Generates another `Map` in the same `Boundary`, from new `MapSettings`.
@@ -79,29 +132,52 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
             .all(|corner| corner.amax() <= MAP_HALF_EXTENT),
         "the boundary exceeds the generated area"
     );
-    let points = generate_random_points(settings.seed);
+    debug_assert!(
+        settings.size > 0 && settings.size.is_multiple_of(2),
+        "the size must be even"
+    );
+    debug_assert!(
+        PLATE_COUNTS.contains(&settings.plate_count),
+        "the number of plates is out of range"
+    );
+    debug_assert!(
+        ITERATIONS.contains(&settings.iterations) && EPOCHS.contains(&settings.epochs),
+        "the history of the plates is out of range"
+    );
+    let cell_side = settings.cell_side();
+    let points = generate_random_points(&settings);
     let triangulation = init_triangulation_points(points).unwrap();
-    let triangulation = init_triangulation_points(relax_sites(triangulation)).unwrap();
+    let relaxed_sites = relax_sites(triangulation, cell_side);
+    let triangulation = init_triangulation_points(relaxed_sites).unwrap();
     let mut graph = MapGraph::from_triangulation(&triangulation, &boundary);
 
-    assign_elevation(&mut graph, &settings);
+    assign_plates(&mut graph, &settings);
+    assign_boundaries(&mut graph);
+    match settings.relief {
+        ReliefSource::Tectonic => assign_tectonic_elevation(&mut graph, &settings),
+        ReliefSource::Noise => assign_elevation(&mut graph, &settings),
+    }
     assign_water(&mut graph, settings.sea_level);
     assign_rivers(&mut graph, settings.seed, settings.river_count);
-    assign_moisture(&mut graph);
+    assign_moisture(&mut graph, cell_side);
     assign_biomes(&mut graph);
     for region in &mut graph.regions {
         region.color = region_color(region, settings.sea_level).into();
     }
 
-    Map { boundary, graph }
+    Map {
+        boundary,
+        graph,
+        settings,
+    }
 }
 
-/// Returns one jittered `Vec2` per unit cell of the map and of its ghost rings.
-fn generate_random_points(seed: u64) -> Vec<Vec2> {
+/// Returns one jittered `Vec2` per cell of the map and of its ghost rings.
+fn generate_random_points(settings: &MapSettings) -> Vec<Vec2> {
     const JITTER: f32 = 0.5;
-    let half_grid = MAP_HALF_EXTENT as i32 + GHOST_RINGS;
+    let half_grid = settings.size as i32 / 2 + GHOST_RINGS;
 
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = StdRng::seed_from_u64(settings.seed);
     let mut points = vec![];
 
     for x in -half_grid..half_grid {
@@ -110,7 +186,7 @@ fn generate_random_points(seed: u64) -> Vec<Vec2> {
             let y = y as f32 + 0.5;
             let x_displace = JITTER * (rng.random::<f32>() - rng.random::<f32>());
             let y_displace = JITTER * (rng.random::<f32>() - rng.random::<f32>());
-            points.push(Vec2::new(x + x_displace, y + y_displace));
+            points.push(Vec2::new(x + x_displace, y + y_displace) * settings.cell_side());
         }
     }
     points
@@ -124,7 +200,10 @@ fn init_triangulation_points(points: Vec<Vec2>) -> Result<CsTriangulation, Inser
     Ok(result)
 }
 
-fn relax_sites(triangulation: CsTriangulation) -> Vec<Vec2> {
+/// Moves every site to the mean of the corners of its cell. A cell with an edge
+/// over two `cell_side: f32` long, on the rim of the ghosts, keeps its site.
+fn relax_sites(triangulation: CsTriangulation, cell_side: f32) -> Vec<Vec2> {
+    let max_edge_squared = (2. * cell_side).powi(2);
     let mut relaxed_sites = vec![];
     for site in triangulation.vertices() {
         let region = site.as_voronoi_face();
@@ -138,7 +217,7 @@ fn relax_sites(triangulation: CsTriangulation) -> Vec<Vec2> {
                     let to = to.circumcenter();
                     let to = Vec2::new(to.x, to.y);
                     let dir = from - to;
-                    if dir.norm_squared() > 4.0 {
+                    if dir.norm_squared() > max_edge_squared {
                         skip_relax = true;
                     }
 
@@ -150,7 +229,7 @@ fn relax_sites(triangulation: CsTriangulation) -> Vec<Vec2> {
                     let from = Vec2::new(from.x, from.y);
                     let dir = edge.direction_vector();
                     let dir = Vec2::new(dir.x, dir.y);
-                    if dir.norm_squared() > 4.0 {
+                    if dir.norm_squared() > max_edge_squared {
                         skip_relax = true;
                     }
 
@@ -177,8 +256,8 @@ fn relax_sites(triangulation: CsTriangulation) -> Vec<Vec2> {
     relaxed_sites
 }
 
-/// Builds the fractal noise of the elevation.
-fn fractal_noise(seed: u64) -> FastNoise {
+/// Builds the fractal noise of the elevation, also used for the plates.
+pub(crate) fn fractal_noise(seed: u64) -> FastNoise {
     let mut noise = FastNoise::seeded(seed);
     noise.set_noise_type(NoiseType::SimplexFractal);
     noise.set_fractal_type(FractalType::FBM);
@@ -189,7 +268,7 @@ fn fractal_noise(seed: u64) -> FastNoise {
     noise
 }
 
-/// Sets the elevation of every corner, then of every region as their mean.
+/// Sets the elevation of every corner from the noise, then of every region.
 pub(crate) fn assign_elevation(graph: &mut MapGraph, settings: &MapSettings) {
     let noise = fractal_noise(settings.seed);
     for corner in &mut graph.corners {
@@ -199,6 +278,11 @@ pub(crate) fn assign_elevation(graph: &mut MapGraph, settings: &MapSettings) {
         let closeness = (1. - settings.distance_fn.apply(pos.x, pos.y)).clamp(0., 1.);
         corner.elevation = settings.reshape_fn.apply(closeness, noise);
     }
+    average_elevation(graph);
+}
+
+/// Sets the elevation of every region: the mean of its corners.
+pub(crate) fn average_elevation(graph: &mut MapGraph) {
     for region in &mut graph.regions {
         let corners = region.corners.iter().map(|&c| graph.corners[c].elevation);
         region.elevation = corners.sum::<f32>() / region.corners.len().max(1) as f32;
@@ -314,6 +398,7 @@ mod tests {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
         let settings = MapSettings {
             seed,
+            size: 64,
             reshape_fn,
             ..MapSettings::default()
         };
@@ -333,6 +418,119 @@ mod tests {
         let colors = |graph: &MapGraph| graph.regions.iter().map(|r| r.color).collect::<Vec<_>>();
         assert!(sites(&map) != sites(&other));
         assert!(colors(&map) != colors(&other));
+    }
+
+    /// FNV-1a hash of every field of a graph, floats being compared bit by bit.
+    fn fingerprint(graph: &MapGraph) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut add = |value: u64| {
+            for byte in value.to_le_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for region in &graph.regions {
+            let [r, g, b] = region.color;
+            let (site, elevation, moisture) = (region.site, region.elevation, region.moisture);
+            for float in [site.x, site.y, elevation, moisture, r, g, b] {
+                add(u64::from(float.to_bits()));
+            }
+            for flag in [region.in_map, region.water, region.ocean, region.coast] {
+                add(u64::from(flag));
+            }
+            add(region.biome as u64);
+            for ids in [&region.neighbors, &region.corners] {
+                add(ids.len() as u64);
+                ids.iter().for_each(|&id| add(id as u64));
+            }
+        }
+        for corner in &graph.corners {
+            for float in [
+                corner.pos.x,
+                corner.pos.y,
+                corner.elevation,
+                corner.moisture,
+            ] {
+                add(u64::from(float.to_bits()));
+            }
+            add(corner.adjacent.len() as u64);
+            corner.adjacent.iter().for_each(|&id| add(id as u64));
+            corner.touches.iter().for_each(|&id| add(id as u64));
+            add(corner.downhill.map_or(u64::MAX, |id| id as u64));
+            add(u64::from(corner.river_flow));
+        }
+        hash
+    }
+
+    /// The expected maps were generated by commit `b00f275`, before the size could be set.
+    #[test]
+    fn size_64_keeps_the_maps() {
+        // `Input` leaves lakes anywhere, `Linear` is an island.
+        for (seed, reshape_fn, expected) in [
+            (1, ReshapingFn::Linear, 0xc799_6bcb_31f2_023b),
+            (42, ReshapingFn::Linear, 0xe629_2928_89ae_43a5),
+            (12345, ReshapingFn::Linear, 0x032c_a633_eeef_f283),
+            (1, ReshapingFn::Input, 0xaf3f_d158_d130_bd16),
+            (42, ReshapingFn::Input, 0xd8ea_c719_f8e0_0c56),
+        ] {
+            let actual = fingerprint(&generate(seed, reshape_fn));
+            assert_eq!(actual, expected, "seed {seed}, {reshape_fn:?}: {actual:#x}");
+        }
+    }
+
+    /// The expected maps were generated by commit `0b55ea6`, before the relief could
+    /// come from the plates.
+    #[test]
+    fn noise_mode_is_unchanged() {
+        let base = MapSettings {
+            relief: ReliefSource::Noise,
+            ..MapSettings::default()
+        };
+        let island = |seed, size| MapSettings { seed, size, ..base };
+        let bay = MapSettings {
+            distance_fn: DistanceFn::Manhattan,
+            // The powers of the smooth ones are not rounded the same in release.
+            reshape_fn: ReshapingFn::LinearSteep,
+            sea_level: 0.4,
+            river_count: 25,
+            ..island(4000, 128)
+        };
+        let lakes = MapSettings {
+            distance_fn: DistanceFn::Euclidean,
+            reshape_fn: ReshapingFn::Input,
+            plate_count: 24,
+            continent_share: 0.6,
+            ..island(7, 64)
+        };
+        for (settings, expected) in [
+            (island(12345, 64), 0x032c_a633_eeef_f283),
+            (island(15, 128), 0x42af_effa_86e3_cbeb),
+            (island(12345, 192), 0x40d7_009a_3e3b_b7e9),
+            (bay, 0x5942_71d7_cc51_08fa),
+            (lakes, 0x5351_503d_ed94_4d54),
+        ] {
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let tectonic = MapSettings {
+                relief: ReliefSource::Tectonic,
+                ..settings
+            };
+            let map = new_map(boundary, tectonic);
+            assert_ne!(fingerprint(map.graph()), expected, "{tectonic:?}");
+            // As the user does: the source changes, then the map is generated again.
+            let actual = fingerprint(map.regenerate(settings).graph());
+            assert_eq!(actual, expected, "{settings:?}: {actual:#x}");
+        }
+    }
+
+    #[test]
+    fn the_relaxation_scales_with_the_cells() {
+        // Halving is exact on floats: the smaller sites must be the same ones, halved.
+        let points = generate_random_points(&MapSettings::default());
+        let relax = |scale: f32| {
+            let scaled = points.iter().map(|&point| point * scale).collect();
+            relax_sites(init_triangulation_points(scaled).unwrap(), scale)
+        };
+        let halved: Vec<_> = relax(1.).into_iter().map(|site| site * 0.5).collect();
+        assert!(relax(0.5) == halved);
     }
 
     #[test]

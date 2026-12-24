@@ -68,6 +68,9 @@ It should inspire itself with architecture coming from game engines to optimize 
 - `map.rs` - Core map generation with configurable distance/reshaping functions
 - `delaunay.rs` - Wrapper around Spade library for Delaunay triangulation  
 - `graph.rs` - `MapGraph`: Voronoi regions, corners and their adjacency, built from the triangulation
+- `plates.rs` - Tectonic plates, their crust and movements
+- `boundaries.rs` - What happens where two plates meet: kind and intensity of every boundary cell
+- `tectonics.rs` - Relief of the plates: crust growing over iterations and epochs (push, wear, 70 km cap), then elevation
 - `water.rs` - Ocean, lakes and coasts, from the sea level
 - `rivers.rs` - Rivers flowing from the highlands to the ocean
 - `biomes.rs` - Moisture spread from the fresh water, then biomes and their colors
@@ -76,6 +79,8 @@ It should inspire itself with architecture coming from game engines to optimize 
 **Rendering System (main crate):**
 - `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points)
 - `mesh.rs` - Conversion of the graph into vertices (window-independent)
+- `view.rs` - Colors of the regions in each view (biomes, elevation or plates) and of the boundaries
+- `camera.rs` - Framing of the whole map at launch, zoom and movements
 - Uses Glium for OpenGL abstraction with custom shaders in `/resources/shaders/`
 - `tick.rs` - Frame timing and render loop management
 
@@ -84,10 +89,11 @@ It should inspire itself with architecture coming from game engines to optimize 
 2. Apply Lloyd relaxation for better distribution
 3. Create Delaunay triangulation using Spade
 4. Build the graph of Voronoi regions and corners from the triangulation
-5. Compute the elevation from noise, distance and reshaping functions
-6. Split water into ocean and lakes, then trace the rivers
-7. Spread moisture from lakes and rivers, then assign biomes from elevation and moisture
-8. Render in real-time with interactive camera controls
+5. Split the regions into plates, choose the continental ones, then classify the boundaries
+6. Grow the crust over the epochs, each with its own movements (the last one is that of the graph), then compute the elevation from it, or from noise, distance and reshaping functions (`ReliefSource`)
+7. Split water into ocean and lakes, then trace the rivers
+8. Spread moisture from lakes and rivers, then assign biomes from elevation and moisture
+9. Render in real-time with interactive camera controls
 
 ### Dependencies and Key Libraries
 - **Spade** - Robust 2D Delaunay triangulation
@@ -104,6 +110,7 @@ Custom GLSL shaders handle three render passes:
 
 ### State Management
 The `State` struct in `lib.rs` manages:
-- `MapSettings`: seed, distance and reshaping functions, sea level, number of rivers
+- `MapSettings`: seed, size in cells per side, source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, number of plates, share of continent, iterations and epochs (plates only)
+- Displayed view, switched without generating the map again
 - UI state and camera parameters
 - Background color presets

@@ -1,0 +1,229 @@
+//! Views of the map: what the color of a region stands for.
+
+use std::f32::consts::TAU;
+
+use math::boundaries::BoundaryKind;
+use math::graph::Region;
+use math::map::MapSettings;
+
+/// What the map shows, chosen by the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Biomes,
+    Elevation,
+    Plates,
+}
+
+impl View {
+    /// Every view, in the order of the interface.
+    pub const ALL: [Self; 3] = [Self::Biomes, Self::Elevation, Self::Plates];
+
+    /// Color of a `Region` in this view, as a `[f32; 3]`, with the
+    /// `MapSettings` the map was generated from.
+    pub fn color(self, region: &Region, settings: &MapSettings) -> [f32; 3] {
+        match self {
+            Self::Biomes => region.color,
+            Self::Elevation => elevation_color(region.elevation, settings.sea_level),
+            Self::Plates => plate_color(region, settings.plate_count),
+        }
+    }
+}
+
+/// From dark to light blue under the sea, then from green to white above it.
+fn elevation_color(elevation: f32, sea_level: f32) -> [f32; 3] {
+    const ABYSS: [f32; 3] = [0., 0.05, 0.25];
+    const SHORE: [f32; 3] = [0.45, 0.7, 0.95];
+    const PLAIN: [f32; 3] = [0.25, 0.5, 0.2];
+    const HILL: [f32; 3] = [0.75, 0.65, 0.35];
+    const SUMMIT: [f32; 3] = [1., 1., 1.];
+
+    if elevation < sea_level {
+        return mix(ABYSS, SHORE, elevation / sea_level);
+    }
+    // Avoids 0 / 0 when the sea level is the highest elevation.
+    let height = (elevation - sea_level) / (1. - sea_level).max(f32::EPSILON);
+    if height < 0.5 {
+        mix(PLAIN, HILL, 2. * height)
+    } else {
+        mix(HILL, SUMMIT, 2. * height - 1.)
+    }
+}
+
+/// One hue per plate, evenly spread, light on its continents and dark in its oceans.
+fn plate_color(region: &Region, plate_count: usize) -> [f32; 3] {
+    /// Tells apart the plates whose hues are the closest.
+    const ODD_SHADE: f32 = 0.07;
+
+    let lightness = if region.continental { 0.65 } else { 0.25 };
+    let lightness = lightness + ODD_SHADE * (region.plate % 2) as f32;
+    [0., 1., 2.].map(|channel| {
+        let angle = TAU * (region.plate as f32 / plate_count as f32 + channel / 3.);
+        lightness + 0.24 * angle.sin()
+    })
+}
+
+/// Color of a `BoundaryKind` in the view of the plates, as a `[f32; 3]`: more vivid
+/// than any plate.
+pub fn boundary_color(kind: BoundaryKind) -> [f32; 3] {
+    match kind {
+        BoundaryKind::Collision => [1., 0., 1.],
+        BoundaryKind::Cordillera => [1., 0., 0.],
+        BoundaryKind::Arc => [1., 0.5, 0.],
+        BoundaryKind::Trench => [0., 0.2, 1.],
+        BoundaryKind::Rift => [1., 1., 0.],
+        BoundaryKind::Ridge => [0., 1., 1.],
+        BoundaryKind::Transform => [1., 1., 1.],
+    }
+}
+
+/// What a `BoundaryKind` stands for, in a few words: the `&str` of the legend.
+pub fn boundary_label(kind: BoundaryKind) -> &'static str {
+    match kind {
+        BoundaryKind::Collision => "Collision: continents crash",
+        BoundaryKind::Cordillera => "Cordillera: ocean sinks under it",
+        BoundaryKind::Arc => "Island arc: ocean sinks under it",
+        BoundaryKind::Trench => "Trench: sinks under the other plate",
+        BoundaryKind::Rift => "Rift: continent splits",
+        BoundaryKind::Ridge => "Ridge: ocean spreads",
+        BoundaryKind::Transform => "Transform: plates slide",
+    }
+}
+
+/// Color between two others, `ratio: f32` going from 0 to 1.
+fn mix(from: [f32; 3], to: [f32; 3], ratio: f32) -> [f32; 3] {
+    let ratio = ratio.clamp(0., 1.);
+    std::array::from_fn(|i| from[i] + (to[i] - from[i]) * ratio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use math::plates::PLATE_COUNTS;
+
+    fn luminance(color: [f32; 3]) -> f32 {
+        color.iter().sum()
+    }
+
+    fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let squares = a.iter().zip(b).map(|(a, b)| (a - b).powi(2));
+        squares.sum::<f32>().sqrt()
+    }
+
+    #[test]
+    fn the_biomes_view_keeps_the_color_of_the_regions() {
+        let region = Region {
+            color: [0.1, 0.2, 0.3],
+            plate: 3,
+            continental: true,
+            elevation: 0.7,
+            ..Region::default()
+        };
+        assert_eq!(View::default(), View::Biomes);
+        let settings = MapSettings::default();
+        assert_eq!(View::Biomes.color(&region, &settings), region.color);
+    }
+
+    #[test]
+    fn the_elevation_view_shows_the_height_above_the_sea() {
+        let color = |elevation, sea_level| {
+            let region = Region {
+                elevation,
+                ..Region::default()
+            };
+            let settings = MapSettings {
+                sea_level,
+                ..MapSettings::default()
+            };
+            View::Elevation.color(&region, &settings)
+        };
+        let is_sea = |[r, _, b]: [f32; 3]| b > r + 0.1;
+        for sea_level in [0.3, 0.5, 0.8] {
+            let steps =
+                |from: f32, to: f32| (0..=10).map(move |i| from + (to - from) * i as f32 / 10.);
+            let sea: Vec<_> = steps(0., sea_level - 0.001)
+                .map(|e| color(e, sea_level))
+                .collect();
+            let land: Vec<_> = steps(sea_level + 0.001, 1.)
+                .map(|e| color(e, sea_level))
+                .collect();
+            assert!(sea.iter().all(|&c| is_sea(c)), "{sea:?}");
+            assert!(land.iter().all(|&c| !is_sea(c)), "{land:?}");
+            // The higher, the lighter, on each side of the coast.
+            for side in [&sea, &land] {
+                let lights = side.iter().map(|&c| luminance(c));
+                assert!(lights.is_sorted_by(|a, b| a < b), "{side:?}");
+            }
+        }
+        // The sea level may be at either end, and an elevation go beyond.
+        for (elevation, sea_level) in [(0., 0.), (1., 1.), (-0.5, 0.5), (1.5, 0.5)] {
+            let color = color(elevation, sea_level);
+            assert!(color.iter().all(|c| (0.0..=1.0).contains(c)), "{color:?}");
+        }
+    }
+
+    #[test]
+    fn the_plates_view_tells_the_plates_and_their_crust_apart() {
+        // Fewer plates leave more room between their colors.
+        for (count, gap) in [(4, 0.25), (12, 0.18), (*PLATE_COUNTS.end(), 0.1)] {
+            let settings = MapSettings {
+                plate_count: count,
+                ..MapSettings::default()
+            };
+            let color = |plate, continental| {
+                let region = Region {
+                    plate,
+                    continental,
+                    ..Region::default()
+                };
+                View::Plates.color(&region, &settings)
+            };
+            for a in 0..count {
+                for b in 0..count {
+                    let (land, sea) = (color(a, true), color(b, false));
+                    assert!(land.iter().chain(&sea).all(|c| (0.0..=1.0).contains(c)));
+                    assert!(luminance(land) > luminance(sea) + 0.6, "{a}, {b}");
+                    if a != b {
+                        let (lands, seas) = (color(b, true), color(a, false));
+                        let case = format!("{a} and {b} of {count}");
+                        assert!(distance(land, lands) > gap, "land of {case}");
+                        assert!(distance(seas, sea) > gap, "sea of {case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_boundaries_stand_out_from_each_other_and_from_the_plates() {
+        let color = boundary_color;
+        for (i, a) in BoundaryKind::ALL.into_iter().enumerate() {
+            assert!(color(a).iter().all(|c| (0.0..=1.0).contains(c)), "{a:?}");
+            // The line between both sides is black.
+            assert!(distance(color(a), [0.; 3]) > 0.45, "{a:?}");
+            for b in &BoundaryKind::ALL[..i] {
+                let gap = distance(color(a), color(*b));
+                assert!(gap > 0.45, "{a:?} and {b:?}: {gap}");
+                assert_ne!(boundary_label(a), boundary_label(*b));
+            }
+            // A kind only runs over the crust it changes, except the slides.
+            let crusts: &[bool] = match a {
+                BoundaryKind::Transform => &[true, false],
+                BoundaryKind::Collision | BoundaryKind::Cordillera | BoundaryKind::Rift => &[true],
+                BoundaryKind::Trench | BoundaryKind::Arc | BoundaryKind::Ridge => &[false],
+            };
+            let settings = MapSettings::default();
+            for plate in 0..settings.plate_count {
+                for &continental in crusts {
+                    let region = Region {
+                        plate,
+                        continental,
+                        ..Region::default()
+                    };
+                    let gap = distance(color(a), View::Plates.color(&region, &settings));
+                    assert!(gap > 0.25, "{a:?} on plate {plate}, {continental}: {gap}");
+                }
+            }
+        }
+    }
+}
