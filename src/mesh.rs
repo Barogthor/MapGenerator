@@ -7,17 +7,19 @@ use math::graph::{MapGraph, Region};
 
 use crate::VertexColor;
 
-/// Height of the rivers, above the outlines that run along the same edges.
-const RIVER_Z: f32 = 2.;
+/// Height of the rivers and arrows, above the outlines.
+const OVERLAY_Z: f32 = 2.;
 
 /// Fills every region of the map: a `Vec<VertexColor>` of counterclockwise
-/// triangles, one per edge of the cell. Ghost regions are skipped.
-pub fn region_triangles(graph: &MapGraph) -> Vec<VertexColor> {
+/// triangles, one per edge of the cell, in the color given by `color`. Ghost
+/// regions are skipped.
+pub fn region_triangles(graph: &MapGraph, color: impl Fn(&Region) -> [f32; 3]) -> Vec<VertexColor> {
     let mut vertices = vec![];
     for region in map_regions(graph) {
+        let color = color(region);
         for [from, to] in edges(graph, region) {
             for pos in [region.site, from, to] {
-                vertices.push(VertexColor::new(pos.x, pos.y, 0.0, region.color));
+                vertices.push(VertexColor::new(pos.x, pos.y, 0.0, color));
             }
         }
     }
@@ -65,12 +67,31 @@ pub fn river_triangles(graph: &MapGraph, cell_side: f32) -> Vec<VertexColor> {
             vertices.push(VertexColor::new(
                 pos.x,
                 pos.y,
-                RIVER_Z,
+                OVERLAY_Z,
                 FRESH_WATER_COLOR.into(),
             ));
         }
     }
     vertices
+}
+
+/// Draws the movement of the plates: a `Vec<VertexColor>` of one counterclockwise
+/// triangle per moving plate, from its center, as long as it is fast.
+pub fn plate_arrows(graph: &MapGraph) -> Vec<VertexColor> {
+    /// Length of the fastest arrow, in map units.
+    const LENGTH: f32 = 6.;
+    /// Half the width of the base of an arrow, relative to its length.
+    const HALF_WIDTH: f32 = 0.15;
+
+    let moving = graph.plates.iter().filter(|p| p.velocity != Vec2::zeros());
+    let arrows = moving.flat_map(|plate| {
+        let along = plate.velocity * LENGTH;
+        let side = Vec2::new(-along.y, along.x) * HALF_WIDTH;
+        [-side, along, side].map(|offset| plate.center + offset)
+    });
+    arrows
+        .map(|pos| VertexColor::new(pos.x, pos.y, OVERLAY_Z, PresetColors::WHITE.into()))
+        .collect()
 }
 
 /// Width of a river, in map units: its section grows like its flow, until it
@@ -95,6 +116,7 @@ mod tests {
     use super::*;
     use math::graph::Corner;
     use math::map::{new_map, MapSettings};
+    use math::plates::Plate;
     use math::Boundary;
 
     const MAP_COLOR: [f32; 3] = [0.1, 0.2, 0.3];
@@ -169,7 +191,7 @@ mod tests {
     #[test]
     fn a_cell_is_filled_exactly_once() {
         let graph = square_and_ghost();
-        let mut triangles = region_triangles(&graph);
+        let mut triangles = region_triangles(&graph, |r| r.color);
         triangles.retain(|v| v.color == MAP_COLOR);
         let outline: Vec<_> = graph.corners[..4].iter().map(|c| c.pos).collect();
         assert_filled(&triangles, graph.regions[1].site, &outline);
@@ -178,10 +200,10 @@ mod tests {
     #[test]
     fn ghost_cells_are_never_drawn() {
         let graph = square_and_ghost();
-        assert_eq!(region_triangles(&graph).len(), 3 * 4);
+        assert_eq!(region_triangles(&graph, |r| r.color).len(), 3 * 4);
         assert_eq!(region_outlines(&graph).len(), 2 * 4);
         assert_eq!(region_sites(&graph).len(), 1);
-        for vertex in region_triangles(&graph) {
+        for vertex in region_triangles(&graph, |r| r.color) {
             assert_eq!(vertex.color, MAP_COLOR);
         }
         for vertex in region_outlines(&graph) {
@@ -210,7 +232,7 @@ mod tests {
         let cells: Vec<_> = graph.regions.iter().filter(|r| r.in_map).collect();
         assert!(!cells.is_empty(), "no region in the map");
 
-        let triangles = region_triangles(graph);
+        let triangles = region_triangles(graph, |r| r.color);
         let mut rest = &triangles[..];
         for region in cells {
             let outline: Vec<_> = region
@@ -312,5 +334,40 @@ mod tests {
         assert!(river_triangles(&graph, 1.)
             .iter()
             .all(|v| v.position[2] > outline));
+    }
+
+    #[test]
+    fn arrows_show_where_the_plates_go() {
+        let plate = |x, y, velocity| Plate {
+            center: Vec2::new(x, y),
+            velocity,
+            rotation: 0.01,
+        };
+        let graph = MapGraph {
+            plates: vec![
+                plate(1., 2., Vec2::new(1., 0.)),
+                plate(-5., 3., Vec2::new(-0.3, -0.4)),
+                plate(0., 0., Vec2::zeros()),
+            ],
+            ..MapGraph::default()
+        };
+        let arrows = plate_arrows(&graph);
+        assert_eq!(arrows.len(), 2 * 3, "a still plate has no arrow");
+        let mut lengths = vec![];
+        for (arrow, plate) in arrows.chunks(3).zip(&graph.plates) {
+            let points: Vec<_> = arrow.iter().map(position).collect();
+            assert!(area(&points) > 0., "clockwise triangle, culled");
+            // The tip is the only vertex ahead of the center, straight ahead.
+            let tips = points.iter().map(|p| p - plate.center);
+            let tips: Vec<_> = tips.filter(|p| p.dot(&plate.velocity) > 1e-4).collect();
+            assert_eq!(tips.len(), 1);
+            assert!(tips[0].perp(&plate.velocity).abs() < 1e-4);
+            let near = |p: &Vec2| (p - plate.center).norm() <= tips[0].norm() + 1e-4;
+            assert!(points.iter().all(near), "{points:?}");
+            lengths.push(tips[0].norm());
+        }
+        assert!((lengths[0] / lengths[1] - 2.).abs() < 1e-3, "{lengths:?}");
+        let outline = region_outlines(&square_and_ghost())[0].position[2];
+        assert!(arrows.iter().all(|v| v.position[2] > outline));
     }
 }

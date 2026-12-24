@@ -1,13 +1,17 @@
-use egui::{Context, Grid, Layout, SidePanel, TopBottomPanel, Ui, Widget};
+use egui::{Context, Grid, Layout, Rect, SidePanel, TopBottomPanel, Ui, Widget};
 use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
 use math::color::PresetColors;
 use math::map::{DistanceFn, MapSettings, ReshapingFn, MAP_SIZES};
+use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use std::collections::HashMap;
+use view::View;
 
+pub mod camera;
 pub mod mesh;
 pub mod pipeline;
 pub mod tick;
+pub mod view;
 
 pub fn draw_params() -> DrawParameters<'static> {
     use glium::{BackfaceCullingMode, Depth, DepthTest};
@@ -84,6 +88,8 @@ pub struct State {
     pub show_sites: bool,
     /// Whether the edges of the cells and the frame of the map are drawn.
     pub show_outlines: bool,
+    /// What the colors of the map stand for.
+    pub view: View,
     pub regenerate: bool,
     /// Settings of the next generation.
     pub settings: MapSettings,
@@ -98,6 +104,7 @@ impl Default for State {
             quit: false,
             show_sites: false,
             show_outlines: true,
+            view: View::default(),
             regenerate: false,
             settings: MapSettings {
                 size: 128,
@@ -121,6 +128,13 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.end_row();
     ui.add(label("Outlines"));
     ui.checkbox(&mut state.show_outlines, "");
+    ui.end_row();
+    ui.add(label("View"));
+    ui.horizontal(|ui| {
+        for view in View::ALL {
+            ui.selectable_value(&mut state.view, view, format!("{view:?}"));
+        }
+    });
     ui.end_row();
     ui.add(label("Size"));
     ui.horizontal(|ui| {
@@ -235,9 +249,23 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Rivers"));
     ui.add(egui::Slider::new(&mut state.settings.river_count, 0..=50));
     ui.end_row();
+    ui.add(label("Plates"));
+    ui.add(egui::Slider::new(
+        &mut state.settings.plate_count,
+        PLATE_COUNTS,
+    ));
+    ui.end_row();
+    ui.add(label("Continents"));
+    ui.add(
+        egui::Slider::new(&mut state.settings.continent_share, CONTINENT_SHARES)
+            .step_by(0.01)
+            .custom_formatter(|share, _| format!("{:.0} %", 100. * share)),
+    );
+    ui.end_row();
 }
 
-pub fn show_window(egui: &Context, state: &mut State) {
+/// Runs the interface: returns the `Rect` its panels leave free for the map.
+pub fn show_window(egui: &Context, state: &mut State) -> Rect {
     TopBottomPanel::top("my_top_bar").show(egui, |ui| {
         ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
             if ui.button("Generate").clicked() {
@@ -258,4 +286,5 @@ pub fn show_window(egui: &Context, state: &mut State) {
                     show_widgets(ui, state);
                 });
         });
+    egui.available_rect()
 }

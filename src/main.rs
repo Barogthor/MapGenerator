@@ -11,27 +11,30 @@ use glium::winit::window::WindowId;
 use glium::{glutin, winit, Surface};
 
 use math::color::PresetColors;
-use math::glm::{vec3, Vec2};
+use math::glm::Vec2;
 use math::map::{new_map, Map};
-use math::{float_eq, Boundary, CameraSystem, Ortho, RawMat4, Transform, TransformBuilder};
+use math::{float_eq, Boundary};
 use ui::{Binding, Gesture, Input};
-use MapGenerator::mesh::{region_outlines, region_sites, region_triangles, river_triangles};
+use MapGenerator::camera::MapCamera;
+use MapGenerator::mesh::{
+    plate_arrows, region_outlines, region_sites, region_triangles, river_triangles,
+};
 use MapGenerator::pipeline::{RegionPipeline, SitePipeline, WirePipeline};
 use MapGenerator::tick::{
     TickSystem, TICK_DRAW_ID, TICK_FRAME_ID, TICK_RENDER_EGUI_ID, TICK_RENDER_ID,
 };
+use MapGenerator::view::View;
 use MapGenerator::{draw_params, show_window, State, UniformStorage, VertexColor};
 
 const WIDTH: f32 = 1920f32;
 const HEIGHT: f32 = 1080f32;
 
 fn main() {
-    let zoom_factor = 0.0;
     let state = State::default();
     let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
     let map = new_map(boundary, state.settings);
     let (voronoi_sites, voronoi_wires) = setup_wires_and_sites_vertexes(&map);
-    let region_vertexes = setup_filled_vertexes(&map);
+    let region_vertexes = setup_filled_vertexes(&map, state.view);
     let camera_speed = 50.0f32;
     let draw_params = draw_params();
     let mut tick_system = TickSystem::default();
@@ -58,21 +61,17 @@ fn main() {
     let site_pipeline = SitePipeline::new(voronoi_sites, &display);
     let wire_pipeline = WirePipeline::new(voronoi_wires, &display);
 
-    let map_model = TransformBuilder::new().scale(0.5, 0.5, 0.5).build();
-
-    let camera = CameraSystem::default();
+    let camera = MapCamera::default();
     // let (mut w, mut h) = (
     //     display.get_framebuffer_dimensions().0,
     //     display.get_framebuffer_dimensions().1,
     // );
-    let perspective = Ortho::default();
-    let vp = perspective.get() * camera.view();
-    let pre_vp: RawMat4 = vp.into();
 
     // Initialize App with all the context
     let context = AppContext {
         input,
         camera,
+        drawn_view: state.view,
         ui_state: state,
         frame_diagnostic: tick_system,
         bindings: binding,
@@ -80,11 +79,7 @@ fn main() {
         region_pipeline,
         site_pipeline,
         wire_pipeline,
-        map_model,
         camera_speed,
-        zoom_factor,
-        perspective,
-        pre_vp,
         draw_params,
     };
 
@@ -100,19 +95,17 @@ fn main() {
 
 struct AppContext {
     input: Input,
-    camera: CameraSystem,
+    camera: MapCamera,
     ui_state: State,
+    /// View the vertices of the regions were built for.
+    drawn_view: View,
     frame_diagnostic: TickSystem,
     bindings: Binding,
     map: Map,
     region_pipeline: RegionPipeline,
     site_pipeline: SitePipeline,
     wire_pipeline: WirePipeline,
-    map_model: Transform,
     camera_speed: f32,
-    zoom_factor: f32,
-    perspective: Ortho,
-    pre_vp: RawMat4,
     draw_params: glium::DrawParameters<'static>,
 }
 
@@ -128,7 +121,11 @@ impl App {
         self.context.frame_diagnostic.start_tick(TICK_RENDER_ID);
 
         self.egui_glium.run(&self.window, |egui_ctx| {
-            show_window(egui_ctx, &mut self.context.ui_state);
+            let free = show_window(egui_ctx, &mut self.context.ui_state);
+            let map = self.context.map.get_boundary();
+            self.context
+                .camera
+                .follow(map, free, egui_ctx.screen_rect());
         });
 
         let mut frame = self.display.draw();
@@ -137,48 +134,26 @@ impl App {
             (c[0], c[1], c[2], c[3])
         };
         frame.clear_color_and_depth(bgc, 1.);
-        let view_pos: [f32; 3] = self.context.camera.pos.into();
-        let view: RawMat4 = self.context.camera.view().into();
+        let vp = self.context.camera.view_projection();
+        let model = self.context.camera.model().get_raw();
+        let mut uniforms = UniformStorage::default();
+        uniforms.add("vp", vp.as_uniform_value());
+        uniforms.add("model", model.as_uniform_value());
 
-        // Draw regions
-        {
-            let model = self.context.map_model.get_raw();
-            let mut my_storage = UniformStorage::default();
-            my_storage.add("vp", self.context.pre_vp.as_uniform_value());
-            my_storage.add("view", view.as_uniform_value());
-            my_storage.add("model", model.as_uniform_value());
-            my_storage.add("viewPos", view_pos.as_uniform_value());
-            self.context
-                .region_pipeline
-                .draw(&mut frame, &my_storage, &self.context.draw_params)
-                .unwrap();
-        }
-
-        // Draw sites if enabled
+        self.context
+            .region_pipeline
+            .draw(&mut frame, &uniforms, &self.context.draw_params)
+            .unwrap();
         if self.context.ui_state.show_sites {
-            let model = self.context.map_model.get_raw();
-            let mut my_storage = UniformStorage::default();
-            my_storage.add("vp", self.context.pre_vp.as_uniform_value());
-            my_storage.add("view", view.as_uniform_value());
-            my_storage.add("model", model.as_uniform_value());
-            my_storage.add("viewPos", view_pos.as_uniform_value());
             self.context
                 .site_pipeline
-                .draw(&mut frame, &my_storage, &self.context.draw_params)
+                .draw(&mut frame, &uniforms, &self.context.draw_params)
                 .unwrap();
         }
-
-        // Draw wires if enabled
         if self.context.ui_state.show_outlines {
-            let model = self.context.map_model.get_raw();
-            let mut my_storage = UniformStorage::default();
-            my_storage.add("vp", self.context.pre_vp.as_uniform_value());
-            my_storage.add("view", view.as_uniform_value());
-            my_storage.add("model", model.as_uniform_value());
-            my_storage.add("viewPos", view_pos.as_uniform_value());
             self.context
                 .wire_pipeline
-                .draw(&mut frame, &my_storage, &self.context.draw_params)
+                .draw(&mut frame, &uniforms, &self.context.draw_params)
                 .unwrap();
         }
 
@@ -205,11 +180,7 @@ impl App {
             .input
             .poll_analog2d(&self.context.bindings.scroll);
         if !float_eq(step.y, 0.0, 1e-3) {
-            let future_zoom = self.context.zoom_factor - step.y * 10.;
-            if future_zoom > -5. && future_zoom < 10. {
-                self.context.zoom_factor = future_zoom;
-                self.context.perspective.zoom(-step.y * 10.);
-            }
+            self.context.camera.zoom(-step.y * 10.);
         }
 
         if self
@@ -228,8 +199,6 @@ impl App {
             self.context.camera_speed -= 5.;
         }
 
-        self.context.pre_vp = (self.context.perspective.get() * self.context.camera.view()).into();
-
         self.context.input.tick_reset();
         None
     }
@@ -244,8 +213,8 @@ impl App {
                 .poll_analog2d(&self.context.bindings.movement);
 
             if step.y != 0. || step.x != 0. {
-                self.context.camera.pos +=
-                    vec3(step.x, step.y, 0.0) * self.context.camera_speed * duration as f32;
+                let offset = step * self.context.camera_speed * duration as f32;
+                self.context.camera.pan(offset);
             }
         }
 
@@ -287,21 +256,26 @@ impl ApplicationHandler for App {
             event_loop.exit();
         }
 
-        if self.context.ui_state.regenerate {
-            self.context.ui_state.regenerate = false;
+        let regenerate = std::mem::take(&mut self.context.ui_state.regenerate);
+        if regenerate {
             self.context.map = self.context.map.regenerate(self.context.ui_state.settings);
-            let regions_vertexes = setup_filled_vertexes(&self.context.map);
             let (sites_vertexes, wires_vertexes) =
                 setup_wires_and_sites_vertexes(&self.context.map);
-            self.context
-                .region_pipeline
-                .update_vertexes(&self.display, regions_vertexes);
             self.context
                 .site_pipeline
                 .update_vertexes(&self.display, sites_vertexes);
             self.context
                 .wire_pipeline
                 .update_vertexes(&self.display, wires_vertexes);
+        }
+        let view = self.context.ui_state.view;
+        if regenerate || view != self.context.drawn_view {
+            self.context.drawn_view = view;
+            let regions_vertexes = setup_filled_vertexes(&self.context.map, view);
+            self.context
+                .region_pipeline
+                .update_vertexes(&self.display, regions_vertexes);
+            self.window.request_redraw();
         }
     }
 
@@ -336,10 +310,15 @@ impl ApplicationHandler for App {
     fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {}
 }
 
-/// Triangles of the regions, then of the rivers running over them.
-fn setup_filled_vertexes(map: &Map) -> Vec<VertexColor> {
-    let mut vertexes = region_triangles(map.graph());
-    vertexes.extend(river_triangles(map.graph(), map.cell_side()));
+/// Triangles of the regions in the colors of the `View`, then what runs over them:
+/// the movements of the plates, or the rivers.
+fn setup_filled_vertexes(map: &Map, view: View) -> Vec<VertexColor> {
+    let sea_level = map.settings().sea_level;
+    let mut vertexes = region_triangles(map.graph(), |region| view.color(region, sea_level));
+    vertexes.extend(match view {
+        View::Plates => plate_arrows(map.graph()),
+        View::Biomes | View::Elevation => river_triangles(map.graph(), map.cell_side()),
+    });
     vertexes
 }
 
