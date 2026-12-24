@@ -2,7 +2,7 @@ use egui::{Context, Grid, Layout, SidePanel, TopBottomPanel, Ui, Widget};
 use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
 use math::color::PresetColors;
-use math::map::{DistanceFn, MapSettings, ReshapingFn};
+use math::map::{DistanceFn, MapSettings, ReshapingFn, MAP_SIZES};
 use std::collections::HashMap;
 
 pub mod mesh;
@@ -82,6 +82,8 @@ pub struct State {
     pub frame_time: u128,
     pub quit: bool,
     pub show_sites: bool,
+    /// Whether the edges of the cells and the frame of the map are drawn.
+    pub show_outlines: bool,
     pub regenerate: bool,
     /// Settings of the next generation.
     pub settings: MapSettings,
@@ -95,8 +97,12 @@ impl Default for State {
             frame_time: 0,
             quit: false,
             show_sites: false,
+            show_outlines: true,
             regenerate: false,
-            settings: MapSettings::default(),
+            settings: MapSettings {
+                size: 128,
+                ..MapSettings::default()
+            },
         }
     }
 }
@@ -112,6 +118,16 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.end_row();
     ui.add(label("Show sites"));
     ui.checkbox(&mut state.show_sites, "");
+    ui.end_row();
+    ui.add(label("Outlines"));
+    ui.checkbox(&mut state.show_outlines, "");
+    ui.end_row();
+    ui.add(label("Size"));
+    ui.horizontal(|ui| {
+        for size in MAP_SIZES {
+            ui.selectable_value(&mut state.settings.size, size, size.to_string());
+        }
+    });
     ui.end_row();
     ui.add(label("Distance"));
     egui::ComboBox::from_id_salt("distancefn").show_ui(ui, |ui| {

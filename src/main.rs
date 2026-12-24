@@ -168,8 +168,8 @@ impl App {
                 .unwrap();
         }
 
-        // Draw wires
-        {
+        // Draw wires if enabled
+        if self.context.ui_state.show_outlines {
             let model = self.context.map_model.get_raw();
             let mut my_storage = UniformStorage::default();
             my_storage.add("vp", self.context.pre_vp.as_uniform_value());
@@ -339,7 +339,7 @@ impl ApplicationHandler for App {
 /// Triangles of the regions, then of the rivers running over them.
 fn setup_filled_vertexes(map: &Map) -> Vec<VertexColor> {
     let mut vertexes = region_triangles(map.graph());
-    vertexes.extend(river_triangles(map.graph()));
+    vertexes.extend(river_triangles(map.graph(), map.cell_side()));
     vertexes
 }
 

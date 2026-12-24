@@ -43,8 +43,9 @@ pub fn region_sites(graph: &MapGraph) -> Vec<VertexColor> {
 }
 
 /// Draws the rivers: a `Vec<VertexColor>` of two counterclockwise triangles per
-/// corner a river leaves, as OpenGL does not guarantee thick lines.
-pub fn river_triangles(graph: &MapGraph) -> Vec<VertexColor> {
+/// corner a river leaves, as OpenGL does not guarantee thick lines. `cell_side:
+/// f32` is the side of a cell in map units.
+pub fn river_triangles(graph: &MapGraph, cell_side: f32) -> Vec<VertexColor> {
     let mut vertices = vec![];
     for corner in graph.corners.iter().filter(|c| c.river_flow > 0) {
         let Some(next) = corner.downhill else {
@@ -55,7 +56,7 @@ pub fn river_triangles(graph: &MapGraph) -> Vec<VertexColor> {
         let Some(direction) = (to - from).try_normalize(f32::EPSILON) else {
             continue;
         };
-        let along = direction * river_width(corner.river_flow) / 2.;
+        let along = direction * river_width(corner.river_flow, cell_side) / 2.;
         let side = Vec2::new(-along.y, along.x);
         // Overlapping the next quad fills the gap where the river turns.
         let (from, to) = (from - along, to + along);
@@ -72,9 +73,10 @@ pub fn river_triangles(graph: &MapGraph) -> Vec<VertexColor> {
     vertices
 }
 
-/// Width of a river, in map units: its section grows like its flow.
-fn river_width(flow: u32) -> f32 {
-    0.12 * (flow as f32).sqrt()
+/// Width of a river, in map units: its section grows like its flow, until it
+/// fills a cell.
+fn river_width(flow: u32, cell_side: f32) -> f32 {
+    (0.12 * (flow as f32).sqrt()).min(cell_side)
 }
 
 fn map_regions(graph: &MapGraph) -> impl Iterator<Item = &Region> {
@@ -255,7 +257,7 @@ mod tests {
         // A slanted river, twice as long as wide: 5 units per step.
         let graph = river(&[(1., 2., 1), (4., 6., 2), (7., 10., 9), (10., 14., 9)]);
         let direction = Vec2::new(0.6, 0.8);
-        let vertices = river_triangles(&graph);
+        let vertices = river_triangles(&graph, 1.);
         assert_eq!(vertices.len(), 3 * 6, "one quad per step");
         let mut widths = vec![];
         for (quad, corner) in vertices.chunks(6).zip(&graph.corners) {
@@ -278,10 +280,23 @@ mod tests {
     }
 
     #[test]
+    fn a_river_is_never_wider_than_a_cell() {
+        let width = |flow, cell_side| {
+            let quad = river_triangles(&river(&[(0., 0., flow), (1., 0., flow)]), cell_side);
+            let [(left, right), _] = extent(&quad, Vec2::zeros(), Vec2::new(1., 0.));
+            right - left
+        };
+        assert!((width(50, 1. / 3.) - 1. / 3.).abs() < 1e-6);
+        // A narrower river keeps its width at every size.
+        assert_eq!(width(1, 1. / 3.), width(1, 1.));
+        assert!(width(50, 1.) > 0.8, "{}", width(50, 1.));
+    }
+
+    #[test]
     fn river_width_is_null_without_flow() {
-        assert!(river_triangles(&river(&[(0., 0., 0), (1., 0., 0)])).is_empty());
+        assert!(river_triangles(&river(&[(0., 0., 0), (1., 0., 0)]), 1.).is_empty());
         // Two corners at the same place leave nothing to draw, not a NaN.
-        let vertices = river_triangles(&river(&[(0., 0., 1), (0., 0., 1), (1., 0., 1)]));
+        let vertices = river_triangles(&river(&[(0., 0., 1), (0., 0., 1), (1., 0., 1)]), 1.);
         assert_eq!(vertices.len(), 6);
         assert!(vertices
             .iter()
@@ -292,7 +307,7 @@ mod tests {
     fn rivers_cover_the_outlines() {
         let graph = river(&[(0., 0., 1), (1., 0., 1)]);
         let outline = region_outlines(&square_and_ghost())[0].position[2];
-        assert!(river_triangles(&graph)
+        assert!(river_triangles(&graph, 1.)
             .iter()
             .all(|v| v.position[2] > outline));
     }
