@@ -124,6 +124,7 @@ mod tests {
                 corner(-1., 1.),
                 corner(3., 0.),
             ],
+            plates: vec![],
         }
     }
 
@@ -239,6 +240,7 @@ mod tests {
         MapGraph {
             regions: vec![],
             corners: corners.collect(),
+            plates: vec![],
         }
     }
 

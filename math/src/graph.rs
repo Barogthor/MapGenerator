@@ -9,6 +9,7 @@ use crate::biomes::Biome;
 use crate::delaunay::{
     DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
 };
+use crate::plates::Plate;
 use crate::Boundary;
 
 /// A Voronoi cell.
@@ -24,6 +25,11 @@ pub struct Region {
     /// The edge from `corners[i]` to the next corner is shared with
     /// `neighbors[i + 1]` (wrapping), not `neighbors[i]`.
     pub corners: Vec<usize>,
+    /// Id of its tectonic plate, in `MapGraph::plates`.
+    pub plate: usize,
+    /// `true` for the thick crust of the continents, `false` for that of the oceans.
+    /// Carried by the cell: a plate may hold both.
+    pub continental: bool,
     /// Mean elevation of the corners.
     pub elevation: f32,
     /// `true` when most corners lie below the sea level: ocean or lake.
@@ -58,17 +64,18 @@ pub struct Corner {
     pub moisture: f32,
 }
 
-/// Regions and corners, both addressed by their index.
+/// Regions, corners and plates, all addressed by their index.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MapGraph {
     pub regions: Vec<Region>,
     pub corners: Vec<Corner>,
+    pub plates: Vec<Plate>,
 }
 
 impl MapGraph {
     /// Builds the graph of a `NormalTriangulation`. Regions whose site lies in
     /// the `Boundary` are flagged `in_map`; the fields filled by the later passes
-    /// (elevation, water, rivers, moisture, biome, color) keep their default value.
+    /// (plates, elevation, water, rivers, moisture, biome, color) keep their default value.
     pub fn from_triangulation(triangulation: &NormalTriangulation, boundary: &Boundary) -> Self {
         let regions = triangulation.vertices().map(|vertex| {
             let site = vertex.data().position;
@@ -101,6 +108,7 @@ impl MapGraph {
         Self {
             regions: regions.collect(),
             corners: corners.collect(),
+            plates: vec![],
         }
     }
 
@@ -221,7 +229,9 @@ mod tests {
     #[test]
     fn graph_is_consistent() {
         for seed in SEEDS {
-            let MapGraph { regions, corners } = graph(seed, 64);
+            let MapGraph {
+                regions, corners, ..
+            } = graph(seed, 64);
             assert!(!regions.is_empty(), "seed {seed}: no region");
             assert!(!corners.is_empty(), "seed {seed}: no corner");
 

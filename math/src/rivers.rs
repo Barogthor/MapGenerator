@@ -148,6 +148,7 @@ mod tests {
             ..Region::default()
         };
         let mut graph = MapGraph {
+            plates: vec![],
             regions: vec![
                 region(true, false, false),
                 region(true, true, true),

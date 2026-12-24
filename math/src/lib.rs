@@ -7,6 +7,7 @@ pub mod color;
 pub mod delaunay;
 pub mod graph;
 pub mod map;
+pub mod plates;
 pub mod rivers;
 pub mod water;
 

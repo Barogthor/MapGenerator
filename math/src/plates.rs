@@ -1,0 +1,478 @@
+//! Tectonic plates: their cells, their crust and their movements.
+
+use std::{collections::VecDeque, f32::consts::TAU, ops::RangeInclusive};
+
+use bracket_noise::prelude::FastNoise;
+use nalgebra_glm::Vec2;
+use rand::{rngs::StdRng, RngExt, SeedableRng};
+
+use crate::{
+    graph::{MapGraph, Region},
+    map::{fractal_noise, MapSettings, MAP_HALF_EXTENT},
+};
+
+/// Numbers of plates offered to the user, see `MapSettings::plate_count`.
+pub const PLATE_COUNTS: RangeInclusive<usize> = 4..=24;
+
+/// Shares of continent offered to the user, see `MapSettings::continent_share`.
+pub const CONTINENT_SHARES: RangeInclusive<f32> = 0.1..=0.6;
+
+/// Distance to the frame of the map, in map units, under which the crust is oceanic.
+const OCEAN_MARGIN: f32 = 3.;
+
+/// Derives the seed of the plates from that of the map.
+const SEED_MASK: u64 = 0x7EC7_0A1C;
+
+/// A piece of crust moving as a whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Plate {
+    /// Point the plate turns around, in map units.
+    pub center: Vec2,
+    /// Velocity of the center: only the relative speeds matter, 1 being the fastest.
+    pub velocity: Vec2,
+    /// Angular velocity, counterclockwise: it adds this speed per unit away
+    /// from the center.
+    pub rotation: f32,
+}
+
+/// Splits the regions into plates, then chooses which ones are continental.
+/// Every distance is in map units: a seed gives the same world at every size.
+pub(crate) fn assign_plates(graph: &mut MapGraph, settings: &MapSettings) {
+    // Another stream than that of the sites, which must not depend on the plates.
+    let mut rng = StdRng::seed_from_u64(settings.seed ^ SEED_MASK);
+    let warp = Warp::new(&mut rng);
+    let crust_noise = noise(&mut rng, 1.3);
+
+    graph.plates = draw_plates(settings.plate_count, &warp, &mut rng);
+    assign_nearest_plate(graph, &warp);
+    keep_one_piece(graph);
+    assign_crust(graph, &crust_noise, settings.continent_share);
+}
+
+/// Fractal noise of its own seed, `frequency: f32` being relative to half the map.
+fn noise(rng: &mut StdRng, frequency: f32) -> FastNoise {
+    let mut noise = fractal_noise(rng.random());
+    noise.set_frequency(frequency);
+    noise
+}
+
+/// Deformation of the map, which makes the boundaries of the plates irregular.
+struct Warp([FastNoise; 2]);
+
+impl Warp {
+    /// Largest move along each axis, in map units.
+    const STRENGTH: f32 = 9.;
+
+    fn new(rng: &mut StdRng) -> Self {
+        Self([noise(rng, 1.5), noise(rng, 1.5)])
+    }
+
+    fn apply(&self, point: Vec2) -> Vec2 {
+        let pos = point / MAP_HALF_EXTENT;
+        let [x, y] = self.0.each_ref().map(|n| n.get_noise(pos.x, pos.y));
+        point + Self::STRENGTH * Vec2::new(x, y)
+    }
+}
+
+/// Draws `count: usize` plates, whose centers stay apart once deformed: each one
+/// is thus the nearest of at least the cell it lies in.
+fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
+    const MIN_SPACING: f32 = 4.;
+    const MIN_SPEED: f32 = 0.4;
+    const MAX_ROTATION: f32 = 0.03;
+
+    let mut plates: Vec<Plate> = vec![];
+    while plates.len() < count {
+        let mut coordinate = || MAP_HALF_EXTENT * rng.random_range(-1.0..1.0);
+        let center = Vec2::new(coordinate(), coordinate());
+        let spacing = |p: &Plate| (warp.apply(p.center) - warp.apply(center)).norm();
+        if plates.iter().any(|plate| spacing(plate) < MIN_SPACING) {
+            continue;
+        }
+        let direction = rng.random_range(0.0..TAU);
+        let speed = rng.random_range(MIN_SPEED..1.0);
+        plates.push(Plate {
+            center,
+            velocity: speed * Vec2::new(direction.cos(), direction.sin()),
+            rotation: rng.random_range(-MAX_ROTATION..MAX_ROTATION),
+        });
+    }
+    plates
+}
+
+/// Gives every region to the plate with the nearest center, on the deformed map.
+fn assign_nearest_plate(graph: &mut MapGraph, warp: &Warp) {
+    let centers: Vec<_> = graph.plates.iter().map(|p| warp.apply(p.center)).collect();
+    for region in &mut graph.regions {
+        let site = warp.apply(region.site);
+        let distance = |&plate: &usize| (centers[plate] - site).norm_squared();
+        let nearest = (0..centers.len()).min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        region.plate = nearest.unwrap_or_default();
+    }
+}
+
+/// Keeps the largest piece of every plate: the other ones join the plates around
+/// them. Only the map counts: its ghost cells then follow it.
+fn keep_one_piece(graph: &mut MapGraph) {
+    let regions = &mut graph.regions;
+    let mut largest = vec![vec![]; graph.plates.len()];
+    let mut seen = vec![false; regions.len()];
+    for start in 0..regions.len() {
+        if regions[start].in_map && !seen[start] {
+            let piece = piece_around(regions, start, &mut seen);
+            let largest = &mut largest[regions[start].plate];
+            if piece.len() > largest.len() {
+                *largest = piece;
+            }
+        }
+    }
+
+    // The kept pieces grow over everything else, cell by cell.
+    let mut queue = VecDeque::from(largest.concat());
+    let mut settled = vec![false; regions.len()];
+    queue.iter().for_each(|&i| settled[i] = true);
+    while let Some(i) = queue.pop_front() {
+        for j in regions[i].neighbors.clone() {
+            // A plate must not reach another part of the map through its ghosts.
+            let leaves_ghosts = regions[j].in_map && !regions[i].in_map;
+            if !settled[j] && !leaves_ghosts {
+                settled[j] = true;
+                regions[j].plate = regions[i].plate;
+                queue.push_back(j);
+            }
+        }
+    }
+}
+
+/// Ids of the cells of the map linked to `start: usize` within its plate, all
+/// flagged as `seen`.
+fn piece_around(regions: &[Region], start: usize, seen: &mut [bool]) -> Vec<usize> {
+    let mut piece = vec![start];
+    seen[start] = true;
+    let mut next = 0;
+    while let Some(&i) = piece.get(next) {
+        next += 1;
+        for &j in &regions[i].neighbors {
+            if regions[j].in_map && regions[j].plate == regions[i].plate && !seen[j] {
+                seen[j] = true;
+                piece.push(j);
+            }
+        }
+    }
+    piece
+}
+
+/// Makes a `share: f32` of the cells of the map continental: those with the best
+/// score, away from the frame.
+fn assign_crust(graph: &mut MapGraph, noise: &FastNoise, share: f32) {
+    /// Leaning of the plates: a third is oceanic, a third mixed and a third continental.
+    const LEANINGS: [f32; 3] = [-1., 0.05, 0.38];
+    /// Weight of the distance to the center of the map.
+    const EDGE_WEIGHT: f32 = 1.3;
+
+    let score = |region: &Region| {
+        let pos = region.site / MAP_HALF_EXTENT;
+        noise.get_noise(pos.x, pos.y) + LEANINGS[region.plate % LEANINGS.len()]
+            - EDGE_WEIGHT * remoteness(pos)
+    };
+    let away_from_frame = |region: &Region| {
+        let mut corners = region.corners.iter().map(|&c| graph.corners[c].pos);
+        corners.all(|pos| pos.amax() <= MAP_HALF_EXTENT - OCEAN_MARGIN)
+    };
+    let regions = graph.regions.iter().enumerate();
+    let in_map = regions.filter(|(_, region)| region.in_map);
+    let count = (in_map.clone().count() as f32 * share).round() as usize;
+    let candidates = in_map.filter(|(_, region)| away_from_frame(region));
+    let mut ranking: Vec<_> = candidates.map(|(i, region)| (score(region), i)).collect();
+    ranking.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, i) in ranking.into_iter().take(count) {
+        graph.regions[i].continental = true;
+    }
+}
+
+/// How far from the center of the map a position in `[-1, 1]` is: 0 around it, 1
+/// by the frame. The curves are rounded squares: plain squares would make the
+/// coasts follow the frame.
+fn remoteness(pos: Vec2) -> f32 {
+    const START: f32 = 0.5;
+    const END: f32 = 0.95;
+    let distance = (pos.x.abs().powi(3) + pos.y.abs().powi(3)).cbrt();
+    let ratio = ((distance - START) / (END - START)).clamp(0., 1.);
+    ratio * ratio * (3. - 2. * ratio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::{new_map, MAP_SIZES};
+    use crate::Boundary;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Distance to the frame of the map under which there is no continent.
+    const MARGIN: f32 = 3.;
+
+    fn generate(settings: MapSettings) -> MapGraph {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        new_map(boundary, settings).graph().clone()
+    }
+
+    /// Default settings at size 64, where a map is quick to generate.
+    fn small(seed: u64) -> MapSettings {
+        MapSettings {
+            seed,
+            size: 64,
+            ..MapSettings::default()
+        }
+    }
+
+    /// Generates every map and applies `check` to it, on as many threads as the
+    /// machine has. The results are in the order of `settings`.
+    fn check_all<T: Send>(
+        settings: &[MapSettings],
+        check: impl Fn(&MapSettings, &MapGraph) -> T + Sync,
+    ) -> Vec<T> {
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut results = vec![];
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(settings) = settings.get(i) else {
+                    return results;
+                };
+                results.push((i, check(settings, &generate(*settings))));
+            }
+        };
+        let threads = std::thread::available_parallelism().map_or(4, usize::from);
+        let mut results: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+            let results = workers.into_iter().flat_map(|w| w.join().unwrap());
+            results.collect()
+        });
+        results.sort_by_key(|&(i, _)| i);
+        results.into_iter().map(|(_, result)| result).collect()
+    }
+
+    /// Number of regions reached from the first one of `plate` without leaving
+    /// it, and total number of its regions, among those kept by `keep`.
+    fn reached_and_total(
+        graph: &MapGraph,
+        plate: usize,
+        keep: fn(&Region) -> bool,
+    ) -> (usize, usize) {
+        let inside = |i: usize| graph.regions[i].plate == plate && keep(&graph.regions[i]);
+        let cells: Vec<_> = (0..graph.regions.len()).filter(|&i| inside(i)).collect();
+        let mut seen = vec![false; graph.regions.len()];
+        let mut stack: Vec<_> = cells.first().copied().into_iter().collect();
+        let mut reached = 0;
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            reached += 1;
+            let next = graph.regions[i].neighbors.iter().copied();
+            stack.extend(next.filter(|&j| inside(j) && !seen[j]));
+        }
+        (reached, cells.len())
+    }
+
+    #[test]
+    fn plates_are_in_one_piece() {
+        assert_eq!(MapSettings::default().plate_count, 12);
+        assert_eq!(PLATE_COUNTS, 4..=24);
+        let mut cases = vec![];
+        for seed in 1..=20 {
+            for plate_count in [4, 12, 24] {
+                cases.push(MapSettings {
+                    plate_count,
+                    ..small(seed)
+                });
+            }
+        }
+        for size in [128, 192] {
+            cases.extend((1..=3).map(|seed| MapSettings {
+                size,
+                plate_count: 24,
+                ..small(seed)
+            }));
+        }
+        check_all(&cases, |settings, graph| {
+            let count = settings.plate_count;
+            assert_eq!(graph.plates.len(), count, "{settings:?}");
+            assert!(
+                graph.regions.iter().all(|r| r.plate < count),
+                "{settings:?}: a region has no plate"
+            );
+            for plate in 0..count {
+                // On the map alone, as it is seen, then with its ghost cells.
+                let (reached, total) = reached_and_total(graph, plate, |r| r.in_map);
+                assert!(total > 0, "{settings:?}: plate {plate} has no cell");
+                assert_eq!(reached, total, "{settings:?}: plate {plate} is split");
+                let (reached, total) = reached_and_total(graph, plate, |_| true);
+                assert_eq!(reached, total, "{settings:?}: plate {plate}, with ghosts");
+            }
+        });
+    }
+
+    #[test]
+    fn continents_fill_their_share() {
+        assert_eq!(MapSettings::default().continent_share, 0.35);
+        let mut cases: Vec<_> = (1..=20).map(small).collect();
+        for seed in 1..=3 {
+            for continent_share in [*CONTINENT_SHARES.start(), *CONTINENT_SHARES.end()] {
+                cases.push(MapSettings {
+                    continent_share,
+                    ..small(seed)
+                });
+            }
+            cases.extend([128, 192].map(|size| MapSettings {
+                size,
+                ..small(seed)
+            }));
+        }
+        check_all(&cases, |settings, graph| {
+            let cells = graph.regions.iter().filter(|r| r.in_map);
+            let continental = cells.clone().filter(|r| r.continental).count();
+            let share = continental as f32 / cells.count() as f32;
+            assert!(
+                (share - settings.continent_share).abs() <= 0.01,
+                "{settings:?}: {share} of continent"
+            );
+            // The whole cell stays away from the frame, not only its site.
+            for region in graph.regions.iter().filter(|r| r.continental) {
+                assert!(region.in_map, "{settings:?}: continental ghost {region:?}");
+                let mut corners = region.corners.iter().map(|&c| graph.corners[c].pos);
+                assert!(
+                    corners.all(|pos| pos.amax() <= 32. - MARGIN),
+                    "{settings:?}: continent by the frame at {:?}",
+                    region.site
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn the_crust_belongs_to_the_cells_not_to_the_plates() {
+        let cases: Vec<_> = (1..=20).map(small).collect();
+        let shares = check_all(&cases, |_, graph| {
+            let share = |plate| {
+                let cells = graph.regions.iter().filter(|r| r.in_map);
+                let cells = cells.filter(|r| r.plate == plate);
+                let continental = cells.clone().filter(|r| r.continental).count();
+                continental as f32 / cells.count() as f32
+            };
+            (0..graph.plates.len()).map(share).collect::<Vec<_>>()
+        });
+        let shares = shares.into_iter().flatten();
+        let continental = shares.clone().filter(|&share| share > 0.8).count();
+        let oceanic = shares.clone().filter(|&share| share == 0.).count();
+        // A few cells of the other crust do not make a plate mixed.
+        let mixed = shares.filter(|share| (0.2..=0.8).contains(share)).count();
+        // Out of 240 plates.
+        assert!(oceanic >= 20, "{oceanic} plates without continent");
+        assert!(mixed >= 20, "{mixed} mixed plates");
+        assert!(continental >= 10, "{continental} continental plates");
+    }
+
+    /// Plate and crust of a region.
+    type Cell = (usize, bool);
+
+    /// Shares of the cells with the same plate, then with the same crust.
+    fn agreement(a: &[Cell], b: &[Cell]) -> (f32, f32) {
+        assert_eq!(a.len(), b.len());
+        let share = |same: usize| same as f32 / a.len() as f32;
+        let pairs = a.iter().zip(b);
+        let plates = pairs.clone().filter(|(a, b)| a.0 == b.0).count();
+        (
+            share(plates),
+            share(pairs.filter(|(a, b)| a.1 == b.1).count()),
+        )
+    }
+
+    /// What the plates of a graph are: plate and crust of every region, movements.
+    fn plates_of(graph: &MapGraph) -> (Vec<Cell>, &[Plate]) {
+        let regions = graph.regions.iter().map(|r| (r.plate, r.continental));
+        (regions.collect(), &graph.plates)
+    }
+
+    #[test]
+    fn same_seed_gives_same_plates() {
+        let [graph, again, other] = [42, 42, 43].map(|seed| generate(small(seed)));
+        assert!(plates_of(&graph) == plates_of(&again));
+        let ((regions, plates), (other_regions, other_plates)) =
+            (plates_of(&graph), plates_of(&other));
+        let (plate, crust) = agreement(&regions, &other_regions);
+        assert!(plate < 0.5, "same plates: {plate}");
+        assert!(crust < 0.95, "same crust: {crust}");
+        for (a, b) in plates.iter().zip(other_plates) {
+            assert!(a.center != b.center && a.velocity != b.velocity && a.rotation != b.rotation);
+        }
+    }
+
+    #[test]
+    fn every_plate_moves_its_own_way() {
+        let mut turning = [0, 0];
+        for seed in 1..=5 {
+            let plates = generate(small(seed)).plates;
+            assert_eq!(plates.len(), 12);
+            for (i, a) in plates.iter().enumerate() {
+                let speed = a.velocity.norm();
+                assert!(
+                    (0.1..=1.0001).contains(&speed),
+                    "seed {seed}: speed {speed}"
+                );
+                // Turning never outruns the translation by far: 0.05 x 32 = 1.6.
+                assert!(a.rotation.abs() <= 0.05, "seed {seed}: {a:?}");
+                turning[usize::from(a.rotation > 0.)] += 1;
+                for b in &plates[..i] {
+                    assert!(a.velocity != b.velocity && a.rotation != b.rotation);
+                }
+            }
+            // They do not all drift the same way.
+            for axis in 0..2 {
+                assert!(plates.iter().any(|p| p.velocity[axis] > 0.));
+                assert!(plates.iter().any(|p| p.velocity[axis] < 0.));
+            }
+        }
+        assert!(turning.iter().all(|&n| n >= 10), "{turning:?}");
+    }
+
+    #[test]
+    fn plates_look_alike_at_every_size() {
+        let cases: Vec<_> = (1..=3)
+            .flat_map(|seed| {
+                MAP_SIZES.map(|size| MapSettings {
+                    size,
+                    ..small(seed)
+                })
+            })
+            .collect();
+        // Plate and crust under a grid of points, one every 2 units.
+        let samples = check_all(&cases, |_, graph| {
+            let at = |i: i32| i as f32 * 2. - 31.;
+            let points = (0..32 * 32).map(|i| Vec2::new(at(i % 32), at(i / 32)));
+            let nearest = |point: Vec2| {
+                let near = |r: &&Region| (r.site - point).amax() < 2.;
+                let distance = |r: &&Region| (r.site - point).norm_squared();
+                let near = graph.regions.iter().filter(near);
+                let region = near.min_by(|a, b| distance(a).total_cmp(&distance(b)));
+                region.map(|r| (r.plate, r.continental)).unwrap()
+            };
+            points.map(nearest).collect::<Vec<_>>()
+        });
+        for (seed, samples) in (1..).zip(samples.chunks(MAP_SIZES.len())) {
+            let (small, larger) = samples.split_first().unwrap();
+            let plates: std::collections::HashSet<_> = small.iter().map(|s| s.0).collect();
+            assert!(
+                plates.len() > 8,
+                "seed {seed}: {} plates seen",
+                plates.len()
+            );
+            assert!(small.iter().any(|s| s.1), "seed {seed}: no continent");
+            for larger in larger {
+                let (plate, crust) = agreement(small, larger);
+                assert!(plate > 0.9, "seed {seed}: same plate on {plate}");
+                assert!(crust > 0.9, "seed {seed}: same crust on {crust}");
+            }
+        }
+    }
+}

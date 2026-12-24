@@ -1,4 +1,4 @@
-//! Generation of a map: sites, graph, then elevation, water, rivers, biomes and colors.
+//! Generation of a map: sites, graph, plates, then elevation, water, rivers, biomes and colors.
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -8,6 +8,7 @@ use crate::{
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
     graph::{MapGraph, Region},
+    plates::assign_plates,
     rivers::assign_rivers,
     water::assign_water,
     Boundary,
@@ -21,7 +22,7 @@ type CsTriangulation = NormalTriangulation;
 
 /// Half the map side: dividing a site by it maps the map area to `[-1, 1]`,
 /// the domain expected by `DistanceFn`.
-const MAP_HALF_EXTENT: f32 = 32.0;
+pub(crate) const MAP_HALF_EXTENT: f32 = 32.0;
 
 /// Rings of ghost cells around the map: they close the cells of its border.
 const GHOST_RINGS: i32 = 2;
@@ -41,6 +42,10 @@ pub struct MapSettings {
     pub sea_level: f32,
     /// Number of river sources, fewer when the highlands are too small.
     pub river_count: usize,
+    /// Number of tectonic plates, in `PLATE_COUNTS`.
+    pub plate_count: usize,
+    /// Share of the cells of the map with a continental crust, in `[0, 1]`.
+    pub continent_share: f32,
 }
 
 impl MapSettings {
@@ -59,6 +64,8 @@ impl Default for MapSettings {
             reshape_fn: ReshapingFn::Linear,
             sea_level: 0.5,
             river_count: 10,
+            plate_count: 12,
+            continent_share: 0.35,
         }
     }
 }
@@ -66,7 +73,7 @@ impl Default for MapSettings {
 pub struct Map {
     boundary: Boundary,
     graph: MapGraph,
-    cell_side: f32,
+    settings: MapSettings,
 }
 impl Map {
     /// Returns the `MapGraph` linking the regions and corners of the map.
@@ -80,7 +87,12 @@ impl Map {
 
     /// Returns the side of a cell in map units, as a `f32`.
     pub fn cell_side(&self) -> f32 {
-        self.cell_side
+        self.settings.cell_side()
+    }
+
+    /// Returns the `MapSettings` the map was generated from.
+    pub fn settings(&self) -> &MapSettings {
+        &self.settings
     }
 
     /// Generates another `Map` in the same `Boundary`, from new `MapSettings`.
@@ -109,6 +121,7 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     let triangulation = init_triangulation_points(relaxed_sites).unwrap();
     let mut graph = MapGraph::from_triangulation(&triangulation, &boundary);
 
+    assign_plates(&mut graph, &settings);
     assign_elevation(&mut graph, &settings);
     assign_water(&mut graph, settings.sea_level);
     assign_rivers(&mut graph, settings.seed, settings.river_count);
@@ -121,7 +134,7 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     Map {
         boundary,
         graph,
-        cell_side,
+        settings,
     }
 }
 
@@ -209,8 +222,8 @@ fn relax_sites(triangulation: CsTriangulation, cell_side: f32) -> Vec<Vec2> {
     relaxed_sites
 }
 
-/// Builds the fractal noise of the elevation.
-fn fractal_noise(seed: u64) -> FastNoise {
+/// Builds the fractal noise of the elevation, also used for the plates.
+pub(crate) fn fractal_noise(seed: u64) -> FastNoise {
     let mut noise = FastNoise::seeded(seed);
     noise.set_noise_type(NoiseType::SimplexFractal);
     noise.set_fractal_type(FractalType::FBM);

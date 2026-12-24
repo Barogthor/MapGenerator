@@ -253,6 +253,7 @@ mod tests {
     /// Corners in a row, each linked to the next one and lying inside the given region.
     fn row(corners: &[usize]) -> MapGraph {
         let mut graph = MapGraph {
+            plates: vec![],
             regions: vec![
                 region(true, false, false),
                 region(true, true, true),
@@ -556,6 +557,7 @@ mod tests {
 
     fn biomes(regions: Vec<Region>) -> Vec<Biome> {
         let mut graph = MapGraph {
+            plates: vec![],
             regions,
             corners: vec![],
         };
