@@ -26,10 +26,15 @@ const MAP_HALF_EXTENT: f32 = 32.0;
 /// Rings of ghost cells around the map: they close the cells of its border.
 const GHOST_RINGS: i32 = 2;
 
+/// Sizes offered to the user, see `MapSettings::size`.
+pub const MAP_SIZES: [u32; 3] = [64, 128, 192];
+
 /// Every parameter of a generation, set by the user.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapSettings {
     pub seed: u64,
+    /// Number of cells along each side of the map, whose area never changes. Even.
+    pub size: u32,
     pub distance_fn: DistanceFn,
     pub reshape_fn: ReshapingFn,
     /// Elevation under which a corner is below water, usually in `[0, 1]`.
@@ -38,10 +43,18 @@ pub struct MapSettings {
     pub river_count: usize,
 }
 
+impl MapSettings {
+    /// Side of a cell in map units, as a `f32`: 1 at size 64.
+    fn cell_side(&self) -> f32 {
+        2. * MAP_HALF_EXTENT / self.size as f32
+    }
+}
+
 impl Default for MapSettings {
     fn default() -> Self {
         Self {
             seed: 12345,
+            size: MAP_SIZES[0],
             distance_fn: DistanceFn::Diagonal,
             reshape_fn: ReshapingFn::Linear,
             sea_level: 0.5,
@@ -79,9 +92,15 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
             .all(|corner| corner.amax() <= MAP_HALF_EXTENT),
         "the boundary exceeds the generated area"
     );
-    let points = generate_random_points(settings.seed);
+    debug_assert!(
+        settings.size > 0 && settings.size.is_multiple_of(2),
+        "the size must be even"
+    );
+    let cell_side = settings.cell_side();
+    let points = generate_random_points(&settings);
     let triangulation = init_triangulation_points(points).unwrap();
-    let triangulation = init_triangulation_points(relax_sites(triangulation)).unwrap();
+    let relaxed_sites = relax_sites(triangulation, cell_side);
+    let triangulation = init_triangulation_points(relaxed_sites).unwrap();
     let mut graph = MapGraph::from_triangulation(&triangulation, &boundary);
 
     assign_elevation(&mut graph, &settings);
@@ -96,12 +115,12 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     Map { boundary, graph }
 }
 
-/// Returns one jittered `Vec2` per unit cell of the map and of its ghost rings.
-fn generate_random_points(seed: u64) -> Vec<Vec2> {
+/// Returns one jittered `Vec2` per cell of the map and of its ghost rings.
+fn generate_random_points(settings: &MapSettings) -> Vec<Vec2> {
     const JITTER: f32 = 0.5;
-    let half_grid = MAP_HALF_EXTENT as i32 + GHOST_RINGS;
+    let half_grid = settings.size as i32 / 2 + GHOST_RINGS;
 
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = StdRng::seed_from_u64(settings.seed);
     let mut points = vec![];
 
     for x in -half_grid..half_grid {
@@ -110,7 +129,7 @@ fn generate_random_points(seed: u64) -> Vec<Vec2> {
             let y = y as f32 + 0.5;
             let x_displace = JITTER * (rng.random::<f32>() - rng.random::<f32>());
             let y_displace = JITTER * (rng.random::<f32>() - rng.random::<f32>());
-            points.push(Vec2::new(x + x_displace, y + y_displace));
+            points.push(Vec2::new(x + x_displace, y + y_displace) * settings.cell_side());
         }
     }
     points
@@ -124,7 +143,10 @@ fn init_triangulation_points(points: Vec<Vec2>) -> Result<CsTriangulation, Inser
     Ok(result)
 }
 
-fn relax_sites(triangulation: CsTriangulation) -> Vec<Vec2> {
+/// Moves every site to the mean of the corners of its cell. A cell with an edge
+/// over two `cell_side: f32` long, on the rim of the ghosts, keeps its site.
+fn relax_sites(triangulation: CsTriangulation, cell_side: f32) -> Vec<Vec2> {
+    let max_edge_squared = (2. * cell_side).powi(2);
     let mut relaxed_sites = vec![];
     for site in triangulation.vertices() {
         let region = site.as_voronoi_face();
@@ -138,7 +160,7 @@ fn relax_sites(triangulation: CsTriangulation) -> Vec<Vec2> {
                     let to = to.circumcenter();
                     let to = Vec2::new(to.x, to.y);
                     let dir = from - to;
-                    if dir.norm_squared() > 4.0 {
+                    if dir.norm_squared() > max_edge_squared {
                         skip_relax = true;
                     }
 
@@ -150,7 +172,7 @@ fn relax_sites(triangulation: CsTriangulation) -> Vec<Vec2> {
                     let from = Vec2::new(from.x, from.y);
                     let dir = edge.direction_vector();
                     let dir = Vec2::new(dir.x, dir.y);
-                    if dir.norm_squared() > 4.0 {
+                    if dir.norm_squared() > max_edge_squared {
                         skip_relax = true;
                     }
 
@@ -314,6 +336,7 @@ mod tests {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
         let settings = MapSettings {
             seed,
+            size: 64,
             reshape_fn,
             ..MapSettings::default()
         };
