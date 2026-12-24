@@ -104,6 +104,6 @@ Custom GLSL shaders handle three render passes:
 
 ### State Management
 The `State` struct in `lib.rs` manages:
-- `MapSettings`: seed, distance and reshaping functions, sea level, number of rivers
+- `MapSettings`: seed, size in cells per side, distance and reshaping functions, sea level, number of rivers
 - UI state and camera parameters
 - Background color presets
