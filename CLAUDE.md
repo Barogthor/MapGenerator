@@ -68,6 +68,7 @@ It should inspire itself with architecture coming from game engines to optimize 
 - `map.rs` - Core map generation with configurable distance/reshaping functions
 - `delaunay.rs` - Wrapper around Spade library for Delaunay triangulation  
 - `graph.rs` - `MapGraph`: Voronoi regions, corners and their adjacency, built from the triangulation
+- `plates.rs` - Tectonic plates, their crust and movements (no effect on the relief yet)
 - `water.rs` - Ocean, lakes and coasts, from the sea level
 - `rivers.rs` - Rivers flowing from the highlands to the ocean
 - `biomes.rs` - Moisture spread from the fresh water, then biomes and their colors
@@ -76,6 +77,8 @@ It should inspire itself with architecture coming from game engines to optimize 
 **Rendering System (main crate):**
 - `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points)
 - `mesh.rs` - Conversion of the graph into vertices (window-independent)
+- `view.rs` - Colors of the regions in each view: biomes, elevation or plates
+- `camera.rs` - Framing of the whole map at launch, zoom and movements
 - Uses Glium for OpenGL abstraction with custom shaders in `/resources/shaders/`
 - `tick.rs` - Frame timing and render loop management
 
@@ -84,10 +87,11 @@ It should inspire itself with architecture coming from game engines to optimize 
 2. Apply Lloyd relaxation for better distribution
 3. Create Delaunay triangulation using Spade
 4. Build the graph of Voronoi regions and corners from the triangulation
-5. Compute the elevation from noise, distance and reshaping functions
-6. Split water into ocean and lakes, then trace the rivers
-7. Spread moisture from lakes and rivers, then assign biomes from elevation and moisture
-8. Render in real-time with interactive camera controls
+5. Split the regions into plates, then choose the continental ones
+6. Compute the elevation from noise, distance and reshaping functions
+7. Split water into ocean and lakes, then trace the rivers
+8. Spread moisture from lakes and rivers, then assign biomes from elevation and moisture
+9. Render in real-time with interactive camera controls
 
 ### Dependencies and Key Libraries
 - **Spade** - Robust 2D Delaunay triangulation
@@ -104,6 +108,7 @@ Custom GLSL shaders handle three render passes:
 
 ### State Management
 The `State` struct in `lib.rs` manages:
-- `MapSettings`: seed, size in cells per side, distance and reshaping functions, sea level, number of rivers
+- `MapSettings`: seed, size in cells per side, distance and reshaping functions, sea level, number of rivers, number of plates, share of continent
+- Displayed view, switched without generating the map again
 - UI state and camera parameters
 - Background color presets

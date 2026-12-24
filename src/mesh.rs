@@ -76,7 +76,7 @@ pub fn river_triangles(graph: &MapGraph, cell_side: f32) -> Vec<VertexColor> {
 }
 
 /// Draws the movement of the plates: a `Vec<VertexColor>` of one counterclockwise
-/// triangle per moving plate, from its center, as long as it is fast.
+/// triangle per moving plate, from its center, whose length follows its speed.
 pub fn plate_arrows(graph: &MapGraph) -> Vec<VertexColor> {
     /// Length of the fastest arrow, in map units.
     const LENGTH: f32 = 6.;

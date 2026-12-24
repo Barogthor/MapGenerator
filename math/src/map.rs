@@ -8,7 +8,7 @@ use crate::{
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
     graph::{MapGraph, Region},
-    plates::assign_plates,
+    plates::{assign_plates, PLATE_COUNTS},
     rivers::assign_rivers,
     water::assign_water,
     Boundary,
@@ -113,6 +113,10 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     debug_assert!(
         settings.size > 0 && settings.size.is_multiple_of(2),
         "the size must be even"
+    );
+    debug_assert!(
+        PLATE_COUNTS.contains(&settings.plate_count),
+        "the number of plates is out of range"
     );
     let cell_side = settings.cell_side();
     let points = generate_random_points(&settings);

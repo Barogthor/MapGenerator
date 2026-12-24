@@ -19,6 +19,8 @@ const ZOOM_RANGE: (f32, f32) = (7., 48.);
 pub struct MapCamera {
     system: CameraSystem,
     projection: Ortho,
+    /// Middle of the area left free for the map, from -1 to 1 across the screen.
+    focus: Vec2,
     /// `true` once the user has zoomed or moved: the framing is now theirs.
     moved: bool,
 }
@@ -28,30 +30,34 @@ impl MapCamera {
     /// of the `screen: Rect`, until the user zooms or moves. To call at each frame:
     /// the window and the panels may change.
     pub fn follow(&mut self, map: &Boundary, free: Rect, screen: Rect) {
-        if self.moved || !free.is_positive() {
+        if !free.is_positive() {
+            return;
+        }
+        let focus = 2. * (free.center() - screen.center()) / screen.size();
+        self.focus = Vec2::new(focus.x, -focus.y);
+        if self.moved {
             return;
         }
         let half_map = MAP_SCALE * map.top_right().amax() * (1. + FRAME_MARGIN);
         // The view is as wide as high, whatever the window: the tightest side decides.
         let free_share = (free.size() / screen.size()).min_elem();
         self.zoom_to(half_map / free_share);
-
-        let half_view = self.projection.top;
-        let offset = 2. * half_view * (free.center() - screen.center()) / screen.size();
-        self.system.pos.x = -offset.x;
-        self.system.pos.y = offset.y;
+        self.system.pos.x = -self.focus.x * self.projection.top;
+        self.system.pos.y = -self.focus.y * self.projection.top;
     }
 
     /// Widens the view by `step: f32` on each side, or narrows it when negative,
-    /// within `ZOOM_RANGE`.
+    /// within `ZOOM_RANGE`. The middle of the free area does not move.
     pub fn zoom(&mut self, step: f32) {
         self.moved = true;
         self.zoom_to(self.projection.top + step);
     }
 
     fn zoom_to(&mut self, half_view: f32) {
-        let half_view = half_view.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
-        self.projection.zoom(half_view - self.projection.top);
+        let step = half_view.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1) - self.projection.top;
+        self.projection.zoom(step);
+        let offset = -step * self.focus;
+        self.system.pos += vec3(offset.x, offset.y, 0.);
     }
 
     /// Moves the camera by `offset: Vec2`.
@@ -177,6 +183,9 @@ mod tests {
         };
         assert!(zoomed(-0.3, 1).width() > whole.width());
         assert!(zoomed(0.3, 1).width() < whole.width());
+        // The zoom aims at the middle of the free area, not of the window.
+        let off_center = zoomed(-0.3, 20).center() - whole.center();
+        assert!(off_center.length() < 1., "off by {off_center:?}");
         // As close as before this framing: 14 units of the camera across the screen.
         let closest = zoomed(-0.3, 1000);
         assert!(

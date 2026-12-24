@@ -119,6 +119,12 @@ fn label<'a>(title: &'a str) -> impl Widget + 'a {
     move |ui: &mut Ui| ui.label(label)
 }
 
+/// Reads a share typed as a percentage, with or without its sign: "40 %" is 0.4.
+fn parse_percentage(text: &str) -> Option<f64> {
+    let number = text.trim().trim_end_matches('%').trim_end();
+    number.parse::<f64>().ok().map(|percent| percent / 100.)
+}
+
 fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Background"));
     ui.color_edit_button_rgba_unmultiplied(&mut state.background_color);
@@ -259,7 +265,8 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(
         egui::Slider::new(&mut state.settings.continent_share, CONTINENT_SHARES)
             .step_by(0.01)
-            .custom_formatter(|share, _| format!("{:.0} %", 100. * share)),
+            .custom_formatter(|share, _| format!("{:.0} %", 100. * share))
+            .custom_parser(parse_percentage),
     );
     ui.end_row();
 }
@@ -287,4 +294,17 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
                 });
         });
     egui.available_rect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_share_is_typed_as_a_percentage() {
+        for text in ["40", "40%", " 40 % "] {
+            assert_eq!(parse_percentage(text), Some(0.4), "{text:?}");
+        }
+        assert_eq!(parse_percentage("many"), None);
+    }
 }

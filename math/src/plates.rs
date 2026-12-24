@@ -75,7 +75,8 @@ impl Warp {
 }
 
 /// Draws `count: usize` plates, whose centers stay apart once deformed: each one
-/// is thus the nearest of at least the cell it lies in.
+/// is thus the nearest to the area around it. There is room for `PLATE_COUNTS`,
+/// not for hundreds.
 fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
     const MIN_SPACING: f32 = 4.;
     const MIN_SPEED: f32 = 0.4;
@@ -354,11 +355,12 @@ mod tests {
     fn the_crust_belongs_to_the_cells_not_to_the_plates() {
         let cases: Vec<_> = (1..=20).map(small).collect();
         let shares = check_all(&cases, |_, graph| {
+            // The oceanic frame would make any plate that touches it look mixed.
             let share = |plate| {
-                let cells = graph.regions.iter().filter(|r| r.in_map);
+                let cells = graph.regions.iter().filter(|r| r.site.amax() < 27.);
                 let cells = cells.filter(|r| r.plate == plate);
                 let continental = cells.clone().filter(|r| r.continental).count();
-                continental as f32 / cells.count() as f32
+                continental as f32 / cells.count().max(1) as f32
             };
             (0..graph.plates.len()).map(share).collect::<Vec<_>>()
         });
@@ -367,10 +369,55 @@ mod tests {
         let oceanic = shares.clone().filter(|&share| share == 0.).count();
         // A few cells of the other crust do not make a plate mixed.
         let mixed = shares.filter(|share| (0.2..=0.8).contains(share)).count();
-        // Out of 240 plates.
-        assert!(oceanic >= 20, "{oceanic} plates without continent");
-        assert!(mixed >= 20, "{mixed} mixed plates");
+        // Out of 240 plates, of which 80 lean each way. If whole plates were
+        // continental, only the last one to fill the share could be mixed: 20.
+        assert!(oceanic >= 60, "{oceanic} plates without continent");
+        assert!(mixed >= 40, "{mixed} mixed plates");
         assert!(continental >= 10, "{continental} continental plates");
+    }
+
+    #[test]
+    fn a_plate_does_not_cross_the_ghosts_to_the_other_side_of_the_map() {
+        let region = |plate, in_map, neighbors: &[usize]| Region {
+            plate,
+            in_map,
+            neighbors: neighbors.to_vec(),
+            ..Region::default()
+        };
+        // A row of cells, whose ends are linked by the ghost 7: plate 0 is on both
+        // sides of plate 1, and its smaller piece is 5 and 6.
+        let mut graph = MapGraph {
+            regions: vec![
+                region(0, true, &[1, 7]),
+                region(0, true, &[0, 2]),
+                region(0, true, &[1, 3]),
+                region(1, true, &[2, 4]),
+                region(1, true, &[3, 5]),
+                region(0, true, &[4, 6]),
+                region(0, true, &[5, 7]),
+                region(1, false, &[0, 6]),
+            ],
+            plates: vec![Plate::default(); 2],
+            ..MapGraph::default()
+        };
+        keep_one_piece(&mut graph);
+        let plates: Vec<_> = graph.regions.iter().map(|r| r.plate).collect();
+        assert_eq!(plates, [0, 0, 0, 1, 1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn the_centers_stay_apart_on_the_deformed_map() {
+        for seed in 1..=20 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let warp = Warp::new(&mut rng);
+            let plates = draw_plates(*PLATE_COUNTS.end(), &warp, &mut rng);
+            let centers: Vec<_> = plates.iter().map(|p| warp.apply(p.center)).collect();
+            for (i, a) in centers.iter().enumerate() {
+                assert!(plates[i].center.amax() <= 32., "seed {seed}: {a:?}");
+                // More than the diagonal of a cell at the smallest size, deformed.
+                assert!(centers[..i].iter().all(|b| (a - b).norm() >= 4.));
+            }
+        }
     }
 
     /// Plate and crust of a region.
