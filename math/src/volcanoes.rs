@@ -386,7 +386,8 @@ mod tests {
                 assign_plate_relief(&mut graph, &settings);
                 graph
             };
-            let [bare, carved] = [0., 1.].map(|e| [relief(e, |v| !v.active), relief(e, |_| true)]);
+            let bare = [relief(0., |v| !v.active), relief(0., |_| true)];
+            let carved = [relief(1., |v| !v.active), graph.clone()];
             // Terrain under the extinct ones.
             let grounds = [0., 1.].map(|e| relief(e, |_| false));
             let (mut added, mut lost) = (vec![], vec![]);

@@ -723,11 +723,11 @@ mod tests {
             relief_mesh(&map, View::Biomes),
         ] {
             for crater in &craters {
-                let mut center = mesh.ground.iter().filter(|v| position(v) == crater.site);
+                let center = mesh.ground.iter().filter(|v| position(v) == crater.site);
                 // Flat: the light leaves its color.
                 let gap = |v: &VertexColor| Vec3::from(v.color) - Vec3::from(lava);
-                let same = center.all(|v| gap(v).amax() < 0.01);
-                assert!(same, "{:?}", crater.site);
+                let same = center.filter(|v| gap(v).amax() < 0.01).count();
+                assert_eq!(same, crater.corners.len(), "{:?}", crater.site);
             }
         }
     }
