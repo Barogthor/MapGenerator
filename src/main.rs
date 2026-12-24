@@ -230,6 +230,13 @@ impl App {
 
         self.context.pre_vp = (self.context.perspective.get() * self.context.camera.view()).into();
 
+        self.context.input.tick_reset();
+        None
+    }
+
+    /// Moves the camera by the time elapsed since the previous frame, then counts
+    /// this one. Runs once per drawn frame, whatever the number of window events.
+    fn finish_frame(&mut self) {
         if let Some(duration) = self.context.frame_diagnostic.duration_since_frame_start() {
             let step = self
                 .context
@@ -242,7 +249,6 @@ impl App {
             }
         }
 
-        self.context.input.tick_reset();
         self.context.frame_diagnostic.end_tick(TICK_FRAME_ID);
         self.context.frame_diagnostic.update_time();
         if self.context.frame_diagnostic.should_reset() {
@@ -250,7 +256,6 @@ impl App {
             self.context.frame_diagnostic.reset();
         }
         self.context.frame_diagnostic.start_tick(TICK_FRAME_ID);
-        None
     }
 }
 
@@ -266,6 +271,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 self.redraw_window();
+                self.finish_frame();
             }
             _ => {}
         }
