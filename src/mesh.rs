@@ -6,8 +6,10 @@ use math::biomes::FRESH_WATER_COLOR;
 use math::color::PresetColors;
 use math::glm::Vec2;
 use math::graph::{MapGraph, Region};
+use math::map::Map;
+use math::Boundary;
 
-use crate::view::boundary_color;
+use crate::view::{boundary_color, View};
 use crate::VertexColor;
 
 /// Height of the rivers and arrows, above the outlines.
@@ -18,6 +20,62 @@ const BOUNDARY_Z: f32 = 1.5;
 
 /// Height of the strips along the boundaries, between the outlines and the boundaries.
 const STRIP_Z: f32 = 1.25;
+
+/// Number of vertices of the frame of the map, at the start of `MapMesh::outlines`.
+pub(crate) const FRAME_VERTICES: usize = 8;
+
+/// Everything drawn for a map, as vertices.
+pub struct MapMesh {
+    /// Triangles filling the regions.
+    pub ground: Vec<VertexColor>,
+    /// Triangles of what runs over the regions, in the order they cover each other.
+    pub layers: Vec<VertexColor>,
+    /// One point per region.
+    pub sites: Vec<VertexColor>,
+    /// Lines: the frame of the map, then the edges of the regions.
+    pub outlines: Vec<VertexColor>,
+}
+
+impl MapMesh {
+    /// Builds what is drawn for a `Map` seen from above, in a given `View`.
+    pub fn flat(map: &Map, view: View) -> Self {
+        let graph = map.graph();
+        Self {
+            ground: region_triangles(graph, |region| view.color(region, map.settings())),
+            layers: view_layers(map, view),
+            sites: region_sites(graph),
+            outlines: [map_frame(map.get_boundary()), region_outlines(graph)].concat(),
+        }
+    }
+}
+
+/// Triangles of what runs over the regions in a `View`, as a `Vec<VertexColor>`:
+/// the boundaries and movements of the plates, or the rivers.
+pub fn view_layers(map: &Map, view: View) -> Vec<VertexColor> {
+    match view {
+        View::Plates => [
+            boundary_strips(map.graph()),
+            plate_boundaries(map.graph()),
+            plate_arrows(map.graph()),
+        ]
+        .concat(),
+        View::Biomes | View::Elevation => river_triangles(map.graph(), map.cell_side()),
+    }
+}
+
+/// Outlines the `Boundary` of the map: a `Vec<VertexColor>` of two vertices per side.
+fn map_frame(boundary: &Boundary) -> Vec<VertexColor> {
+    let corners = [
+        boundary.top_left(),
+        boundary.top_right(),
+        boundary.bottom_right(),
+        boundary.bottom_left(),
+    ];
+    let sides = (0..4).flat_map(|i| [corners[i], corners[(i + 1) % 4]]);
+    sides
+        .map(|pos| VertexColor::new(pos.x, pos.y, 1.0, PresetColors::TEAL.into()))
+        .collect()
+}
 
 /// Fills every region of the map: a `Vec<VertexColor>` of counterclockwise
 /// triangles, one per edge of the cell, in the color given by `color`. Ghost
@@ -170,15 +228,20 @@ fn river_width(flow: u32, cell_side: f32) -> f32 {
     (0.12 * (flow as f32).sqrt()).min(cell_side)
 }
 
-fn map_regions(graph: &MapGraph) -> impl Iterator<Item = &Region> {
+pub(crate) fn map_regions(graph: &MapGraph) -> impl Iterator<Item = &Region> {
     graph.regions.iter().filter(|region| region.in_map)
 }
 
-/// Both ends of every edge of a region, counterclockwise.
+/// Positions of both ends of every edge of a region, counterclockwise.
 fn edges<'a>(graph: &'a MapGraph, region: &'a Region) -> impl Iterator<Item = [Vec2; 2]> + 'a {
+    edge_corners(region).map(|ends| ends.map(|corner| graph.corners[corner].pos))
+}
+
+/// Ids of the corners at both ends of every edge of a region, counterclockwise.
+pub(crate) fn edge_corners(region: &Region) -> impl Iterator<Item = [usize; 2]> + '_ {
     let next = region.corners.iter().cycle().skip(1);
     let ends = region.corners.iter().zip(next);
-    ends.map(|(&from, &to)| [graph.corners[from].pos, graph.corners[to].pos])
+    ends.map(|(&from, &to)| [from, to])
 }
 
 #[cfg(test)]
@@ -187,7 +250,6 @@ mod tests {
     use math::graph::Corner;
     use math::map::{new_map, MapSettings};
     use math::plates::Plate;
-    use math::Boundary;
 
     const MAP_COLOR: [f32; 3] = [0.1, 0.2, 0.3];
 

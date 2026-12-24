@@ -1,8 +1,13 @@
-//! Camera over the map: framing, zoom and movements, independent of any window.
+//! Cameras over the map, flat or in relief: framing, zoom and movements, independent
+//! of any window.
+
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use egui::Rect;
 use math::glm::{vec3, Vec2};
-use math::{Boundary, CameraSystem, Ortho, RawMat4, Transform, TransformBuilder};
+use math::{Boundary, CameraSystem, Ortho, Perspective, RawMat4, Transform, TransformBuilder};
+
+use crate::relief::MAX_HEIGHT;
 
 /// Scale from the units of the map to those of the camera.
 const MAP_SCALE: f32 = 0.5;
@@ -79,14 +84,172 @@ impl MapCamera {
     }
 }
 
+/// Perspective camera turning around a point of the map in relief, in map units.
+pub struct OrbitCamera {
+    /// Point it turns around, at the sea level.
+    target: Vec2,
+    /// Angle of the horizontal gaze, in radians clockwise from the north.
+    heading: f32,
+    /// Angle of the gaze under the horizon, in radians.
+    pitch: f32,
+    /// From the target to the eye.
+    distance: f32,
+    /// Distance the whole map is seen from, on the starting view.
+    whole: f32,
+    /// Half the side of the map: the target stays over it.
+    half_map: f32,
+    projection: Perspective,
+    /// Middle of the area left free for the map, from -1 to 1 across the screen.
+    focus: Vec2,
+    /// `true` once the user has made a gesture: the framing is now theirs.
+    moved: bool,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self {
+            target: Vec2::zeros(),
+            heading: 0.,
+            pitch: Self::START_PITCH,
+            distance: Self::CLOSEST,
+            whole: Self::CLOSEST,
+            half_map: 0.,
+            projection: Perspective {
+                near: 0.4,
+                ..Perspective::default()
+            },
+            focus: Vec2::zeros(),
+            moved: false,
+        }
+    }
+}
+
+impl OrbitCamera {
+    const START_PITCH: f32 = 35. * PI / 180.;
+    /// Lowest gaze under the horizon, reached only from far enough: see `settle`.
+    const LOWEST_PITCH: f32 = 8. * PI / 180.;
+    const CLOSEST: f32 = 8.;
+    /// Farthest distance, relative to that the whole map is seen from.
+    const FARTHEST: f32 = 1.5;
+    /// Lowest height of the eye: over the highest summit.
+    const LOWEST_EYE: f32 = MAX_HEIGHT + 0.5;
+
+    /// Shows the whole relief of a map, whose `Boundary` is centered on the origin, in
+    /// the `free: Rect` area of the `screen: Rect`, until the user makes a gesture. To
+    /// call at each frame: the window and the panels may change.
+    pub fn follow(&mut self, map: &Boundary, free: Rect, screen: Rect) {
+        if !free.is_positive() {
+            return;
+        }
+        let focus = 2. * (free.center() - screen.center()) / screen.size();
+        self.focus = Vec2::new(focus.x, -focus.y);
+        self.projection.aspect = screen.aspect_ratio();
+        self.half_map = map.top_right().amax();
+        let free_share = free.size() / screen.size();
+        self.whole = self.distance_to_whole(Vec2::new(free_share.x, free_share.y));
+        if !self.moved {
+            self.distance = self.whole;
+        }
+        self.settle();
+    }
+
+    /// Distance from which the box around the relief fits in a share of the screen, on
+    /// the starting view.
+    fn distance_to_whole(&self, free_share: Vec2) -> f32 {
+        let half = self.half_map * (1. + FRAME_MARGIN);
+        let (sin, cos) = Self::START_PITCH.sin_cos();
+        let slope = (self.projection.fov / 2.).tan() * free_share;
+        let mut distance = 0f32;
+        for y in [-half, half] {
+            for z in [0., MAX_HEIGHT] {
+                // Offsets of a corner of the box from the target, across and along the gaze.
+                let (up, ahead) = (y * sin + z * cos, y * cos - z * sin);
+                let across = (half / (slope.x * self.projection.aspect)).max(up.abs() / slope.y);
+                distance = distance.max(across - ahead);
+            }
+        }
+        distance
+    }
+
+    /// Brings the camera back within its bounds, and over the relief.
+    fn settle(&mut self) {
+        let farthest = (Self::FARTHEST * self.whole).max(Self::CLOSEST);
+        self.distance = self.distance.clamp(Self::CLOSEST, farthest);
+        let lowest = (Self::LOWEST_EYE / self.distance).asin();
+        let lowest = lowest.max(Self::LOWEST_PITCH);
+        self.pitch = self.pitch.clamp(lowest, FRAC_PI_2);
+        let bound = self.half_map;
+        self.target = self.target.map(|x| x.clamp(-bound, bound));
+    }
+
+    /// Turns around the target by `offset: Vec2` in radians: to the right the near side of
+    /// the map goes right, and down the map is seen from higher.
+    pub fn turn(&mut self, offset: Vec2) {
+        self.moved = true;
+        self.heading = (self.heading + offset.x).rem_euclid(TAU);
+        self.pitch += offset.y;
+        self.settle();
+    }
+
+    /// Goes closer to the target when `step: f32` is positive, farther when negative: at
+    /// each unit, about 2.7 times closer.
+    pub fn approach(&mut self, step: f32) {
+        self.moved = true;
+        self.distance *= (-step).exp();
+        self.settle();
+    }
+
+    /// Moves over the map by `offset: Vec2`, to the right and forward as seen by the user.
+    /// The farther the camera, the longer the move: 1 is about the height of the view.
+    pub fn walk(&mut self, offset: Vec2) {
+        self.moved = true;
+        let ahead = self.ahead();
+        let right = Vec2::new(ahead.y, -ahead.x);
+        self.target += (right * offset.x + ahead * offset.y) * self.distance;
+        self.settle();
+    }
+
+    /// Direction of the gaze over the map.
+    fn ahead(&self) -> Vec2 {
+        Vec2::new(self.heading.sin(), self.heading.cos())
+    }
+
+    fn system(&self) -> CameraSystem {
+        let ahead = self.ahead();
+        let (sin, cos) = self.pitch.sin_cos();
+        let front = vec3(ahead.x * cos, ahead.y * cos, -sin);
+        CameraSystem {
+            pos: vec3(self.target.x, self.target.y, 0.) - self.distance * front,
+            front,
+            // Even straight down, the gaze has a direction over the map.
+            up: vec3(ahead.x * sin, ahead.y * sin, cos),
+        }
+    }
+
+    /// Returns the view and projection matrix, as a `RawMat4`.
+    pub fn view_projection(&self) -> RawMat4 {
+        // Slides the image to the free area, without changing the perspective.
+        let mut slide = Transform::new();
+        slide.translate(self.focus.x, self.focus.y, 0.);
+        let projection = Perspective {
+            // Every point of the map, wherever the target is.
+            far: self.distance + 4. * self.half_map,
+            ..self.projection
+        };
+        (slide.get() * projection.get() * self.system().view()).into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::{region_outlines, region_triangles};
+    use crate::relief::relief_mesh;
+    use crate::view::View;
     use crate::{show_window, State};
     use egui::{pos2, vec2, Context, RawInput};
-    use math::glm::{vec4, Mat4};
-    use math::map::{new_map, Map, MapSettings, MAP_SIZES};
+    use math::glm::{vec4, Mat4, Vec3};
+    use math::map::{new_map, Map, MapSettings, ReliefSource, MAP_SIZES};
 
     /// Windows in points: the default one, a smaller one, and the default one
     /// on a screen scaled to 150 %.
@@ -215,6 +378,187 @@ mod tests {
             camera.follow(map.get_boundary(), free, screen);
             let drawn = drawn(&camera, &map, screen);
             assert!(free.contains_rect(drawn), "{window:?}: {drawn:?}");
+        }
+    }
+
+    /// Windows of any shape: the usual ones, a very wide one, and a high one.
+    const SHAPES: [(f32, f32); 5] = [
+        WINDOWS[0],
+        WINDOWS[1],
+        WINDOWS[2],
+        (2560., 600.),
+        (700., 1200.),
+    ];
+
+    /// Position of a point of the relief on the `screen: Rect`, if it is not clipped by depth.
+    fn on_screen(camera: &OrbitCamera, point: Vec3, screen: Rect) -> Option<egui::Pos2> {
+        project(&camera.view_projection().into(), point, screen)
+    }
+
+    fn project(matrix: &Mat4, point: Vec3, screen: Rect) -> Option<egui::Pos2> {
+        let clip = matrix * vec4(point.x, point.y, point.z, 1.);
+        let visible = clip.w > 0. && clip.z.abs() <= clip.w;
+        visible.then(|| {
+            pos2(
+                screen.width() * (1. + clip.x / clip.w) / 2.,
+                screen.height() * (1. - clip.y / clip.w) / 2.,
+            )
+        })
+    }
+
+    /// An `OrbitCamera` on its starting view, with its areas.
+    fn orbit(window: (f32, f32)) -> (OrbitCamera, Rect, Rect) {
+        let (free, screen) = areas(window);
+        let mut camera = OrbitCamera::default();
+        camera.follow(&boundary(), free, screen);
+        (camera, free, screen)
+    }
+
+    fn boundary() -> Boundary {
+        Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.)
+    }
+
+    #[test]
+    fn the_whole_relief_fits_the_view() {
+        for size in MAP_SIZES {
+            let settings = MapSettings {
+                seed: 4000,
+                size,
+                relief: ReliefSource::Tectonic,
+                ..MapSettings::default()
+            };
+            let ground = relief_mesh(&new_map(boundary(), settings), View::Biomes).ground;
+            for window in SHAPES {
+                let case = format!("size {size}, window {window:?}");
+                let (camera, free, screen) = orbit(window);
+                let matrix = camera.view_projection().into();
+                let mut drawn = Rect::NOTHING;
+                for vertex in &ground {
+                    let point = project(&matrix, vertex.position.into(), screen);
+                    drawn.extend_with(point.unwrap_or_else(|| panic!("{case}: clipped")));
+                }
+                assert!(free.contains_rect(drawn), "{case}: {drawn:?} in {free:?}");
+                let filled = (drawn.width() / free.width()).max(drawn.height() / free.height());
+                // The perspective widens the near side: centered for the user to turn around
+                // it, the map leaves room behind it in a very wide window.
+                assert!(filled > 0.65, "{case}: fills {filled}");
+                let off_center = drawn.center() - free.center();
+                assert!(
+                    off_center.x.abs() < 0.03 * free.width(),
+                    "{case}: {drawn:?}"
+                );
+                assert!(
+                    off_center.y.abs() < 0.2 * free.height(),
+                    "{case}: {drawn:?}"
+                );
+
+                // As large across the gaze in both directions of the screen: not stretched.
+                let eye = camera.system().pos;
+                let gaze = -eye.normalize();
+                let right = vec3(1., 0., 0.);
+                let up = right.cross(&gaze);
+                let point = |p| on_screen(&camera, p, screen).unwrap();
+                let width = (point(right) - point(-right)).length();
+                let height = (point(up) - point(-up)).length();
+                assert!(
+                    (width / height - 1.).abs() < 1e-2,
+                    "{case}: {width}, {height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_orbit_stays_over_the_relief() {
+        let window = WINDOWS[0];
+        let (start, free, screen) = orbit(window);
+        let check = |camera: &OrbitCamera, case: &str| {
+            let eye = camera.system().pos;
+            assert!(
+                eye.z > MAX_HEIGHT + 0.1,
+                "{case}: under the relief, {eye:?}"
+            );
+            assert!(eye.norm() < 1000., "{case}: too far, {eye:?}");
+            // Never upside down: what is higher or farther is higher on the screen.
+            let target = vec3(camera.target.x, camera.target.y, 0.);
+            let at = |p| on_screen(camera, p, screen);
+            let middle = at(target).unwrap_or_else(|| panic!("{case}: target out of sight"));
+            assert!((middle - free.center()).length() < 1., "{case}: {middle:?}");
+            let gaze = vec3(camera.heading.sin(), camera.heading.cos(), 0.);
+            let ahead = at(target + 0.1 * gaze).unwrap();
+            assert!(ahead.y < middle.y, "{case}: upside down");
+            assert!((ahead.x - middle.x).abs() < 0.5, "{case}: tilted");
+        };
+        check(&start, "start");
+
+        // Dragging turns the near side of the map along with the mouse.
+        let mut turned = orbit(window).0;
+        turned.turn(Vec2::new(0.2, 0.));
+        turned.follow(&boundary(), free, screen);
+        let near = vec3(0., -20., 0.);
+        let [before, after] = [&start, &turned].map(|c| on_screen(c, near, screen).unwrap());
+        assert!(after.x > before.x + 20., "{before:?} to {after:?}");
+        // Dragging down shows the map from higher.
+        turned.turn(Vec2::new(0., 0.2));
+        assert!(turned.system().pos.z > start.system().pos.z + 5.);
+
+        let mut camera = orbit(window).0;
+        camera.approach(1.);
+        camera.follow(&boundary(), free, screen);
+        assert!(camera.system().pos.norm() < 0.99 * start.system().pos.norm());
+
+        // Whatever the order of the gestures, and however long.
+        for look in [-100., -0.3, 0.3, 100.] {
+            for step in [-1000., -5., 5., 1000.] {
+                for walk in [-1000., 3., 1000.] {
+                    let mut camera = orbit(window).0;
+                    let case = format!("look {look}, step {step}, walk {walk}");
+                    for _ in 0..3 {
+                        camera.turn(Vec2::new(look, look));
+                        check(&camera, &case);
+                        camera.approach(step);
+                        check(&camera, &case);
+                        camera.walk(Vec2::new(walk, walk));
+                        check(&camera, &case);
+                        camera.follow(&boundary(), free, screen);
+                        check(&camera, &case);
+                        // The map is never lost.
+                        assert!(camera.target.amax() <= 32., "{case}");
+                    }
+                }
+            }
+        }
+        // Close enough to see the cells, far enough to see the whole map again.
+        let mut camera = orbit(window).0;
+        camera.approach(1000.);
+        assert!(
+            camera.system().pos.norm() < 15.,
+            "{:?}",
+            camera.system().pos
+        );
+        camera.approach(-1000.);
+        assert!(camera.system().pos.norm() > start.system().pos.norm());
+        // Low enough to see the mountains from the side.
+        camera.turn(Vec2::new(0., -100.));
+        assert!(camera.system().pos.z < 0.25 * camera.system().pos.norm());
+    }
+
+    #[test]
+    fn moves_follow_the_gaze() {
+        for quarter in 0..8 {
+            let (mut camera, free, screen) = orbit(WINDOWS[0]);
+            camera.turn(Vec2::new(quarter as f32 * std::f32::consts::FRAC_PI_4, 0.));
+            // Where the old target goes on the screen after a move.
+            let mut shift = |offset| {
+                let old = vec3(camera.target.x, camera.target.y, 0.);
+                camera.walk(offset);
+                camera.follow(&boundary(), free, screen);
+                on_screen(&camera, old, screen).unwrap() - free.center()
+            };
+            let ahead = shift(Vec2::new(0., 0.1));
+            assert!(ahead.y > 3. && ahead.x.abs() < 0.5, "{quarter}: {ahead:?}");
+            let right = shift(Vec2::new(0.1, 0.));
+            assert!(right.x < -3. && right.y.abs() < 0.5, "{quarter}: {right:?}");
         }
     }
 }

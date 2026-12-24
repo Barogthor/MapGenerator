@@ -1,17 +1,21 @@
 use egui::{Color32, Context, Grid, Layout, Rect, SidePanel, TopBottomPanel, Ui, Widget};
+use glium::draw_parameters::PolygonOffset;
 use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
 use math::boundaries::BoundaryKind;
 use math::color::PresetColors;
+use math::erosion::EROSIONS;
 use math::map::{DistanceFn, MapSettings, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use math::tectonics::{EPOCHS, ITERATIONS};
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use view::{boundary_color, boundary_label, View};
 
 pub mod camera;
 pub mod mesh;
 pub mod pipeline;
+pub mod relief;
 pub mod tick;
 pub mod view;
 
@@ -27,6 +31,28 @@ pub fn draw_params() -> DrawParameters<'static> {
         backface_culling: BackfaceCullingMode::CullClockwise,
         ..DrawParameters::default()
     }
+}
+
+/// `DrawParameters` of the ground of the map in relief: pushed back by more than the
+/// depth a pixel spans, it never hides what lies on it.
+pub fn relief_ground_params() -> DrawParameters<'static> {
+    DrawParameters {
+        polygon_offset: PolygonOffset {
+            factor: 2.,
+            units: 4.,
+            fill: true,
+            ..PolygonOffset::default()
+        },
+        ..draw_params()
+    }
+}
+
+/// `DrawParameters` of what lies on the ground of the map in relief: hidden by the
+/// mountains before it, and otherwise covering what was drawn earlier.
+pub fn relief_layer_params() -> DrawParameters<'static> {
+    let mut params = draw_params();
+    params.depth.write = false;
+    params
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -92,6 +118,8 @@ pub struct State {
     pub show_outlines: bool,
     /// What the colors of the map stand for.
     pub view: View,
+    /// Whether the map is shown in relief (3D) or from above (2D).
+    pub in_relief: bool,
     pub regenerate: bool,
     /// Settings of the next generation.
     pub settings: MapSettings,
@@ -107,10 +135,12 @@ impl Default for State {
             show_sites: false,
             show_outlines: true,
             view: View::default(),
+            in_relief: false,
             regenerate: false,
             settings: MapSettings {
                 size: 128,
                 relief: ReliefSource::Tectonic,
+                erosion: 1.,
                 ..MapSettings::default()
             },
         }
@@ -128,6 +158,14 @@ fn parse_percentage(text: &str) -> Option<f64> {
     number.parse::<f64>().ok().map(|percent| percent / 100.)
 }
 
+/// Slider of a share shown as a percentage, by steps of 1 %.
+fn percentage_slider(share: &mut f32, range: RangeInclusive<f32>) -> egui::Slider<'_> {
+    egui::Slider::new(share, range)
+        .step_by(0.01)
+        .custom_formatter(|share, _| format!("{:.0} %", 100. * share))
+        .custom_parser(parse_percentage)
+}
+
 /// Settings only used by `ReliefSource::Tectonic`.
 fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Iterations"));
@@ -138,6 +176,9 @@ fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.end_row();
     ui.add(label("Epochs"));
     ui.add(egui::Slider::new(&mut state.settings.epochs, EPOCHS));
+    ui.end_row();
+    ui.add(label("Erosion"));
+    ui.add(percentage_slider(&mut state.settings.erosion, EROSIONS));
     ui.end_row();
 }
 
@@ -262,6 +303,12 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         }
     });
     ui.end_row();
+    ui.add(label("Display"));
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut state.in_relief, false, "2D");
+        ui.selectable_value(&mut state.in_relief, true, "3D");
+    });
+    ui.end_row();
     ui.add(label("Size"));
     ui.horizontal(|ui| {
         for size in MAP_SIZES {
@@ -293,12 +340,10 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ));
     ui.end_row();
     ui.add(label("Continents"));
-    ui.add(
-        egui::Slider::new(&mut state.settings.continent_share, CONTINENT_SHARES)
-            .step_by(0.01)
-            .custom_formatter(|share, _| format!("{:.0} %", 100. * share))
-            .custom_parser(parse_percentage),
-    );
+    ui.add(percentage_slider(
+        &mut state.settings.continent_share,
+        CONTINENT_SHARES,
+    ));
     ui.end_row();
 }
 
@@ -415,6 +460,56 @@ mod tests {
         }
     }
 
+    /// Clicks on a text of the real interface, then returns the new `State`.
+    fn click(mut state: State, label: &str) -> State {
+        let context = Context::default();
+        let mut button = None;
+        for step in 0..6 {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 680.))),
+                ..RawInput::default()
+            };
+            if let (Some(pos), 3..) = (button, step) {
+                input.events.push(egui::Event::PointerMoved(pos));
+                if step > 3 {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: step == 4,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            let output = context.run(input, |egui| {
+                show_window(egui, &mut state);
+            });
+            button = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(s.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+        }
+        assert!(button.is_some(), "no {label}");
+        state
+    }
+
+    #[test]
+    fn the_map_switches_between_2d_and_3d_in_every_view() {
+        for view in View::ALL {
+            let state = State {
+                view,
+                ..State::default()
+            };
+            assert!(!state.in_relief, "starts in 2D");
+            let state = click(state, "3D");
+            assert!(state.in_relief && state.view == view);
+            let state = click(state, "2D");
+            assert!(!state.in_relief && state.view == view);
+            assert!(!state.regenerate, "the map is generated again");
+        }
+    }
+
     #[test]
     fn the_settings_of_the_noise_only_show_with_it() {
         assert_eq!(State::default().settings.relief, ReliefSource::Tectonic);
@@ -439,6 +534,26 @@ mod tests {
             }
             for label in ["Relief:", "Tectonic", "Noise", "Sea level:", "Plates:"] {
                 assert!(height(&shapes, label).is_some(), "{relief:?}: no {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_erosion_only_shows_with_the_plates() {
+        assert_eq!(State::default().settings.erosion, 1.);
+        assert_eq!(EROSIONS, 0.0..=2.0);
+        for (erosion, percentage) in [(0., "0 %"), (1., "100 %"), (2., "200 %")] {
+            for (relief, shown) in [(ReliefSource::Tectonic, true), (ReliefSource::Noise, false)] {
+                let mut state = State::default();
+                state.settings.relief = relief;
+                state.settings.erosion = erosion;
+                let shapes = shapes_of(state);
+                let row = height(&shapes, "Erosion:");
+                assert_eq!(row.is_some(), shown, "{relief:?}");
+                assert_eq!(height(&shapes, percentage).is_some(), shown, "{relief:?}");
+                if let (Some(row), Some(value)) = (row, height(&shapes, percentage)) {
+                    assert!((row - value).abs() < 4., "{percentage} is on another row");
+                }
             }
         }
     }

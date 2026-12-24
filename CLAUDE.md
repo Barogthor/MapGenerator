@@ -71,16 +71,18 @@ It should inspire itself with architecture coming from game engines to optimize 
 - `plates.rs` - Tectonic plates, their crust and movements
 - `boundaries.rs` - What happens where two plates meet: kind and intensity of every boundary cell
 - `tectonics.rs` - Relief of the plates: crust growing over iterations and epochs (push, wear, 70 km cap), then elevation
+- `erosion.rs` - Valleys carved by the water in the relief of the plates: ten passes over the area drained by each corner; the outline of land and water never changes
 - `water.rs` - Ocean, lakes and coasts, from the sea level
-- `rivers.rs` - Rivers flowing from the highlands to the ocean
+- `rivers.rs` - `Drainage`: way of the water down to the ocean, shared with the erosion; rivers flowing from the highlands
 - `biomes.rs` - Moisture spread from the fresh water, then biomes and their colors
 - `color.rs` - Color types and presets
 
 **Rendering System (main crate):**
 - `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points)
-- `mesh.rs` - Conversion of the graph into vertices (window-independent)
+- `mesh.rs` - Conversion of the graph into vertices (window-independent), gathered in a `MapMesh`
+- `relief.rs` - The `MapMesh` in relief (3D): one height per site and corner, light baked in the vertex colors, rivers and plate layers cut along the triangles of the ground
 - `view.rs` - Colors of the regions in each view (biomes, elevation or plates) and of the boundaries
-- `camera.rs` - Framing of the whole map at launch, zoom and movements
+- `camera.rs` - Framing of the whole map, zoom and movements: `MapCamera` from above (2D), `OrbitCamera` around the relief (3D)
 - Uses Glium for OpenGL abstraction with custom shaders in `/resources/shaders/`
 - `tick.rs` - Frame timing and render loop management
 
@@ -91,7 +93,7 @@ It should inspire itself with architecture coming from game engines to optimize 
 4. Build the graph of Voronoi regions and corners from the triangulation
 5. Split the regions into plates, choose the continental ones, then classify the boundaries
 6. Grow the crust over the epochs, each with its own movements (the last one is that of the graph), then compute the elevation from it, or from noise, distance and reshaping functions (`ReliefSource`)
-7. Split water into ocean and lakes, then trace the rivers
+7. Split water into ocean and lakes, erode the relief (plates only), then trace the rivers
 8. Spread moisture from lakes and rivers, then assign biomes from elevation and moisture
 9. Render in real-time with interactive camera controls
 
@@ -103,14 +105,14 @@ It should inspire itself with architecture coming from game engines to optimize 
 - **egui** - Immediate mode GUI for parameter controls
 
 ### Shader System
-Custom GLSL shaders handle three render passes:
+Custom GLSL shaders handle three render passes, shared by both displays (in 3D the ground is pushed back in depth, and what lies on it is painted over it in order):
 - `map.*` - Region filling with biome colors
 - `voronoi_wire.*` - Cell boundary wireframes  
 - `voronoi_site.*` - Seed point visualization
 
 ### State Management
 The `State` struct in `lib.rs` manages:
-- `MapSettings`: seed, size in cells per side, source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, number of plates, share of continent, iterations and epochs (plates only)
-- Displayed view, switched without generating the map again
+- `MapSettings`: seed, size in cells per side, source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, number of plates, share of continent, iterations, epochs and erosion (plates only)
+- Displayed view and display (2D or 3D), switched without generating the map again
 - UI state and camera parameters
 - Background color presets
