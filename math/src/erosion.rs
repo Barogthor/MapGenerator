@@ -24,13 +24,13 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
     /// The more passes, the better the valleys follow the water they gather.
     const PASSES: usize = 10;
 
-    if settings.erosion <= 0. || !graph.regions.iter().any(|r| r.ocean) {
+    if settings.erosion <= 0. || !graph.regions.iter().any(|r| r.in_map && r.ocean) {
         return;
     }
     let sea = to_height(settings.sea_level);
     let is_land = |elevation: f32| elevation >= settings.sea_level;
-    let mut heights: Vec<_> = heights.iter().map(|height| height - sea).collect();
-    // A light erosion hardly changes the map.
+    let mut heights: Vec<_> = heights.into_iter().map(|height| height - sea).collect();
+    // A light erosion hardly changes the map, except the mouths of the rivers.
     let rough = settings.erosion.min(1.);
     let noise = roughness_noise(settings.seed);
     for (c, height) in heights.iter_mut().enumerate() {
@@ -114,6 +114,7 @@ mod tests {
     use crate::graph::Region;
     use crate::map::{ReliefSource, MAP_SIZES};
     use crate::plates::tests::{check_all, generate, small};
+    use crate::water::assign_water;
 
     fn eroded(seed: u64, erosion: f32) -> MapSettings {
         MapSettings {
@@ -194,7 +195,10 @@ mod tests {
                     erosion,
                     ..*settings
                 };
-                let graph = generate(settings);
+                let mut graph = generate(settings);
+                assert!(flags(&graph) == flags(before), "{settings:?}: seas moved");
+                // Nor would the new elevations flood or dry any region.
+                assign_water(&mut graph, sea);
                 assert!(flags(&graph) == flags(before), "{settings:?}: seas moved");
                 for (old, new) in before.corners.iter().zip(&graph.corners) {
                     let case = format!("{settings:?}, {:?}", new.pos);
@@ -328,7 +332,10 @@ mod tests {
                     }
                     if after[c] < before[c] {
                         carved += 1;
-                        assert!(after[c] >= after[next].max(0.), "{case}: too deep");
+                        let base = after[next].max(0.);
+                        assert!(after[c] >= base, "{case}: too deep");
+                        // Down to what the next corner has become, not to what it was.
+                        assert!(strength < 1e6 || after[c] < base + 0.01, "{case}: too high");
                     }
                 }
                 assert!(carved > 300, "{strength}: {carved} corners");
