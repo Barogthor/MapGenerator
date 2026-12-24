@@ -47,7 +47,11 @@ pub(crate) fn assign_plates(graph: &mut MapGraph, settings: &MapSettings) {
     let sites = warp.apply_to_sites(graph);
     assign_nearest_plate(graph, &sites, &warp);
     keep_one_piece(graph);
-    assign_crust(graph, &crust_noise, settings.continent_share);
+    // Drawn last: the plates of a seed do not depend on it.
+    let mut shore_noise = noise(&mut rng, 3.5);
+    // Finer details would riddle the continents with holes.
+    shore_noise.set_fractal_octaves(2);
+    assign_crust(graph, &crust_noise, &shore_noise, settings.continent_share);
 }
 
 /// Fractal noise of its own seed, `frequency: f32` being relative to half the map.
@@ -228,9 +232,9 @@ fn piece_around(regions: &[Region], start: usize, seen: &mut [bool]) -> Vec<usiz
 
 /// Makes a `share: f32` of the cells of the map continental: those with the best
 /// score, away from the frame.
-fn assign_crust(graph: &mut MapGraph, noise: &FastNoise, share: f32) {
+fn assign_crust(graph: &mut MapGraph, noise: &FastNoise, shore_noise: &FastNoise, share: f32) {
     /// Leaning of the plates: a third is oceanic, a third mixed and a third continental.
-    const LEANINGS: [f32; 3] = [-1.3, 0.05, 0.38];
+    const LEANINGS: [f32; 3] = [-3., 0.05, 0.38];
     /// Weight of the distance to the center of the map.
     const EDGE_WEIGHT: f32 = 1.3;
 
@@ -238,6 +242,7 @@ fn assign_crust(graph: &mut MapGraph, noise: &FastNoise, share: f32) {
         let pos = region.site / MAP_HALF_EXTENT;
         noise.get_noise(pos.x, pos.y) + LEANINGS[region.plate % LEANINGS.len()]
             - EDGE_WEIGHT * remoteness(pos)
+            - shore_penalty(pos, shore_noise)
     };
     let away_from_frame = |region: &Region| {
         let mut corners = region.corners.iter().map(|&c| graph.corners[c].pos);
@@ -255,14 +260,34 @@ fn assign_crust(graph: &mut MapGraph, noise: &FastNoise, share: f32) {
 }
 
 /// How far from the center of the map a position in `[-1, 1]` is: 0 around it, 1
-/// by the frame. The curves are rounded squares: plain squares would make the
-/// coasts follow the frame.
+/// by the frame.
 fn remoteness(pos: Vec2) -> f32 {
     const START: f32 = 0.5;
     const END: f32 = 0.95;
-    let distance = (pos.x.abs().powi(3) + pos.y.abs().powi(3)).cbrt();
-    let ratio = ((distance - START) / (END - START)).clamp(0., 1.);
+    let ratio = ((rounded_distance(pos) - START) / (END - START)).clamp(0., 1.);
     ratio * ratio * (3. - 2. * ratio)
+}
+
+/// Penalty of a position in `[-1, 1]` too close to the frame, at an irregular
+/// distance: the continents would otherwise fill the map up to `OCEAN_MARGIN`, a
+/// straight line. Not a strict limit, for the largest shares need this room.
+fn shore_penalty(pos: Vec2, noise: &FastNoise) -> f32 {
+    /// Mean width of the strip, beyond `OCEAN_MARGIN`, in map units.
+    const WIDTH: f32 = 5.;
+    /// Change of this width along the frame, in map units per unit of noise.
+    const IRREGULARITY: f32 = 7.;
+    /// Penalty per map unit.
+    const SLOPE: f32 = 1.;
+
+    let shore = OCEAN_MARGIN + WIDTH + IRREGULARITY * noise.get_noise(pos.x, pos.y);
+    let distance_to_frame = MAP_HALF_EXTENT * (1. - rounded_distance(pos));
+    SLOPE * (shore - distance_to_frame).max(0.)
+}
+
+/// Distance to the center of a position in `[-1, 1]`, equal on rounded squares:
+/// plain squares would make the coasts follow the frame.
+fn rounded_distance(pos: Vec2) -> f32 {
+    (pos.x.abs().powi(3) + pos.y.abs().powi(3)).cbrt()
 }
 
 #[cfg(test)]
@@ -560,6 +585,89 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// Length of the longest coast running parallel to the frame, in map units: seen
+    /// from a side of the map, it stays as far from it, give or take half a unit.
+    fn longest_straight_coast(graph: &MapGraph) -> usize {
+        const SIDE: usize = 64;
+        /// Beyond, a straight coast owes nothing to the frame.
+        const MAX_DEPTH: f32 = 12.;
+
+        let land = graph.regions.iter().filter(|r| r.continental);
+        let land: Vec<_> = land.map(|r| r.site + Vec2::repeat(32.)).collect();
+        let swapped = land.iter().map(|p| Vec2::new(p.y, p.x)).collect();
+        let mut longest = 0;
+        for land in [land, swapped] {
+            for from_far_side in [false, true] {
+                // Distance from the side to the nearest land, for each unit along it.
+                let mut depths = [f32::MAX; SIDE];
+                for site in &land {
+                    let depth = if from_far_side { 64. - site.y } else { site.y };
+                    let nearest = &mut depths[site.x as usize];
+                    *nearest = nearest.min(depth);
+                }
+                for start in 0..SIDE {
+                    let (mut min, mut max) = (f32::MAX, f32::MIN);
+                    let straight = depths[start..].iter().take_while(|&&depth| {
+                        (min, max) = (min.min(depth), max.max(depth));
+                        max <= MAX_DEPTH && max - min <= 1.
+                    });
+                    longest = longest.max(straight.count());
+                }
+            }
+        }
+        longest
+    }
+
+    #[test]
+    fn coasts_do_not_follow_the_frame() {
+        let mut cases = vec![];
+        let largest = *CONTINENT_SHARES.end();
+        for (plate_count, continent_share) in [(4, 0.35), (12, 0.35), (24, 0.35), (12, largest)] {
+            cases.extend(
+                (1..=40)
+                    .chain([99, 101, 161, 4000])
+                    .map(|seed| MapSettings {
+                        plate_count,
+                        continent_share,
+                        ..small(seed)
+                    }),
+            );
+        }
+        let coasts = check_all(&cases, |_, graph| longest_straight_coast(graph));
+        // A quarter of the side of the map.
+        let straight = cases.iter().zip(&coasts).filter(|(_, &coast)| coast > 16);
+        let straight: Vec<_> = straight
+            .map(|(s, coast)| (s.seed, s.plate_count, s.continent_share, coast))
+            .collect();
+        assert!(
+            straight.is_empty(),
+            "(seed, plates, continent, length): {straight:?}"
+        );
+    }
+
+    #[test]
+    fn continents_are_not_riddled_with_holes() {
+        let cases: Vec<_> = (1..=40).map(small).collect();
+        let pieces = check_all(&cases, |_, graph| {
+            // Pieces of one crust, whatever the plates.
+            let mut regions = graph.regions.clone();
+            regions
+                .iter_mut()
+                .for_each(|r| r.plate = usize::from(r.continental));
+            let mut seen = vec![false; regions.len()];
+            let mut pieces = 0;
+            for start in 0..regions.len() {
+                if regions[start].in_map && !seen[start] {
+                    piece_around(&regions, start, &mut seen);
+                    pieces += 1;
+                }
+            }
+            pieces as f32
+        });
+        let mean = pieces.iter().sum::<f32>() / pieces.len() as f32;
+        assert!(mean < 9., "{mean} continents, islands, oceans and lakes");
     }
 
     #[test]
