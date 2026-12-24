@@ -18,8 +18,9 @@ const SEED_MASK: u64 = 0xE20D_ED00;
 
 /// Lowers the land of a `MapGraph` whose elevation and water are assigned, the more water
 /// flows there the lower. `heights: Vec<f32>` are those of its corners, in km, as given by
-/// `assign_tectonic_elevation`: unlike the elevations, they are not cut at the summits.
-/// Neither the bottom of the water nor the outline of the land changes.
+/// `assign_tectonic_elevation` then raised by the extinct volcanoes: unlike the elevations,
+/// they are not cut at the summits. Neither the bottom of the water nor the outline of the
+/// land changes.
 pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSettings) {
     /// The more passes, the better the valleys follow the water they gather.
     const PASSES: usize = 10;
