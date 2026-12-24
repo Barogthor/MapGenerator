@@ -91,6 +91,11 @@ const LAND_BIOMES: [[Biome; 6]; 4] = {
     ]
 };
 
+/// Shares of the land lying below each elevation zone but the lowest: the higher
+/// the zone, the smaller. They come from the elevation distribution and the
+/// thresholds of Amit Patel's mapgen2.
+const ELEVATION_ZONES: [f32; 3] = [0.49, 0.82, 0.94];
+
 /// Share of the moisture left after each step away from the fresh water.
 const MOISTURE_DECAY: f32 = 0.9;
 
@@ -156,9 +161,10 @@ pub fn assign_biomes(graph: &mut MapGraph) {
         } else if region.water {
             region.biome = Biome::Lake;
         } else if region.in_map {
-            // Quarter of the land by elevation, equal elevations staying together.
+            // Zone of the land by elevation rank, equal elevations staying together.
             let lower = elevations.partition_point(|&e| e < region.elevation);
-            let height = 4 * lower / elevations.len();
+            let rank = lower as f32 / elevations.len() as f32;
+            let height = ELEVATION_ZONES.iter().filter(|&&z| rank >= z).count();
             // Sixth of the moisture range: the ranks have already spread the land over it.
             let wetness = ((6. * region.moisture) as usize).min(5);
             region.biome = if region.coast && height == 0 {
@@ -495,18 +501,38 @@ mod tests {
         graph.regions.iter().map(|r| r.biome).collect()
     }
 
+    /// One elevation per zone, and the number of regions out of 100 lying in it.
+    const HEIGHTS: [f32; 4] = [0.9, 0.8, 0.7, 0.6];
+    const SHARES: [usize; 4] = [6, 12, 33, 49];
+
+    /// Biomes of the regions, on a land of 100 regions following `SHARES`. The
+    /// regions must include as many of each of the `HEIGHTS`.
+    fn biomes_among_100(mut regions: Vec<Region>) -> Vec<Biome> {
+        let count = regions.len();
+        for (elevation, share) in HEIGHTS.into_iter().zip(SHARES) {
+            let fillers = share - count / 4;
+            regions.extend((0..fillers).map(|_| land(elevation, 0., false)));
+        }
+        let mut biomes = biomes(regions);
+        biomes.truncate(count);
+        biomes
+    }
+
     #[test]
     fn biome_matrix() {
         // One region per cell of the matrix, in the order of the design.
         let mut regions = vec![];
-        for elevation in [0.9, 0.8, 0.7, 0.6] {
+        for elevation in HEIGHTS {
             for moisture in [5.5, 4.5, 3.5, 2.5, 1.5, 0.5] {
                 regions.push(land(elevation, moisture / 6., false));
             }
         }
-        assert_eq!(biomes(regions.clone()), DESIGN.concat());
+        assert_eq!(biomes_among_100(regions.clone()), DESIGN.concat());
 
-        // Neither the water nor the ghosts shift the quarters of the land.
+        // Neither the water nor the ghosts shift the zones of the land.
+        for (elevation, share) in HEIGHTS.into_iter().zip(SHARES) {
+            regions.extend((6..share).map(|_| land(elevation, 0., false)));
+        }
         for (elevation, flags) in [
             (0.1, (true, true, true)),
             (0.2, (true, true, false)),
@@ -521,21 +547,29 @@ mod tests {
         }
         let biomes = biomes(regions);
         assert_eq!(biomes[..24], DESIGN.concat());
-        assert_eq!(biomes[24..64], [[Ocean; 20], [Lake; 20]].concat());
+        assert_eq!(biomes[100..140], [[Ocean; 20], [Lake; 20]].concat());
     }
 
     #[test]
     fn biome_matrix_includes_the_ends_of_each_zone() {
-        // Four elevations: one per quarter. A sixth starts at its lower bound.
-        let row = |moisture| {
-            let heights = [0.9, 0.8, 0.7, 0.6];
-            biomes(heights.map(|e| land(e, moisture, false)).to_vec())
-        };
+        // A sixth starts at its lower bound.
+        let row = |moisture| biomes_among_100(HEIGHTS.map(|e| land(e, moisture, false)).to_vec());
         let column = |wetness: usize| DESIGN.map(|row| row[wetness]);
         assert_eq!(row(1.), column(0));
         assert_eq!(row(0.5), column(2));
         assert_eq!(row(0.4999), column(3));
         assert_eq!(row(0.), column(5));
+
+        // So does a height zone: the 95th of 100 regions is the first of the highest.
+        let slope = (0..100).map(|i| land(i as f32, 1., false)).collect();
+        let slope = biomes(slope);
+        for (i, below, above) in [
+            (49, TropicalRainForest, TemperateRainForest),
+            (82, TemperateRainForest, Taiga),
+            (94, Taiga, Snow),
+        ] {
+            assert_eq!(slope[i - 1..=i], [below, above], "region {i}");
+        }
 
         // A plateau is a single zone, the lowest when nothing lies below.
         let plateau = biomes(vec![land(0.7, 0., false); 8]);
@@ -544,10 +578,10 @@ mod tests {
 
     #[test]
     fn biome_matrix_leaves_the_low_coasts_to_the_beach() {
-        let coasts = [0.6, 0.7, 0.8, 0.9].map(|e| land(e, 1., true));
+        let coasts = HEIGHTS.map(|e| land(e, 1., true));
         assert_eq!(
-            biomes(coasts.to_vec()),
-            [Beach, TemperateRainForest, Taiga, Snow]
+            biomes_among_100(coasts.to_vec()),
+            [Snow, Taiga, TemperateRainForest, Beach]
         );
     }
 
@@ -564,10 +598,15 @@ mod tests {
                     Ocean
                 } else if region.water {
                     Lake
-                } else if region.coast && height < 0.25 {
+                } else if region.coast && height < 0.49 {
                     Beach
                 } else {
-                    let row = 3 - (4. * height) as usize;
+                    let row = match height {
+                        h if h < 0.49 => 3,
+                        h if h < 0.82 => 2,
+                        h if h < 0.94 => 1,
+                        _ => 0,
+                    };
                     let column = 5 - ((6. * region.moisture) as usize).min(5);
                     DESIGN[row][column]
                 };
