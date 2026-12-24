@@ -3,7 +3,7 @@ use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
 use math::boundaries::BoundaryKind;
 use math::color::PresetColors;
-use math::map::{DistanceFn, MapSettings, ReshapingFn, MAP_SIZES};
+use math::map::{DistanceFn, MapSettings, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use std::collections::HashMap;
 use view::{boundary_color, boundary_label, View};
@@ -109,6 +109,7 @@ impl Default for State {
             regenerate: false,
             settings: MapSettings {
                 size: 128,
+                relief: ReliefSource::Tectonic,
                 ..MapSettings::default()
             },
         }
@@ -126,30 +127,8 @@ fn parse_percentage(text: &str) -> Option<f64> {
     number.parse::<f64>().ok().map(|percent| percent / 100.)
 }
 
-fn show_widgets(ui: &mut Ui, state: &mut State) {
-    ui.add(label("Background"));
-    ui.color_edit_button_rgba_unmultiplied(&mut state.background_color);
-    ui.end_row();
-    ui.add(label("Show sites"));
-    ui.checkbox(&mut state.show_sites, "");
-    ui.end_row();
-    ui.add(label("Outlines"));
-    ui.checkbox(&mut state.show_outlines, "");
-    ui.end_row();
-    ui.add(label("View"));
-    ui.horizontal(|ui| {
-        for view in View::ALL {
-            ui.selectable_value(&mut state.view, view, format!("{view:?}"));
-        }
-    });
-    ui.end_row();
-    ui.add(label("Size"));
-    ui.horizontal(|ui| {
-        for size in MAP_SIZES {
-            ui.selectable_value(&mut state.settings.size, size, size.to_string());
-        }
-    });
-    ui.end_row();
+/// Settings only used by `ReliefSource::Noise`.
+fn show_noise_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Distance"));
     egui::ComboBox::from_id_salt("distancefn").show_ui(ui, |ui| {
         ui.selectable_value(
@@ -250,6 +229,42 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         );
     });
     ui.end_row();
+}
+
+fn show_widgets(ui: &mut Ui, state: &mut State) {
+    ui.add(label("Background"));
+    ui.color_edit_button_rgba_unmultiplied(&mut state.background_color);
+    ui.end_row();
+    ui.add(label("Show sites"));
+    ui.checkbox(&mut state.show_sites, "");
+    ui.end_row();
+    ui.add(label("Outlines"));
+    ui.checkbox(&mut state.show_outlines, "");
+    ui.end_row();
+    ui.add(label("View"));
+    ui.horizontal(|ui| {
+        for view in View::ALL {
+            ui.selectable_value(&mut state.view, view, format!("{view:?}"));
+        }
+    });
+    ui.end_row();
+    ui.add(label("Size"));
+    ui.horizontal(|ui| {
+        for size in MAP_SIZES {
+            ui.selectable_value(&mut state.settings.size, size, size.to_string());
+        }
+    });
+    ui.end_row();
+    ui.add(label("Relief"));
+    ui.horizontal(|ui| {
+        for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
+            ui.selectable_value(&mut state.settings.relief, relief, format!("{relief:?}"));
+        }
+    });
+    ui.end_row();
+    if state.settings.relief == ReliefSource::Noise {
+        show_noise_widgets(ui, state);
+    }
     ui.add(label("Sea level"));
     ui.add(egui::Slider::new(&mut state.settings.sea_level, 0.0..=1.0).step_by(0.01));
     ui.end_row();
@@ -326,10 +341,14 @@ mod tests {
 
     /// Shapes drawn by the real interface in a `View`.
     fn shapes(view: View) -> Vec<Shape> {
-        let mut state = State {
+        shapes_of(State {
             view,
             ..State::default()
-        };
+        })
+    }
+
+    /// Shapes drawn by the real interface in a given `State`.
+    fn shapes_of(mut state: State) -> Vec<Shape> {
         let context = Context::default();
         let mut shapes = vec![];
         // The first frame only measures the interface.
@@ -377,6 +396,26 @@ mod tests {
             for other in [&biomes, &elevation] {
                 assert!(height(other, "Generate").is_some());
                 assert_eq!(height(other, label), None);
+            }
+        }
+    }
+
+    #[test]
+    fn the_settings_of_the_noise_only_show_with_it() {
+        assert_eq!(State::default().settings.relief, ReliefSource::Tectonic);
+        for (relief, shown) in [(ReliefSource::Tectonic, false), (ReliefSource::Noise, true)] {
+            let mut state = State::default();
+            state.settings.relief = relief;
+            let shapes = shapes_of(state);
+            for label in ["Distance:", "Reshaping:"] {
+                assert_eq!(
+                    height(&shapes, label).is_some(),
+                    shown,
+                    "{relief:?}: {label}"
+                );
+            }
+            for label in ["Relief:", "Tectonic", "Noise", "Sea level:", "Plates:"] {
+                assert!(height(&shapes, label).is_some(), "{relief:?}: no {label}");
             }
         }
     }
