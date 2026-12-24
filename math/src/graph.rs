@@ -6,6 +6,7 @@ use spade::handles::{FaceHandle, InnerTag};
 use spade::Triangulation;
 
 use crate::biomes::Biome;
+use crate::boundaries::PlateBoundary;
 use crate::delaunay::{
     DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
 };
@@ -30,6 +31,9 @@ pub struct Region {
     /// `true` for the thick crust of the continents, `false` for that of the oceans.
     /// Carried by the cell: a plate may hold both.
     pub continental: bool,
+    /// What happens where it meets another plate. `None` for the cells away from the
+    /// boundaries, and for the ghosts.
+    pub boundary: Option<PlateBoundary>,
     /// Mean elevation of the corners.
     pub elevation: f32,
     /// `true` when most corners lie below the sea level: ocean or lake.
@@ -62,6 +66,15 @@ pub struct Corner {
     /// Elsewhere, 1 on fresh water and less with each step away from it. Always 0
     /// on a map without fresh water.
     pub moisture: f32,
+}
+
+/// A Voronoi edge between two regions of the map lying on different plates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlateEdge {
+    /// Ids of both regions: the first one is on the plate with the lowest id.
+    pub regions: [usize; 2],
+    /// Ids of the corners at both ends, counterclockwise around the first region.
+    pub corners: [usize; 2],
 }
 
 /// Regions, corners and plates, all addressed by their index.
@@ -110,6 +123,25 @@ impl MapGraph {
             corners: corners.collect(),
             plates: vec![],
         }
+    }
+
+    /// Every edge where two plates of the map meet, each one once: an iterator of `PlateEdge`.
+    pub fn plate_edges(&self) -> impl Iterator<Item = PlateEdge> + '_ {
+        let regions = self.regions.iter().enumerate().filter(|(_, r)| r.in_map);
+        regions.flat_map(move |(id, region)| {
+            let next = region.corners.iter().cycle().skip(1);
+            // The first edge is shared with the second neighbor, see `Region::corners`.
+            let neighbors = region.neighbors.iter().cycle().skip(1);
+            let edges = region.corners.iter().zip(next).zip(neighbors);
+            let edges = edges.map(move |((&from, &to), &neighbor)| PlateEdge {
+                regions: [id, neighbor],
+                corners: [from, to],
+            });
+            edges.filter(move |edge| {
+                let other = &self.regions[edge.regions[1]];
+                other.in_map && region.plate < other.plate
+            })
+        })
     }
 
     /// Returns `true` when one of the regions meeting at `corner: usize`

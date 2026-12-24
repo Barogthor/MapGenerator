@@ -1,10 +1,11 @@
-//! Generation of a map: sites, graph, plates, then elevation, water, rivers, biomes and colors.
+//! Generation of a map: sites, graph, plates and their boundaries, then elevation, water, rivers, biomes and colors.
 
 use std::f32::consts::FRAC_PI_2;
 
 use crate::spade::{InsertionError, Triangulation};
 use crate::{
     biomes::{assign_biomes, assign_moisture, Biome},
+    boundaries::assign_boundaries,
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
     graph::{MapGraph, Region},
@@ -126,6 +127,7 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     let mut graph = MapGraph::from_triangulation(&triangulation, &boundary);
 
     assign_plates(&mut graph, &settings);
+    assign_boundaries(&mut graph);
     assign_elevation(&mut graph, &settings);
     assign_water(&mut graph, settings.sea_level);
     assign_rivers(&mut graph, settings.seed, settings.river_count);

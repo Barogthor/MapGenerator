@@ -3,6 +3,7 @@ use nalgebra_glm::Vec2;
 pub use rand;
 pub use spade;
 pub mod biomes;
+pub mod boundaries;
 pub mod color;
 pub mod delaunay;
 pub mod graph;

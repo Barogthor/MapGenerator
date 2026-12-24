@@ -33,6 +33,16 @@ pub struct Plate {
     /// Angular velocity, counterclockwise: it adds this speed per unit away
     /// from the center.
     pub rotation: f32,
+    /// Density of its oceanic crust, in `[0, 1)`: where two oceans meet, the denser one sinks.
+    pub density: f32,
+}
+
+impl Plate {
+    /// Velocity of the plate at a `point: Vec2` of the map.
+    pub(crate) fn velocity_at(&self, point: Vec2) -> Vec2 {
+        let arm = point - self.center;
+        self.velocity + self.rotation * Vec2::new(-arm.y, arm.x)
+    }
 }
 
 /// Splits the regions into plates, then chooses which ones are continental.
@@ -52,6 +62,9 @@ pub(crate) fn assign_plates(graph: &mut MapGraph, settings: &MapSettings) {
     // Finer details would riddle the continents with holes.
     shore_noise.set_fractal_octaves(2);
     assign_crust(graph, &crust_noise, &shore_noise, settings.continent_share);
+    for plate in &mut graph.plates {
+        plate.density = rng.random();
+    }
 }
 
 /// Fractal noise of its own seed, `frequency: f32` being relative to half the map.
@@ -163,6 +176,7 @@ fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
             center,
             velocity: speed * Vec2::new(direction.cos(), direction.sin()),
             rotation: rng.random_range(-MAX_ROTATION..MAX_ROTATION),
+            ..Plate::default()
         });
     }
     plates
@@ -291,7 +305,7 @@ fn rounded_distance(pos: Vec2) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::map::{new_map, MAP_SIZES};
     use crate::Boundary;
@@ -300,13 +314,13 @@ mod tests {
     /// Distance to the frame of the map under which there is no continent.
     const MARGIN: f32 = 3.;
 
-    fn generate(settings: MapSettings) -> MapGraph {
+    pub(crate) fn generate(settings: MapSettings) -> MapGraph {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
         new_map(boundary, settings).graph().clone()
     }
 
     /// Default settings at size 64, where a map is quick to generate.
-    fn small(seed: u64) -> MapSettings {
+    pub(crate) fn small(seed: u64) -> MapSettings {
         MapSettings {
             seed,
             size: 64,
@@ -316,7 +330,7 @@ mod tests {
 
     /// Generates every map and applies `check` to it, on as many threads as the
     /// machine has. The results are in the order of `settings`.
-    fn check_all<T: Send>(
+    pub(crate) fn check_all<T: Send>(
         settings: &[MapSettings],
         check: impl Fn(&MapSettings, &MapGraph) -> T + Sync,
     ) -> Vec<T> {

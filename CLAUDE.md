@@ -69,6 +69,7 @@ It should inspire itself with architecture coming from game engines to optimize 
 - `delaunay.rs` - Wrapper around Spade library for Delaunay triangulation  
 - `graph.rs` - `MapGraph`: Voronoi regions, corners and their adjacency, built from the triangulation
 - `plates.rs` - Tectonic plates, their crust and movements (no effect on the relief yet)
+- `boundaries.rs` - What happens where two plates meet: kind and intensity of every boundary cell (no effect on the relief yet)
 - `water.rs` - Ocean, lakes and coasts, from the sea level
 - `rivers.rs` - Rivers flowing from the highlands to the ocean
 - `biomes.rs` - Moisture spread from the fresh water, then biomes and their colors
@@ -77,7 +78,7 @@ It should inspire itself with architecture coming from game engines to optimize 
 **Rendering System (main crate):**
 - `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points)
 - `mesh.rs` - Conversion of the graph into vertices (window-independent)
-- `view.rs` - Colors of the regions in each view: biomes, elevation or plates
+- `view.rs` - Colors of the regions in each view (biomes, elevation or plates) and of the boundaries
 - `camera.rs` - Framing of the whole map at launch, zoom and movements
 - Uses Glium for OpenGL abstraction with custom shaders in `/resources/shaders/`
 - `tick.rs` - Frame timing and render loop management
@@ -87,7 +88,7 @@ It should inspire itself with architecture coming from game engines to optimize 
 2. Apply Lloyd relaxation for better distribution
 3. Create Delaunay triangulation using Spade
 4. Build the graph of Voronoi regions and corners from the triangulation
-5. Split the regions into plates, then choose the continental ones
+5. Split the regions into plates, choose the continental ones, then classify the boundaries
 6. Compute the elevation from noise, distance and reshaping functions
 7. Split water into ocean and lakes, then trace the rivers
 8. Spread moisture from lakes and rivers, then assign biomes from elevation and moisture
