@@ -17,6 +17,9 @@ pub const PLATE_COUNTS: RangeInclusive<usize> = 4..=24;
 /// Shares of continent offered to the user, see `MapSettings::continent_share`.
 pub const CONTINENT_SHARES: RangeInclusive<f32> = 0.1..=0.6;
 
+/// Smallest and largest size of a plate, relative to their mean size.
+const PLATE_SIZES: RangeInclusive<f32> = 0.25..=2.5;
+
 /// Distance to the frame of the map, in map units, under which the crust is oceanic.
 const OCEAN_MARGIN: f32 = 3.;
 
@@ -43,10 +46,17 @@ pub(crate) fn assign_plates(graph: &mut MapGraph, settings: &MapSettings) {
     let warp = Warp::new(&mut rng);
     let crust_noise = noise(&mut rng, 1.3);
 
-    graph.plates = draw_balanced_plates(settings.plate_count, &warp, &mut rng);
     let sites = warp.apply_to_sites(graph);
-    assign_nearest_plate(graph, &sites, &warp);
-    keep_one_piece(graph);
+    loop {
+        graph.plates = draw_balanced_plates(settings.plate_count, &warp, &mut rng);
+        assign_nearest_plate(graph, &sites, &warp);
+        keep_one_piece(graph);
+        // Almost always true at once: the cells rarely cut a plate that the sampling
+        // grid leaves whole.
+        if sizes_within(graph, PLATE_SIZES) {
+            break;
+        }
+    }
     assign_crust(graph, &crust_noise, settings.continent_share);
 }
 
@@ -79,24 +89,29 @@ impl Warp {
     }
 }
 
-/// Draws plates until none is too small nor too large: from 25 % to 250 % of the
-/// mean size on the final map.
+/// Returns `true` when the size of every plate, relative to their mean on the map,
+/// lies in `range: RangeInclusive<f32>`.
+fn sizes_within(graph: &MapGraph, range: RangeInclusive<f32>) -> bool {
+    let mut sizes = vec![0.; graph.plates.len()];
+    for region in graph.regions.iter().filter(|region| region.in_map) {
+        sizes[region.plate] += 1.;
+    }
+    let mean = sizes.iter().sum::<f32>() / sizes.len() as f32;
+    sizes.iter().all(|size| range.contains(&(size / mean)))
+}
+
+/// Draws plates until none is too small nor too large on a sample of the map.
 fn draw_balanced_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
-    /// Slightly tighter than on the final map, whose cells differ from the sample.
-    const SIZES: RangeInclusive<f32> = 0.35..=2.3;
+    /// Tighter than `PLATE_SIZES`: the cells of the map differ from the sample.
+    const SAMPLE_SIZES: RangeInclusive<f32> = 0.35..=2.3;
 
     let mut sample = sampling_grid();
     let sites = warp.apply_to_sites(&sample);
-    let mean = sample.regions.len() as f32 / count as f32;
     loop {
         sample.plates = draw_plates(count, warp, rng);
         assign_nearest_plate(&mut sample, &sites, warp);
         keep_one_piece(&mut sample);
-        let mut sizes = vec![0.; count];
-        for region in &sample.regions {
-            sizes[region.plate] += 1.;
-        }
-        if sizes.iter().all(|size| SIZES.contains(&(size / mean))) {
+        if sizes_within(&sample, SAMPLE_SIZES) {
             return sample.plates;
         }
     }
@@ -383,6 +398,14 @@ mod tests {
                 }));
             }
         }
+        // An isthmus of these plates is cut on the map but not on the sampling grid,
+        // or the other way round.
+        cases.extend(
+            [(116, 15), (881, 24)].map(|(seed, plate_count)| MapSettings {
+                plate_count,
+                ..small(seed)
+            }),
+        );
         let largest = check_all(&cases, |settings, graph| {
             let mut sizes = vec![0.; settings.plate_count];
             let cells = graph.regions.iter().filter(|r| r.in_map);
