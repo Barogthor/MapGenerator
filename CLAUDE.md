@@ -78,9 +78,10 @@ It should inspire itself with architecture coming from game engines to optimize 
 
 **Rendering System (main crate):**
 - `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points)
-- `mesh.rs` - Conversion of the graph into vertices (window-independent)
+- `mesh.rs` - Conversion of the graph into vertices (window-independent), gathered in a `MapMesh`
+- `relief.rs` - The `MapMesh` in relief (3D): one height per site and corner, light baked in the vertex colors, rivers and plate layers cut along the triangles of the ground
 - `view.rs` - Colors of the regions in each view (biomes, elevation or plates) and of the boundaries
-- `camera.rs` - Framing of the whole map at launch, zoom and movements
+- `camera.rs` - Framing of the whole map, zoom and movements: `MapCamera` from above (2D), `OrbitCamera` around the relief (3D)
 - Uses Glium for OpenGL abstraction with custom shaders in `/resources/shaders/`
 - `tick.rs` - Frame timing and render loop management
 
@@ -103,7 +104,7 @@ It should inspire itself with architecture coming from game engines to optimize 
 - **egui** - Immediate mode GUI for parameter controls
 
 ### Shader System
-Custom GLSL shaders handle three render passes:
+Custom GLSL shaders handle three render passes, shared by both displays (in 3D the ground is pushed back in depth, and what lies on it is painted over it in order):
 - `map.*` - Region filling with biome colors
 - `voronoi_wire.*` - Cell boundary wireframes  
 - `voronoi_site.*` - Seed point visualization
@@ -111,6 +112,6 @@ Custom GLSL shaders handle three render passes:
 ### State Management
 The `State` struct in `lib.rs` manages:
 - `MapSettings`: seed, size in cells per side, source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, number of plates, share of continent, iterations and epochs (plates only)
-- Displayed view, switched without generating the map again
+- Displayed view and display (2D or 3D), switched without generating the map again
 - UI state and camera parameters
 - Background color presets
