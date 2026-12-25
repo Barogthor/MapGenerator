@@ -15,6 +15,7 @@ use crate::{
     tectonics::{assign_tectonic_elevation, to_height, EPOCHS, ITERATIONS},
     volcanoes::{assign_volcanoes, raise_volcanoes, HOTSPOT_COUNTS, VOLCANO_SHARES},
     water::assign_water,
+    wind::{WINDS, WIND_ANGLES},
     Boundary,
 };
 use bracket_noise::prelude::*;
@@ -78,6 +79,12 @@ pub struct MapSettings {
     /// in `HOTSPOT_COUNTS`; fewer when there is no room, and one more keeps the others. Only
     /// used by `ReliefSource::Tectonic`.
     pub hotspot_count: usize,
+    /// Share of the moisture brought by the rain of the prevailing wind, in `WINDS`; the
+    /// rest spreads from the lakes and the rivers. Null, there is no wind.
+    pub wind: f32,
+    /// Direction the wind blows towards, in `WIND_ANGLES`: degrees counterclockwise from
+    /// the east.
+    pub wind_angle: f32,
 }
 
 impl MapSettings {
@@ -104,6 +111,8 @@ impl Default for MapSettings {
             erosion: 0.,
             volcano_share: 0.,
             hotspot_count: 0,
+            wind: 0.,
+            wind_angle: 0.,
         }
     }
 }
@@ -172,6 +181,10 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         HOTSPOT_COUNTS.contains(&settings.hotspot_count),
         "the number of hotspots is out of range"
     );
+    debug_assert!(
+        WINDS.contains(&settings.wind) && WIND_ANGLES.contains(&settings.wind_angle),
+        "the wind is out of range"
+    );
     let cell_side = settings.cell_side();
     let points = generate_random_points(&settings);
     let triangulation = init_triangulation_points(points).unwrap();
@@ -192,7 +205,7 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         }
     }
     assign_rivers(&mut graph, settings.seed, settings.river_count);
-    assign_moisture(&mut graph, cell_side);
+    assign_moisture(&mut graph, &settings);
     assign_biomes(&mut graph);
     for region in &mut graph.regions {
         region.color = region_color(region, settings.sea_level).into();

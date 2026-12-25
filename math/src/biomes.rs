@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 use crate::color::RGB;
 use crate::graph::{MapGraph, Region};
+use crate::map::MapSettings;
+use crate::wind::rainfall;
 
 /// Kind of terrain of a region.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,16 +105,26 @@ const ELEVATION_ZONES: [f32; 3] = [0.49, 0.82, 0.94];
 const MOISTURE_DECAY: f32 = 0.9;
 
 /// Sets the `moisture` of every corner and region of a `MapGraph` whose water
-/// and rivers are assigned. With fresh water, the corners of the land are spread
-/// evenly over `[0, 1]`, so that any map has as much dry land as wet land.
-/// `cell_side: f32` is the side of a cell in map units.
-pub fn assign_moisture(graph: &mut MapGraph, cell_side: f32) {
-    let mut moisture = raw_moisture(graph, cell_side);
-    // Ranking a map without fresh water would make some of its land wet.
+/// and rivers are assigned, from its `MapSettings`. With fresh water or wind, the
+/// corners of the land are spread evenly over `[0, 1]`, so that any map has as much
+/// dry land as wet land.
+pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
+    let mut moisture = raw_moisture(graph, settings.cell_side());
+    let mut land: Vec<_> = (0..moisture.len())
+        .filter(|&c| graph.touches(c, is_land))
+        .collect();
+    if settings.wind > 0. {
+        let rain = rainfall(graph, settings.wind_angle, settings.sea_level);
+        let rain: Vec<_> = land.iter().map(|&c| corner_rain(graph, &rain, c)).collect();
+        let fresh: Vec<_> = land.iter().map(|&c| moisture[c]).collect();
+        // Rain and distance to the fresh water have no common scale: their ranks do.
+        let (rain, fresh) = (shares_below(&rain), shares_below(&fresh));
+        for (i, &c) in land.iter().enumerate() {
+            moisture[c] = settings.wind * rain[i] + (1. - settings.wind) * fresh[i];
+        }
+    }
+    // Ranking a map without any moisture would make some of its land wet.
     if moisture.iter().any(|&m| m > 0.) {
-        let mut land: Vec<_> = (0..moisture.len())
-            .filter(|&c| graph.touches(c, is_land))
-            .collect();
         // The sort is stable: equally wet corners stay ordered by id.
         land.sort_by(|&a, &b| moisture[a].total_cmp(&moisture[b]));
         let last = land.len().saturating_sub(1).max(1) as f32;
@@ -127,6 +139,23 @@ pub fn assign_moisture(graph: &mut MapGraph, cell_side: f32) {
     for (corner, moisture) in graph.corners.iter_mut().zip(moisture) {
         corner.moisture = moisture;
     }
+}
+
+/// Rain on a corner of the land: the mean of the `rain: &[f32]` of the land around it.
+fn corner_rain(graph: &MapGraph, rain: &[f32], corner: usize) -> f32 {
+    let touched = graph.corners[corner].touches.iter();
+    let land: Vec<_> = touched.filter(|&&r| is_land(&graph.regions[r])).collect();
+    land.iter().map(|&&r| rain[r]).sum::<f32>() / land.len() as f32
+}
+
+/// Share of the other values lying below each one, in `[0, 1]`: equal values get the
+/// same share, null when they are all equal.
+fn shares_below(values: &[f32]) -> Vec<f32> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let last = values.len().saturating_sub(1).max(1) as f32;
+    let share = |value: &f32| sorted.partition_point(|v| v < value) as f32 / last;
+    values.iter().map(share).collect()
 }
 
 /// Moisture of every corner before its redistribution: 1 on lakes and rivers,
@@ -216,7 +245,8 @@ fn cover_volcanoes(graph: &mut MapGraph) {
     }
 }
 
-fn is_land(region: &Region) -> bool {
+/// Tells whether a `Region` is land of the map, as a `bool`.
+pub(crate) fn is_land(region: &Region) -> bool {
     region.in_map && !region.water
 }
 
@@ -466,7 +496,7 @@ mod tests {
         let mut graph = row(&[OCEAN, LAND, LAND, LAND]);
         graph.corners[2].moisture = 0.7;
         graph.regions[LAND].moisture = 0.7;
-        assign_moisture(&mut graph, 1.);
+        assign_moisture(&mut graph, &MapSettings::default());
         assert_eq!(moistures(&graph), [0.; 4]);
         assert_eq!(graph.regions[LAND].moisture, 0.);
 
@@ -499,7 +529,7 @@ mod tests {
         // Corners 1 and 3 are as wet: the lowest id comes first.
         let mut graph = row(&[LAND, LAND, LAND, LAND, OCEAN]);
         graph.corners[2].river_flow = 1;
-        assign_moisture(&mut graph, 1.);
+        assign_moisture(&mut graph, &MapSettings::default());
         // The salt water keeps its raw moisture, two steps away from the river.
         let expected = [0., 1. / 3., 1., 2. / 3., 0.81];
         assert_close(&moistures(&graph), &expected, "ranks");
@@ -534,7 +564,7 @@ mod tests {
     #[test]
     fn a_single_land_corner_has_a_finite_moisture() {
         let mut graph = row(&[LAKE, LAND, OCEAN]);
-        assign_moisture(&mut graph, 1.);
+        assign_moisture(&mut graph, &MapSettings::default());
         assert_eq!(graph.corners[1].moisture, 0.);
         assert_eq!(graph.regions[LAND].moisture, 0.);
         assert_eq!(graph.regions[LAKE].moisture, 1.);
@@ -551,13 +581,13 @@ mod tests {
         assert!(cells.all(|r| r.biome == Ocean));
 
         let mut empty = MapGraph::default();
-        assign_moisture(&mut empty, 1.);
+        assign_moisture(&mut empty, &MapSettings::default());
         assign_biomes(&mut empty);
         assert_eq!(empty, MapGraph::default());
 
         // The land of the ghosts is not on the map.
         let mut graph = row(&[LAKE, GHOST]);
-        assign_moisture(&mut graph, 1.);
+        assign_moisture(&mut graph, &MapSettings::default());
         assign_biomes(&mut graph);
         assert_eq!(graph.regions[LAKE].biome, Lake);
     }
@@ -578,7 +608,7 @@ mod tests {
             for region in &mut graph.regions {
                 region.elevation = 1. - region.elevation;
             }
-            assign_moisture(&mut graph, 1.);
+            assign_moisture(&mut graph, &MapSettings::default());
             assert_eq!(moistures(&graph), before, "seed {seed}");
         }
     }
@@ -763,5 +793,143 @@ mod tests {
             assert!(shades.is_sorted(), "seed {seed}");
             assert!(shades[shades.len() - 1] - shades[0] > 0.2, "seed {seed}");
         }
+    }
+
+    fn windy(seed: u64, wind: f32, wind_angle: f32) -> MapSettings {
+        MapSettings {
+            wind,
+            wind_angle,
+            ..seeded(seed)
+        }
+    }
+
+    #[test]
+    fn shares_below_give_equal_values_the_same_share() {
+        assert_eq!(
+            shares_below(&[3., 1., 3., 2., 7.]),
+            [0.5, 0., 0.5, 0.25, 1.]
+        );
+        assert_eq!(shares_below(&[4., 4., 4.]), [0.; 3]);
+        assert_eq!(shares_below(&[4.]), [0.]);
+        assert!(shares_below(&[]).is_empty());
+    }
+
+    #[test]
+    fn no_wind_is_the_default_and_leaves_the_moisture_to_the_fresh_water() {
+        assert_eq!(MapSettings::default().wind, 0.);
+        for seed in SEEDS {
+            let [calm, turned, windy] = [
+                windy(seed, 0., 0.),
+                windy(seed, 0., 135.),
+                windy(seed, 0.01, 0.),
+            ]
+            .map(graph);
+            assert!(calm == turned, "seed {seed}: the angle counts without wind");
+            assert_ne!(moistures(&calm), moistures(&windy), "seed {seed}");
+        }
+    }
+
+    /// Mean moisture of the land of a map whose ground rises along the wind, then of the
+    /// land whose ground falls, the steepest fifth of each.
+    fn moisture_by_slope(graph: &MapGraph, wind_angle: f32) -> [f32; 2] {
+        let (sin, cos) = wind_angle.to_radians().sin_cos();
+        let wind = Vec2::new(cos, sin);
+        let mut slopes = vec![];
+        for region in land_regions(graph) {
+            let upwind = region.neighbors.iter().map(|&n| &graph.regions[n]);
+            let upwind = upwind.filter(|n| (region.site - n.site).dot(&wind) > 0.);
+            let (count, sum) = upwind.fold((0, 0.), |(count, sum), n| {
+                (count + 1, sum + if n.water { 0.5 } else { n.elevation })
+            });
+            if count > 0 {
+                slopes.push((region.elevation - sum / count as f32, region.moisture));
+            }
+        }
+        slopes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let fifth = slopes.len() / 5;
+        assert!(fifth > 20, "only {} slopes", slopes.len());
+        let mean = |slopes: &[(f32, f32)]| slopes.iter().map(|s| s.1).sum::<f32>() / fifth as f32;
+        [
+            mean(&slopes[slopes.len() - fifth..]),
+            mean(&slopes[..fifth]),
+        ]
+    }
+
+    #[test]
+    fn the_wind_wets_the_slopes_it_climbs_and_dries_those_behind() {
+        for seed in SEEDS {
+            for wind_angle in [0., 90., 180., 225.] {
+                let settings = windy(seed, 1., wind_angle);
+                let [windward, leeward] = moisture_by_slope(&graph(settings), wind_angle);
+                assert!(
+                    windward > leeward + 0.2,
+                    "seed {seed}, wind to {wind_angle}: {windward} up, {leeward} down"
+                );
+                // Without wind, the slopes facing it are not that much wetter.
+                let [up, down] = moisture_by_slope(&graph(seeded(seed)), wind_angle);
+                assert!(
+                    windward - leeward > up - down + 0.2,
+                    "seed {seed}, no wind to {wind_angle}: {up} up, {down} down"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_wind_wets_the_plates_too() {
+        for seed in 1..=3 {
+            let settings = MapSettings {
+                relief: crate::map::ReliefSource::Tectonic,
+                ..windy(seed, 1., 0.)
+            };
+            let [windward, leeward] = moisture_by_slope(&graph(settings), 0.);
+            assert!(
+                windward > leeward + 0.2,
+                "seed {seed}: {windward}, {leeward}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wind_keeps_the_ranks_uniform_and_follows_its_share() {
+        for seed in SEEDS {
+            let [calm, mild, strong] = [0., 0.5, 1.].map(|wind| graph(windy(seed, wind, 45.)));
+            for graph in [&mild, &strong] {
+                let mut actual: Vec<_> = land_corners(graph)
+                    .iter()
+                    .map(|&c| graph.corners[c].moisture)
+                    .collect();
+                actual.sort_by(f32::total_cmp);
+                let last = (actual.len() - 1) as f32;
+                let expected: Vec<_> = (0..actual.len()).map(|rank| rank as f32 / last).collect();
+                assert_close(&actual, &expected, &format!("seed {seed}"));
+            }
+            // A mild wind leaves the land closer to its moisture without wind.
+            let gap = |windy: &MapGraph| {
+                let gaps = calm.regions.iter().zip(&windy.regions);
+                gaps.map(|(a, b)| (a.moisture - b.moisture).abs())
+                    .sum::<f32>()
+            };
+            assert!(gap(&mild) < gap(&strong), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn the_wind_brings_moisture_without_fresh_water() {
+        let mut checked = 0;
+        for seed in SEEDS {
+            let graph = self::graph(MapSettings {
+                river_count: 0,
+                ..windy(seed, 0.3, 0.)
+            });
+            if graph.regions.iter().any(is_lake) {
+                continue;
+            }
+            checked += 1;
+            let land = land_regions(&graph);
+            let wet = land.iter().filter(|r| r.moisture > 0.5).count();
+            assert!(wet > land.len() / 4, "seed {seed}: {wet} wet regions");
+        }
+        assert!(checked > 5, "only {checked} maps without fresh water");
     }
 }
