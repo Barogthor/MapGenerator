@@ -1,0 +1,89 @@
+//! Measures the generation of a map and what its display costs, in a hidden window:
+//! `cargo run --release --example measure -- 512`.
+
+use std::time::Instant;
+
+use glium::backend::glutin::SimpleWindowBuilder;
+use glium::uniforms::AsUniformValue;
+use glium::winit::event_loop::EventLoop;
+use glium::winit::window::Window;
+use glium::Surface;
+
+use math::glm::Vec2;
+use math::map::new_map;
+use math::Boundary;
+use MapGenerator::mesh::MapMesh;
+use MapGenerator::pipeline::{RegionPipeline, SitePipeline, WirePipeline};
+use MapGenerator::relief::relief_mesh;
+use MapGenerator::view::View;
+use MapGenerator::{draw_params, State, UniformStorage, VertexColor};
+
+fn main() {
+    let size = std::env::args().nth(1).map_or(512, |s| s.parse().unwrap());
+    let mut settings = State::default().settings;
+    settings.size = size;
+    let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
+
+    let start = Instant::now();
+    let map = new_map(boundary, settings);
+    println!("size {size}: generated in {:.0?}", start.elapsed());
+
+    let event_loop = EventLoop::builder().build().unwrap();
+    #[allow(deprecated)]
+    let (_window, display) = SimpleWindowBuilder::new()
+        .set_window_builder(Window::default_attributes().with_visible(false))
+        .build(&event_loop);
+    let mut ground = RegionPipeline::new(vec![], &display);
+    let mut layers = RegionPipeline::new(vec![], &display);
+    let mut sites = SitePipeline::new(vec![], &display);
+    let mut outlines = WirePipeline::new(vec![], &display);
+
+    let identity = [[1f32, 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
+    let scale = [[1f32 / 32., 0., 0., 0.], [0., 1. / 32., 0., 0.], [0., 0., 0.01, 0.], [0., 0., 0., 1.]];
+    let mut uniforms = UniformStorage::default();
+    uniforms.add("vp", scale.as_uniform_value());
+    uniforms.add("model", identity.as_uniform_value());
+
+    let bytes = std::mem::size_of::<VertexColor>();
+    for in_relief in [false, true] {
+        for view in View::ALL {
+            let start = Instant::now();
+            let mesh = if in_relief {
+                relief_mesh(&map, view)
+            } else {
+                MapMesh::flat(&map, view)
+            };
+            let built = start.elapsed();
+            let counts = [&mesh.ground, &mesh.layers, &mesh.sites, &mesh.outlines].map(Vec::len);
+            let start = Instant::now();
+            ground.update_vertexes(&display, mesh.ground);
+            layers.update_vertexes(&display, mesh.layers);
+            sites.update_vertexes(&display, mesh.sites);
+            outlines.update_vertexes(&display, mesh.outlines);
+            display.finish();
+            let uploaded = start.elapsed();
+            let mut frames = vec![];
+            for _ in 0..20 {
+                let start = Instant::now();
+                let mut frame = display.draw();
+                frame.clear_color_and_depth((0., 0., 0., 1.), 1.);
+                let params = draw_params();
+                ground.draw(&mut frame, &uniforms, &params).unwrap();
+                layers.draw(&mut frame, &uniforms, &params).unwrap();
+                outlines.draw(&mut frame, &uniforms, &params).unwrap();
+                display.finish();
+                frames.push(start.elapsed());
+                frame.finish().unwrap();
+            }
+            frames.sort();
+            let total: usize = counts.iter().sum();
+            println!(
+                "{} {view:?}: mesh {built:.0?}, upload {uploaded:.0?}, frame {:.1?}; vertices: ground {}, layers {}, sites {}, outlines {} ({} MB)",
+                if in_relief { "3D" } else { "2D" },
+                frames[frames.len() / 2],
+                counts[0], counts[1], counts[2], counts[3],
+                total * bytes / 1_000_000,
+            );
+        }
+    }
+}
