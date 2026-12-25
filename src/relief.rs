@@ -149,7 +149,8 @@ impl<'a> Relief<'a> {
     fn ground(&self, color: impl Fn(&Region) -> [f32; 3]) -> IndexedMesh {
         let land = |region: &Region| region.in_map && !region.water;
         // Normal of the land at each site and corner: the larger a triangle, the more it
-        // counts. Those of straight edges: the irregular ones would crease the ground.
+        // counts. Taken from the triangles along straight edges, as those along the
+        // irregular ones would crease the ground.
         let mut site_normals = vec![Vec3::zeros(); self.sites.len()];
         let mut corner_normals = vec![Vec3::zeros(); self.corners.len()];
         for (id, region) in self.graph.regions.iter().enumerate() {
@@ -226,38 +227,49 @@ impl<'a> Relief<'a> {
         });
         let radius = radii.fold(f32::EPSILON, f32::max);
         let square = |value: f32| (value / radius).floor() as i32;
-        let mut squares: HashMap<[i32; 2], Vec<usize>> = HashMap::new();
+        // With the lowest and highest coordinates of each region.
+        let mut squares: HashMap<[i32; 2], Vec<(usize, [Vec2; 2])>> = HashMap::new();
         for (id, region) in self.graph.regions.iter().enumerate() {
             if region.in_map {
                 let key = [square(region.site.x), square(region.site.y)];
-                squares.entry(key).or_default().push(id);
+                let outline = self.outline(id).iter().map(|point| point.xy());
+                let bounds = outline.fold([region.site; 2], |[low, high], point| {
+                    [low.inf(&point), high.sup(&point)]
+                });
+                squares.entry(key).or_default().push((id, bounds));
             }
         }
 
         let mut vertices = vec![];
+        // Kept from one piece to the next: there are too many to allocate each.
+        let (mut piece, mut spare) = (vec![], vec![]);
         for triangle in layer.as_chunks::<3>().0 {
             let points = triangle.map(|vertex| Vec3::from(vertex.position).xy());
             let low = points[0].inf(&points[1]).inf(&points[2]);
             let high = points[0].sup(&points[1]).sup(&points[2]);
             let reach = |axis: usize| square(low[axis] - radius)..=square(high[axis] + radius);
             let keys = reach(0).flat_map(|x| reach(1).map(move |y| [x, y]));
-            for &region in keys.filter_map(|key| squares.get(&key)).flatten() {
+            // Much faster than finding that nothing is left of the triangle.
+            let apart = |[least, most]: [Vec2; 2]| {
+                (0..2).any(|axis| most[axis] < low[axis] || least[axis] > high[axis])
+            };
+            for &(region, bounds) in keys.filter_map(|key| squares.get(&key)).flatten() {
+                if apart(bounds) {
+                    continue;
+                }
                 for ground in self.triangles(region) {
                     let [a, b, c] = ground.map(|p| p.xy());
-                    let apart = |axis: usize| {
-                        a[axis].max(b[axis]).max(c[axis]) < low[axis]
-                            || a[axis].min(b[axis]).min(c[axis]) > high[axis]
-                    };
-                    // Much faster than finding that nothing is left.
-                    if apart(0) || apart(1) {
+                    let [least, most] = [a.inf(&b).inf(&c), a.sup(&b).sup(&c)];
+                    if apart([least, most]) {
                         continue;
                     }
-                    let mut piece = clip(&points, [a, b, c]);
+                    piece.clear();
+                    piece.extend(points);
+                    clip(&mut piece, &mut spare, [a, b, c]);
                     // The rounding takes a piece out of the thinnest triangles, those of a
                     // wall between two close corners. The straight edges of the largest
                     // maps keep the exact mesh they had.
                     if self.segments > 1 {
-                        let (least, most) = (a.inf(&b).inf(&c), a.sup(&b).sup(&c));
                         for point in &mut piece {
                             *point = point.sup(&least).inf(&most);
                         }
@@ -298,32 +310,32 @@ fn direction(normal: Vec3) -> Vec3 {
     normal.try_normalize(f32::EPSILON).unwrap_or_default()
 }
 
-/// Part of a convex `shape: &[Vec2]` inside a counterclockwise triangle, as the points
-/// of a convex shape: a `Vec<Vec2>`, with fewer than 3 points when they do not overlap.
-fn clip(shape: &[Vec2], triangle: [Vec2; 3]) -> Vec<Vec2> {
-    let mut shape = shape.to_vec();
+/// Cuts a convex `shape: &mut Vec<Vec2>` to its part inside a counterclockwise triangle, as
+/// the points of a convex shape: none when they do not overlap. The content of
+/// `spare: &mut Vec<Vec2>` is lost.
+fn clip(shape: &mut Vec<Vec2>, spare: &mut Vec<Vec2>, triangle: [Vec2; 3]) {
     for i in 0..3 {
         let from = triangle[i];
         let along = triangle[(i + 1) % 3] - from;
         // Positive on the inner side of the edge.
         let side = |point: Vec2| along.perp(&(point - from));
-        let mut kept = vec![];
+        spare.clear();
         for (j, &point) in shape.iter().enumerate() {
             let next = shape[(j + 1) % shape.len()];
             let (here, there) = (side(point), side(next));
             if here >= 0. {
-                kept.push(point);
+                spare.push(point);
             }
             if here * there < 0. {
-                kept.push(point + (next - point) * (here / (here - there)));
+                spare.push(point + (next - point) * (here / (here - there)));
             }
         }
-        shape = kept;
+        std::mem::swap(shape, spare);
         if shape.len() < 3 {
-            return vec![];
+            shape.clear();
+            return;
         }
     }
-    shape
 }
 
 /// Height of a triangle of the ground at a point inside it, as a `f32`.

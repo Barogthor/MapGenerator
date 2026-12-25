@@ -70,7 +70,8 @@ impl<'a> EdgeLines<'a> {
 
     /// Points of the line of an edge between its two corners, from the first one to the
     /// second one: `segments - 1` of them.
-    // Inlined without `break_line`: the straight edges of the largest maps cost little more.
+    // Always inlined, and `break_line` never: the straight edges of the largest maps, which
+    // do not need it, then cost almost nothing.
     #[inline(always)]
     pub fn between(&self, ends: [usize; 2]) -> impl Iterator<Item = Vec2> + Clone {
         let mut points = [Vec2::zeros(); MAX_SEGMENTS - 1];
@@ -289,6 +290,7 @@ pub(crate) mod tests {
                 seed: edges.seed + 1,
                 ..edges
             };
+            assert_eq!(edges.seed, map.settings().seed, "not the seed of the map");
             let (mut count, mut changed) = (0, 0);
             for [from, to] in all_edges(graph) {
                 let there = line(&edges, [from, to]);
