@@ -1319,7 +1319,16 @@ mod tests {
                 }
             }
         }
-        println!("{name}: {other} of {count} strips");
+        // As wide as along straight edges, over the length of both sides.
+        let drawn = strips
+            .chunks(3)
+            .map(|t| area(&[0, 1, 2].map(|i| position(&t[i]))));
+        let lengths = graph.plate_edges().map(|edge| {
+            let [from, to] = edge.corners.map(|corner| graph.corners[corner].pos);
+            2. * (to - from).norm()
+        });
+        let width = drawn.sum::<f32>() / lengths.sum::<f32>();
+        assert!((0.3..0.8).contains(&width), "{name}: {width} wide");
         assert!(count > 1000, "{name}: {count} strips");
         assert!(
             other as f32 <= 0.02 * count as f32,
