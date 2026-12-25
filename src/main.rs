@@ -23,8 +23,8 @@ use MapGenerator::tick::{
 };
 use MapGenerator::view::View;
 use MapGenerator::{
-    draw_params, relief_ground_params, relief_layer_params, show_compass, show_window,
-    InterfaceFocus, State, UniformStorage,
+    draw_params, outlines_fit, relief_ground_params, relief_layer_params, show_compass,
+    show_window, InterfaceFocus, State, UniformStorage,
 };
 
 const WIDTH: f32 = 1920f32;
@@ -234,7 +234,14 @@ impl App {
             let sites = &context.site_pipeline;
             sites.draw(frame, uniforms, params).unwrap();
         }
-        if context.ui_state.show_outlines {
+        // Smaller than a few pixels, the cells would disappear under their outlines.
+        let height = frame.get_dimensions().1 as f32;
+        let pixels_per_unit = match context.drawn.1 {
+            true => context.orbit.pixels_per_unit(height),
+            false => context.camera.pixels_per_unit(height),
+        };
+        if context.ui_state.show_outlines && outlines_fit(context.map.cell_side(), pixels_per_unit)
+        {
             let outlines = &context.wire_pipeline;
             outlines.draw(frame, uniforms, params).unwrap();
         }

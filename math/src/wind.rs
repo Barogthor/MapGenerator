@@ -5,7 +5,6 @@ use std::ops::RangeInclusive;
 
 use nalgebra_glm::Vec2;
 
-use crate::biomes::is_land;
 use crate::graph::MapGraph;
 
 /// Shares of the moisture offered to the user, see `MapSettings::wind`.
@@ -31,9 +30,12 @@ pub(crate) fn rainfall(graph: &MapGraph, angle: f32, sea_level: f32) -> Vec<f32>
     let (sin, cos) = angle.to_radians().sin_cos();
     let wind = Vec2::new(cos, sin);
     let regions = &graph.regions;
-    let height = |r: usize| match regions[r].in_map {
-        true => regions[r].elevation.max(sea_level),
-        false => sea_level,
+    let height = |r: usize| {
+        if regions[r].in_map {
+            regions[r].elevation.max(sea_level)
+        } else {
+            sea_level
+        }
     };
     // Upwind first: the air of a region comes from those already crossed.
     let mut order: Vec<_> = (0..regions.len()).collect();
@@ -66,7 +68,7 @@ pub(crate) fn rainfall(graph: &MapGraph, angle: f32, sea_level: f32) -> Vec<f32>
         }
         let (air_in, height_in, distance) =
             (air_in / weights, height_in / weights, distance / weights);
-        if is_land(&regions[r]) {
+        if regions[r].is_land() {
             let climb = (height(r) - height_in).max(0.);
             let left = (-RAIN * distance - LIFT * climb).exp();
             rain[r] = air_in * (1. - left) / distance;

@@ -49,9 +49,14 @@ impl MapMesh {
             ground: region_triangles(graph, |region| view.color(region, map.settings())),
             layers: view_layers(map, view),
             sites: region_sites(graph),
-            outlines: [map_frame(map.get_boundary()), region_outlines(graph)].concat(),
+            outlines: map_outlines(map),
         }
     }
+}
+
+/// Outlines of a `Map` seen from above, as a `Vec<VertexColor>`: its frame, then its cells.
+pub fn map_outlines(map: &Map) -> Vec<VertexColor> {
+    [map_frame(map.get_boundary()), region_outlines(map.graph())].concat()
 }
 
 /// Triangles of what runs over the regions in a `View`, as a `Vec<VertexColor>`:

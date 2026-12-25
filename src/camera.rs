@@ -73,6 +73,12 @@ impl MapCamera {
         self.system.pos.y = centered.y;
     }
 
+    /// Returns the length on the screen of a map unit, as a `f32` in the unit of the
+    /// `screen_height: f32`.
+    pub fn pixels_per_unit(&self, screen_height: f32) -> f32 {
+        MAP_SCALE * screen_height / (2. * self.projection.top)
+    }
+
     /// Where the camera stands when the middle of the free area shows the center of
     /// the map, as a `Vec2`.
     fn centered(&self) -> Vec2 {
@@ -231,6 +237,12 @@ impl OrbitCamera {
         self.target = self.target.map(|x| x.clamp(-bound, bound));
     }
 
+    /// Returns the length on the screen of a map unit lying across the gaze at the target,
+    /// as a `f32` in the unit of the `screen_height: f32`.
+    pub fn pixels_per_unit(&self, screen_height: f32) -> f32 {
+        screen_height / (2. * self.distance * (self.projection.fov / 2.).tan())
+    }
+
     /// Returns the angle of the horizontal gaze, as a `f32` in radians clockwise from the
     /// north.
     pub fn heading(&self) -> f32 {
@@ -376,6 +388,8 @@ mod tests {
                     (width / height - 1.).abs() < 1e-3,
                     "{case}: {width}, {height}"
                 );
+                let unit = camera.pixels_per_unit(screen.height());
+                assert!((width / 2. - unit).abs() < 1e-2, "{case}: {width}, {unit}");
                 assert!(free.contains_rect(drawn), "{case}: {drawn:?} in {free:?}");
                 // It is not lost in the middle of the screen either.
                 let filled = (drawn.width() / free.width()).max(drawn.height() / free.height());
@@ -543,8 +557,24 @@ mod tests {
                     (width / height - 1.).abs() < 1e-2,
                     "{case}: {width}, {height}"
                 );
+                let unit = camera.pixels_per_unit(screen.height());
+                assert!(
+                    (width / 2. / unit - 1.).abs() < 1e-2,
+                    "{case}: {width}, {unit}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn the_heading_follows_the_turns() {
+        let (mut camera, ..) = orbit(WINDOWS[0]);
+        assert_eq!(camera.heading(), 0.);
+        camera.turn(Vec2::new(0.5, 0.));
+        assert!((camera.heading() - 0.5).abs() < 1e-6);
+        // Back past the north: the heading stays within a turn.
+        camera.turn(Vec2::new(-1., 0.));
+        assert!((camera.heading() - (TAU - 0.5)).abs() < 1e-5);
     }
 
     #[test]

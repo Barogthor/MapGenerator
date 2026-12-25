@@ -49,6 +49,14 @@ pub struct Region {
     pub color: [f32; 3],
 }
 
+impl Region {
+    /// Tells whether the region is land of the map, as a `bool`: neither a ghost nor
+    /// under water.
+    pub fn is_land(&self) -> bool {
+        self.in_map && !self.water
+    }
+}
+
 /// A Voronoi vertex, where three regions meet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Corner {
@@ -65,7 +73,7 @@ pub struct Corner {
     pub river_flow: u32,
     /// For a corner of the land, its rank from the driest (0) to the wettest (1).
     /// Elsewhere, 1 on fresh water and less with each step away from it. Always 0
-    /// on a map without fresh water.
+    /// on a map without fresh water or wind.
     pub moisture: f32,
 }
 

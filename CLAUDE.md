@@ -114,7 +114,8 @@ Custom GLSL shaders handle three render passes, shared by both displays (in 3D t
 
 ### State Management
 The `State` struct in `lib.rs` manages:
-- `MapSettings`: seed, size in cells per side, source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, share and direction of the wind, number of plates, share of continent, iterations, epochs, erosion, share of volcanoes and number of hotspots (plates only)
+- `MapSettings`: seed, size in cells per side (64 to 512; the tests stop at 192), source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, share and direction of the wind, number of plates, share of continent, iterations, epochs, erosion, share of volcanoes and number of hotspots (plates only)
 - Displayed view and display (2D or 3D), switched without generating the map again
-- UI state and camera parameters
+- UI state and camera parameters; a compass over the map, turning with the 3D camera, with the arrow of the wind
+- Outlines of the cells hidden while the cells are smaller than a few pixels
 - Background color presets

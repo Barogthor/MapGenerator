@@ -111,7 +111,7 @@ const MOISTURE_DECAY: f32 = 0.9;
 pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
     let mut moisture = raw_moisture(graph, settings.cell_side());
     let mut land: Vec<_> = (0..moisture.len())
-        .filter(|&c| graph.touches(c, is_land))
+        .filter(|&c| graph.touches(c, Region::is_land))
         .collect();
     if settings.wind > 0. {
         let rain = rainfall(graph, settings.wind_angle, settings.sea_level);
@@ -144,8 +144,9 @@ pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
 /// Rain on a corner of the land: the mean of the `rain: &[f32]` of the land around it.
 fn corner_rain(graph: &MapGraph, rain: &[f32], corner: usize) -> f32 {
     let touched = graph.corners[corner].touches.iter();
-    let land: Vec<_> = touched.filter(|&&r| is_land(&graph.regions[r])).collect();
-    land.iter().map(|&&r| rain[r]).sum::<f32>() / land.len() as f32
+    let land = touched.filter(|&&r| graph.regions[r].is_land());
+    let (count, sum) = land.fold((0, 0.), |(count, sum), &r| (count + 1, sum + rain[r]));
+    sum / count as f32
 }
 
 /// Share of the other values lying below each one, in `[0, 1]`: equal values get the
@@ -187,7 +188,7 @@ fn raw_moisture(graph: &MapGraph, cell_side: f32) -> Vec<f32> {
 /// Sets the `biome` of every region of a `MapGraph` whose elevation, water and
 /// moisture are assigned. Ghost land, which is never drawn, is left as it is.
 pub fn assign_biomes(graph: &mut MapGraph) {
-    let land = graph.regions.iter().filter(|region| is_land(region));
+    let land = graph.regions.iter().filter(|region| region.is_land());
     let mut elevations: Vec<_> = land.map(|region| region.elevation).collect();
     elevations.sort_by(f32::total_cmp);
     for region in &mut graph.regions {
@@ -227,7 +228,7 @@ fn cover_volcanoes(graph: &mut MapGraph) {
         let (site, neighbors) = (center.site, center.neighbors.clone());
         // In relief, the corners by the water are at its level: the lava would lie on a cliff.
         let inland = !neighbors.iter().any(|&id| graph.regions[id].water);
-        for region in graph.regions.iter_mut().filter(|r| is_land(r)) {
+        for region in graph.regions.iter_mut().filter(|r| r.is_land()) {
             if (region.site - site).norm() < ROCK * volcano.radius {
                 region.biome = Biome::Scorched;
             }
@@ -235,7 +236,7 @@ fn cover_volcanoes(graph: &mut MapGraph) {
         // The cells may be larger than that.
         for id in neighbors {
             let region = &mut graph.regions[id];
-            if is_land(region) {
+            if region.is_land() {
                 region.biome = Biome::Scorched;
             }
         }
@@ -243,11 +244,6 @@ fn cover_volcanoes(graph: &mut MapGraph) {
             graph.regions[volcano.region].biome = Biome::Lava;
         }
     }
-}
-
-/// Tells whether a `Region` is land of the map, as a `bool`.
-pub(crate) fn is_land(region: &Region) -> bool {
-    region.in_map && !region.water
 }
 
 #[cfg(test)]

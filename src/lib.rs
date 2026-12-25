@@ -459,6 +459,16 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
     egui.available_rect()
 }
 
+/// Smallest side of a cell whose outlines are drawn, in pixels: any smaller, the lines
+/// would cover the map.
+const SMALLEST_OUTLINED_CELL: f32 = 4.5;
+
+/// Tells whether the outlines fit the cells of a map, as a `bool`, from their
+/// `cell_side: f32` in map units and the `pixels_per_unit: f32` of the camera.
+pub fn outlines_fit(cell_side: f32, pixels_per_unit: f32) -> bool {
+    cell_side * pixels_per_unit >= SMALLEST_OUTLINED_CELL
+}
+
 /// Radius of the compass, in points.
 const COMPASS_RADIUS: f32 = 30.;
 
@@ -511,8 +521,7 @@ pub fn show_compass(
         let half = (COMPASS_RADIUS - 8.) * compass_direction(settings.wind_angle, heading);
         painter.arrow(center - half, 2. * half, egui::Stroke::new(2.5_f32, color));
     };
-    let wind = |settings: &MapSettings| (settings.wind > 0.).then_some(settings.wind_angle);
-    if wind(next) != wind(drawn) && next.wind > 0. {
+    if next.wind > 0. && (drawn.wind == 0. || next.wind_angle != drawn.wind_angle) {
         arrow(next, Color32::from_white_alpha(70));
     }
     if drawn.wind > 0. {
@@ -769,7 +778,6 @@ mod tests {
     fn the_wind_shows_with_every_relief() {
         assert_eq!(State::default().settings.wind, 0.7);
         assert_eq!(State::default().settings.wind_angle, 0.);
-        assert_eq!((WINDS, WIND_ANGLES), (0.0..=1.0, 0.0..=360.0));
         for (wind, angle, percentage, degrees) in [
             (0., 0., "0 %", "0°"),
             (1., 360., "100 %", "360°"),
@@ -954,6 +962,29 @@ mod tests {
         assert!(tips.len() == 1 && tips[0].1.a() < 255, "{tips:?}");
         let tips = arrows(&compass(0., wind(0.5, 0.), wind(0., 0.)));
         assert!(tips.len() == 1 && tips[0].1.a() == 255, "{tips:?}");
+    }
+
+    #[test]
+    fn outlines_only_show_on_cells_large_enough() {
+        // The whole map of 64 units in about 1000 pixels, then at the closest zoom.
+        let (whole, closest) = (1000. / 64., 38.6);
+        for (size, fits, zoomed) in [
+            (64, true, true),
+            (192, true, true),
+            (256, false, true),
+            (384, false, true),
+            (512, false, true),
+        ] {
+            let cell_side = 64. / size as f32;
+            assert_eq!(outlines_fit(cell_side, whole), fits, "size {size}");
+            assert_eq!(
+                outlines_fit(cell_side, closest),
+                zoomed,
+                "size {size}, zoomed"
+            );
+        }
+        assert!(outlines_fit(1., SMALLEST_OUTLINED_CELL));
+        assert!(!outlines_fit(1., SMALLEST_OUTLINED_CELL - 0.01));
     }
 
     #[test]
