@@ -73,6 +73,12 @@ impl MapCamera {
         self.system.pos.y = centered.y;
     }
 
+    /// Returns the length on the screen of a map unit, as a `f32` in the unit of the
+    /// `screen_height: f32`.
+    pub fn pixels_per_unit(&self, screen_height: f32) -> f32 {
+        MAP_SCALE * screen_height / (2. * self.projection.top)
+    }
+
     /// Where the camera stands when the middle of the free area shows the center of
     /// the map, as a `Vec2`.
     fn centered(&self) -> Vec2 {
@@ -231,6 +237,18 @@ impl OrbitCamera {
         self.target = self.target.map(|x| x.clamp(-bound, bound));
     }
 
+    /// Returns the length on the screen of a map unit lying across the gaze at the target,
+    /// as a `f32` in the unit of the `screen_height: f32`.
+    pub fn pixels_per_unit(&self, screen_height: f32) -> f32 {
+        screen_height / (2. * self.distance * (self.projection.fov / 2.).tan())
+    }
+
+    /// Returns the angle of the horizontal gaze, as a `f32` in radians clockwise from the
+    /// north.
+    pub fn heading(&self) -> f32 {
+        self.heading
+    }
+
     /// Turns around the target by `offset: Vec2` in radians: to the right the near side of
     /// the map goes right, and down the map is seen from higher.
     pub fn turn(&mut self, offset: Vec2) {
@@ -298,7 +316,7 @@ mod tests {
     use crate::{show_window, State};
     use egui::{pos2, vec2, Context, RawInput};
     use math::glm::{vec4, Mat4, Vec3};
-    use math::map::{new_map, Map, MapSettings, ReliefSource, MAP_SIZES};
+    use math::map::{new_map, Map, MapSettings, ReliefSource, TESTED_SIZES};
 
     /// Windows in points: the default one, a smaller one, and the default one
     /// on a screen scaled to 150 %.
@@ -354,7 +372,7 @@ mod tests {
 
     #[test]
     fn the_whole_map_fits_the_view() {
-        for map in MAP_SIZES.map(map) {
+        for map in TESTED_SIZES.map(map) {
             for window in SHAPES {
                 let (free, screen) = areas(window);
                 let mut camera = MapCamera::default();
@@ -370,6 +388,8 @@ mod tests {
                     (width / height - 1.).abs() < 1e-3,
                     "{case}: {width}, {height}"
                 );
+                let unit = camera.pixels_per_unit(screen.height());
+                assert!((width / 2. - unit).abs() < 1e-2, "{case}: {width}, {unit}");
                 assert!(free.contains_rect(drawn), "{case}: {drawn:?} in {free:?}");
                 // It is not lost in the middle of the screen either.
                 let filled = (drawn.width() / free.width()).max(drawn.height() / free.height());
@@ -493,7 +513,7 @@ mod tests {
 
     #[test]
     fn the_whole_relief_fits_the_view() {
-        for size in MAP_SIZES {
+        for size in TESTED_SIZES {
             let settings = MapSettings {
                 seed: 4000,
                 size,
@@ -537,8 +557,24 @@ mod tests {
                     (width / height - 1.).abs() < 1e-2,
                     "{case}: {width}, {height}"
                 );
+                let unit = camera.pixels_per_unit(screen.height());
+                assert!(
+                    (width / 2. / unit - 1.).abs() < 1e-2,
+                    "{case}: {width}, {unit}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn the_heading_follows_the_turns() {
+        let (mut camera, ..) = orbit(WINDOWS[0]);
+        assert_eq!(camera.heading(), 0.);
+        camera.turn(Vec2::new(0.5, 0.));
+        assert!((camera.heading() - 0.5).abs() < 1e-6);
+        // Back past the north: the heading stays within a turn.
+        camera.turn(Vec2::new(-1., 0.));
+        assert!((camera.heading() - (TAU - 0.5)).abs() < 1e-5);
     }
 
     #[test]

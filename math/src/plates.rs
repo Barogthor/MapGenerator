@@ -330,7 +330,7 @@ fn rounded_distance(pos: Vec2) -> f32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::map::{new_map, MAP_SIZES};
+    use crate::map::{new_map, TESTED_SIZES};
     use crate::Boundary;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -862,7 +862,7 @@ pub(crate) mod tests {
     fn plates_look_alike_at_every_size() {
         let cases: Vec<_> = (1..=3)
             .flat_map(|seed| {
-                MAP_SIZES.map(|size| MapSettings {
+                TESTED_SIZES.map(|size| MapSettings {
                     size,
                     ..small(seed)
                 })
@@ -881,7 +881,7 @@ pub(crate) mod tests {
             };
             points.map(nearest).collect::<Vec<_>>()
         });
-        for (seed, samples) in (1..).zip(samples.chunks(MAP_SIZES.len())) {
+        for (seed, samples) in (1..).zip(samples.chunks(TESTED_SIZES.len())) {
             let (small, larger) = samples.split_first().unwrap();
             let plates: std::collections::HashSet<_> = small.iter().map(|s| s.0).collect();
             assert!(

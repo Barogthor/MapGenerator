@@ -49,6 +49,14 @@ pub struct Region {
     pub color: [f32; 3],
 }
 
+impl Region {
+    /// Tells whether the region is land of the map, as a `bool`: neither a ghost nor
+    /// under water.
+    pub fn is_land(&self) -> bool {
+        self.in_map && !self.water
+    }
+}
+
 /// A Voronoi vertex, where three regions meet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Corner {
@@ -65,7 +73,7 @@ pub struct Corner {
     pub river_flow: u32,
     /// For a corner of the land, its rank from the driest (0) to the wettest (1).
     /// Elsewhere, 1 on fresh water and less with each step away from it. Always 0
-    /// on a map without fresh water.
+    /// on a map without fresh water or wind.
     pub moisture: f32,
 }
 
@@ -168,7 +176,7 @@ fn corner_id(face: InnerFace) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::{new_map, MapSettings, ReshapingFn, MAP_SIZES};
+    use crate::map::{new_map, MapSettings, ReshapingFn, TESTED_SIZES};
 
     const SEEDS: std::ops::RangeInclusive<u64> = 1..=40;
 
@@ -201,7 +209,7 @@ mod tests {
     fn cells_are_closed_at_every_size() {
         // One thread per map: the largest ones are slow to check.
         std::thread::scope(|scope| {
-            for size in MAP_SIZES {
+            for size in TESTED_SIZES {
                 for seed in 1..=5 {
                     scope.spawn(move || assert_cells_are_closed(&graph(seed, size), size, seed));
                 }

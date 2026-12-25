@@ -405,7 +405,7 @@ mod tests {
     use super::*;
     use crate::biomes::Biome;
     use crate::graph::Region;
-    use crate::map::{assign_plate_relief, ReliefSource, MAP_SIZES};
+    use crate::map::{assign_plate_relief, ReliefSource, TESTED_SIZES};
     use crate::plates::tests::{check_all, small};
     use crate::rivers::assign_rivers;
     use crate::tectonics::to_height;
@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     fn craters_are_never_on_the_coast() {
-        let large: Vec<_> = (1..=8).map(|seed| sized(seed, MAP_SIZES[2])).collect();
+        let large: Vec<_> = (1..=8).map(|seed| sized(seed, TESTED_SIZES[2])).collect();
         let large = check_all(&large, |settings, graph| (*settings, graph.clone()));
         for maps in MAPS.iter().chain([&large]).chain(HOTSPOT_MAPS.iter()) {
             let size = maps[0].0.size;

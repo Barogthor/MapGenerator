@@ -9,6 +9,7 @@ use math::map::{DistanceFn, MapSettings, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use math::tectonics::{EPOCHS, ITERATIONS};
 use math::volcanoes::{HOTSPOT_COUNTS, VOLCANO_SHARES};
+use math::wind::{WINDS, WIND_ANGLES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use view::{boundary_color, boundary_label, volcano_color, volcano_label, View};
@@ -144,6 +145,7 @@ impl Default for State {
                 erosion: 1.,
                 volcano_share: 0.5,
                 hotspot_count: 3,
+                wind: 0.7,
                 ..MapSettings::default()
             },
         }
@@ -346,11 +348,13 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     });
     ui.end_row();
     ui.add(label("Size"));
-    ui.horizontal(|ui| {
-        for size in MAP_SIZES {
-            ui.selectable_value(&mut state.settings.size, size, size.to_string());
-        }
-    });
+    egui::ComboBox::from_id_salt("size")
+        .selected_text(state.settings.size.to_string())
+        .show_ui(ui, |ui| {
+            for size in MAP_SIZES {
+                ui.selectable_value(&mut state.settings.size, size, size.to_string());
+            }
+        });
     ui.end_row();
     ui.add(label("Relief"));
     ui.horizontal(|ui| {
@@ -380,6 +384,16 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         &mut state.settings.continent_share,
         CONTINENT_SHARES,
     ));
+    ui.end_row();
+    ui.add(label("Wind"));
+    ui.add(percentage_slider(&mut state.settings.wind, WINDS));
+    ui.end_row();
+    ui.add(label("Wind to"));
+    ui.add(
+        egui::Slider::new(&mut state.settings.wind_angle, WIND_ANGLES)
+            .step_by(1.)
+            .suffix("°"),
+    );
     ui.end_row();
 }
 
@@ -443,6 +457,76 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
             }
         });
     egui.available_rect()
+}
+
+/// Smallest side of a cell whose outlines are drawn, in pixels: any smaller, the lines
+/// would cover the map.
+const SMALLEST_OUTLINED_CELL: f32 = 4.5;
+
+/// Tells whether the outlines fit the cells of a map, as a `bool`, from their
+/// `cell_side: f32` in map units and the `pixels_per_unit: f32` of the camera.
+pub fn outlines_fit(cell_side: f32, pixels_per_unit: f32) -> bool {
+    cell_side * pixels_per_unit >= SMALLEST_OUTLINED_CELL
+}
+
+/// Radius of the compass, in points.
+const COMPASS_RADIUS: f32 = 30.;
+
+/// Direction on the screen of a direction of the map, as an `egui::Vec2` of the same
+/// length: `angle: f32` in degrees counterclockwise from the east, seen by a gaze turned
+/// by `heading: f32`, in radians clockwise from the north.
+fn compass_direction(angle: f32, heading: f32) -> egui::Vec2 {
+    // Clockwise from the top of the screen, whose y axis goes down.
+    let (sin, cos) = (std::f32::consts::FRAC_PI_2 - angle.to_radians() - heading).sin_cos();
+    egui::vec2(sin, -cos)
+}
+
+/// Draws a compass in the top right corner of the `free: Rect` area left to the map, turned
+/// with the `heading: f32` of the gaze, in radians clockwise from the north: 0 from above.
+/// Its arrow follows the wind of the `drawn: &MapSettings` of the map, when it has one; a
+/// faint one shows that of the `next: &MapSettings` generation while it differs.
+pub fn show_compass(
+    egui: &Context,
+    free: Rect,
+    heading: f32,
+    drawn: &MapSettings,
+    next: &MapSettings,
+) {
+    let margin = COMPASS_RADIUS + 26.;
+    let center = free.right_top() + egui::vec2(-margin, margin);
+    if !free.contains(center + egui::vec2(-margin, margin)) {
+        return;
+    }
+    let painter = egui.layer_painter(egui::LayerId::background());
+    let ink = Color32::from_gray(235);
+    painter.circle(
+        center,
+        COMPASS_RADIUS,
+        Color32::from_black_alpha(150),
+        egui::Stroke::new(1.5_f32, ink),
+    );
+    for (cardinal, angle) in [("E", 0.), ("N", 90.), ("W", 180.), ("S", 270.)] {
+        let direction = compass_direction(angle, heading);
+        let tick = [COMPASS_RADIUS - 5., COMPASS_RADIUS].map(|radius| center + radius * direction);
+        painter.line_segment(tick, egui::Stroke::new(1.5_f32, ink));
+        painter.text(
+            center + (COMPASS_RADIUS + 11.) * direction,
+            egui::Align2::CENTER_CENTER,
+            cardinal,
+            egui::FontId::proportional(13.),
+            ink,
+        );
+    }
+    let arrow = |settings: &MapSettings, color: Color32| {
+        let half = (COMPASS_RADIUS - 8.) * compass_direction(settings.wind_angle, heading);
+        painter.arrow(center - half, 2. * half, egui::Stroke::new(2.5_f32, color));
+    };
+    if next.wind > 0. && (drawn.wind == 0. || next.wind_angle != drawn.wind_angle) {
+        arrow(next, Color32::from_white_alpha(70));
+    }
+    if drawn.wind > 0. {
+        arrow(drawn, swatch_color(math::biomes::FRESH_WATER_COLOR.into()));
+    }
 }
 
 #[cfg(test)]
@@ -691,6 +775,40 @@ mod tests {
     }
 
     #[test]
+    fn the_wind_shows_with_every_relief() {
+        assert_eq!(State::default().settings.wind, 0.7);
+        assert_eq!(State::default().settings.wind_angle, 0.);
+        for (wind, angle, percentage, degrees) in [
+            (0., 0., "0 %", "0°"),
+            (1., 360., "100 %", "360°"),
+            (0.37, 135., "37 %", "135°"),
+        ] {
+            for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
+                let mut state = State::default();
+                state.settings.relief = relief;
+                state.settings.wind = wind;
+                state.settings.wind_angle = angle;
+                // Tells apart the other rows holding a percentage.
+                state.settings.erosion = 1.7;
+                state.settings.volcano_share = 0.43;
+                state.settings.continent_share = 0.21;
+                let shapes = shapes_of(state);
+                for (label, value) in [("Wind:", percentage), ("Wind to:", degrees)] {
+                    let row = height(&shapes, label);
+                    let row = row.unwrap_or_else(|| panic!("{relief:?}: no {label}"));
+                    let on_row = shapes.iter().any(|shape| match shape {
+                        Shape::Text(text) if text.galley.text() == value => {
+                            (shape.visual_bounding_rect().center().y - row).abs() < 4.
+                        }
+                        _ => false,
+                    });
+                    assert!(on_row, "{relief:?}: no {value} on the row of {label}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_legend_of_the_plates_tells_the_volcanoes() {
         let [plates, biomes, elevation] = [View::Plates, View::Biomes, View::Elevation].map(shapes);
         assert_ne!(volcano_label(true), volcano_label(false));
@@ -721,5 +839,162 @@ mod tests {
             assert_eq!(parse_percentage(text), Some(0.4), "{text:?}");
         }
         assert_eq!(parse_percentage("many"), None);
+    }
+
+    /// Shapes of the compass alone, in a free area of 600 points.
+    fn compass(heading: f32, drawn: MapSettings, next: MapSettings) -> Vec<Shape> {
+        let free = Rect::from_min_size(pos2(300., 20.), vec2(600., 600.));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(900., 620.))),
+            ..RawInput::default()
+        };
+        let context = Context::default();
+        let output = context.run(input, |egui| {
+            show_compass(egui, free, heading, &drawn, &next)
+        });
+        output.shapes.into_iter().map(|s| s.shape).collect()
+    }
+
+    fn center_of(shapes: &[Shape], label: &str) -> egui::Pos2 {
+        let found = shapes.iter().find_map(|shape| match shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(shape.visual_bounding_rect().center())
+            }
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("no {label}"))
+    }
+
+    /// Tips of the arrows of a compass: the end of the first segment of each.
+    fn arrows(shapes: &[Shape]) -> Vec<(egui::Pos2, Color32)> {
+        let thick = shapes.iter().filter_map(|shape| match shape {
+            Shape::LineSegment { points, stroke } if stroke.width == 2.5 => {
+                Some((points[1], stroke.color))
+            }
+            _ => None,
+        });
+        // A shaft, then both sides of the head, which start from the tip.
+        thick.step_by(3).collect()
+    }
+
+    #[test]
+    fn compass_directions_follow_the_map_and_the_gaze() {
+        let close = |actual: egui::Vec2, x: f32, y: f32| {
+            assert!(
+                (actual - vec2(x, y)).length() < 1e-5,
+                "{actual:?}, not ({x}, {y})"
+            );
+        };
+        // From above, the north is up and the east on the right.
+        close(compass_direction(90., 0.), 0., -1.);
+        close(compass_direction(0., 0.), 1., 0.);
+        close(compass_direction(180., 0.), -1., 0.);
+        close(compass_direction(270., 0.), 0., 1.);
+        // Looking east, the east is up and the north on the left.
+        let east = std::f32::consts::FRAC_PI_2;
+        close(compass_direction(0., east), 0., -1.);
+        close(compass_direction(90., east), -1., 0.);
+    }
+
+    #[test]
+    fn the_compass_tells_the_cardinals_and_the_wind() {
+        let wind = |wind, wind_angle| MapSettings {
+            wind,
+            wind_angle,
+            ..MapSettings::default()
+        };
+        let center = pos2(900. - 56., 20. + 56.);
+        let shapes = compass(0., wind(0.7, 0.), wind(0.7, 0.));
+        for (cardinal, x, y) in [
+            ("N", 0., -41.),
+            ("E", 41., 0.),
+            ("S", 0., 41.),
+            ("W", -41., 0.),
+        ] {
+            let offset = center_of(&shapes, cardinal) - center;
+            assert!(
+                (offset - vec2(x, y)).length() < 3.,
+                "{cardinal}: {offset:?}"
+            );
+        }
+        // The arrow points where the wind blows to: the east, then the north-west.
+        let tips = arrows(&shapes);
+        assert_eq!(tips.len(), 1, "{tips:?}");
+        assert!(
+            (tips[0].0 - center - vec2(22., 0.)).length() < 1e-3,
+            "{tips:?}"
+        );
+        let tips = arrows(&compass(0., wind(0.7, 135.), wind(0.7, 135.)));
+        let side = 22. * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (tips[0].0 - center - vec2(-side, -side)).length() < 1e-3,
+            "{tips:?}"
+        );
+
+        // The compass turns with the gaze: looking east, the north is on the left.
+        let turned = compass(std::f32::consts::FRAC_PI_2, wind(0.7, 0.), wind(0.7, 0.));
+        let offset = center_of(&turned, "N") - center;
+        assert!((offset - vec2(-41., 0.)).length() < 3., "{offset:?}");
+        assert!((arrows(&turned)[0].0 - center - vec2(0., -22.)).length() < 1e-3);
+    }
+
+    #[test]
+    fn the_compass_tells_the_wind_of_the_map_from_the_next_one() {
+        let wind = |wind, wind_angle| MapSettings {
+            wind,
+            wind_angle,
+            ..MapSettings::default()
+        };
+        // No wind, no arrow, whatever the angle.
+        assert!(arrows(&compass(0., wind(0., 0.), wind(0., 90.))).is_empty());
+        // A faint arrow for the next map, under that of the map.
+        let tips = arrows(&compass(0., wind(0.7, 0.), wind(0.7, 90.)));
+        assert_eq!(tips.len(), 2, "{tips:?}");
+        assert!(tips[0].1.a() < tips[1].1.a(), "{tips:?}");
+        assert!(
+            tips[0].0.y < tips[1].0.y,
+            "the faint arrow is not that of the north"
+        );
+        // Another share of the same wind moves no arrow.
+        assert_eq!(arrows(&compass(0., wind(0.7, 0.), wind(0.2, 0.))).len(), 1);
+        // A wind to come on a map without one, then the other way round.
+        let tips = arrows(&compass(0., wind(0., 0.), wind(0.5, 0.)));
+        assert!(tips.len() == 1 && tips[0].1.a() < 255, "{tips:?}");
+        let tips = arrows(&compass(0., wind(0.5, 0.), wind(0., 0.)));
+        assert!(tips.len() == 1 && tips[0].1.a() == 255, "{tips:?}");
+    }
+
+    #[test]
+    fn outlines_only_show_on_cells_large_enough() {
+        // The whole map of 64 units in about 1000 pixels, then at the closest zoom.
+        let (whole, closest) = (1000. / 64., 38.6);
+        for (size, fits, zoomed) in [
+            (64, true, true),
+            (192, true, true),
+            (256, false, true),
+            (384, false, true),
+            (512, false, true),
+        ] {
+            let cell_side = 64. / size as f32;
+            assert_eq!(outlines_fit(cell_side, whole), fits, "size {size}");
+            assert_eq!(
+                outlines_fit(cell_side, closest),
+                zoomed,
+                "size {size}, zoomed"
+            );
+        }
+        assert!(outlines_fit(1., SMALLEST_OUTLINED_CELL));
+        assert!(!outlines_fit(1., SMALLEST_OUTLINED_CELL - 0.01));
+    }
+
+    #[test]
+    fn the_compass_needs_room() {
+        let context = Context::default();
+        let settings = MapSettings::default();
+        let output = context.run(RawInput::default(), |egui| {
+            let narrow = Rect::from_min_size(pos2(0., 0.), vec2(100., 400.));
+            show_compass(egui, narrow, 0., &settings, &settings);
+        });
+        assert!(output.shapes.is_empty());
     }
 }

@@ -178,7 +178,7 @@ fn colliding(continental: [bool; 2], first_sinks: bool) -> [BoundaryKind; 2] {
 pub(crate) mod tests {
     use super::*;
     use crate::graph::Region;
-    use crate::map::{MapSettings, MAP_SIZES};
+    use crate::map::{MapSettings, TESTED_SIZES};
     use crate::plates::tests::{check_all, generate, small};
 
     /// Splits the cells of a real map between two plates, by the line through the
@@ -350,7 +350,7 @@ pub(crate) mod tests {
 
     #[test]
     fn normals_are_smoothed_over_the_same_distance_at_every_size() {
-        for size in MAP_SIZES {
+        for size in TESTED_SIZES {
             let settings = MapSettings { size, ..small(1) };
             let still = [Plate::default(); 2];
             // Plate 1 is the upper right quarter of the map.
@@ -454,7 +454,7 @@ pub(crate) mod tests {
     fn boundaries_look_alike_at_every_size() {
         let cases: Vec<_> = (1..=5)
             .flat_map(|seed| {
-                MAP_SIZES.map(|size| MapSettings {
+                TESTED_SIZES.map(|size| MapSettings {
                     size,
                     ..small(seed)
                 })
@@ -466,9 +466,9 @@ pub(crate) mod tests {
             let cells = cells.map(|(region, boundary)| (region.plate, region.site, boundary));
             cells.collect::<Vec<_>>()
         });
-        for (seed, maps) in (1..).zip(maps.chunks(MAP_SIZES.len())) {
+        for (seed, maps) in (1..).zip(maps.chunks(TESTED_SIZES.len())) {
             let (small, larger) = maps.split_first().unwrap();
-            for (larger, size) in larger.iter().zip(&MAP_SIZES[1..]) {
+            for (larger, size) in larger.iter().zip(&TESTED_SIZES[1..]) {
                 let (mut near, mut same, mut gap) = (0., 0., 0.);
                 for (plate, site, boundary) in small {
                     let distance = |other: &Vec2| (other - site).norm();

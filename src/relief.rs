@@ -8,7 +8,9 @@ use math::glm::{vec3, Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::Map;
 
-use crate::mesh::{edge_corners, map_regions, MapMesh, FRAME_VERTICES};
+use crate::mesh::{
+    edge_corners, map_outlines, map_regions, region_sites, view_layers, MapMesh, FRAME_VERTICES,
+};
 use crate::view::View;
 use crate::VertexColor;
 
@@ -18,15 +20,14 @@ pub const MAX_HEIGHT: f32 = 3.;
 /// Builds what is drawn for a `Map` in relief, in a given `View`: a `MapMesh` whose
 /// layers, sites and outlines lie exactly on the ground.
 pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
-    let flat = MapMesh::flat(map, view);
     let relief = Relief::new(map.graph(), map.settings().sea_level);
     MapMesh {
         ground: relief.ground(|region| view.color(region, map.settings())),
-        layers: relief.drape(&flat.layers),
-        sites: raise(flat.sites, relief.site_heights()),
+        layers: relief.drape(&view_layers(map, view)),
+        sites: raise(region_sites(map.graph()), relief.site_heights()),
         // The frame of the map stays at the sea level.
         outlines: raise(
-            flat.outlines,
+            map_outlines(map),
             [0.; FRAME_VERTICES]
                 .into_iter()
                 .chain(relief.outline_heights()),
