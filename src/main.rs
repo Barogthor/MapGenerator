@@ -23,7 +23,8 @@ use MapGenerator::tick::{
 };
 use MapGenerator::view::View;
 use MapGenerator::{
-    draw_params, relief_ground_params, relief_layer_params, show_window, State, UniformStorage,
+    draw_params, relief_ground_params, relief_layer_params, show_window, InterfaceFocus, State,
+    UniformStorage,
 };
 
 const WIDTH: f32 = 1920f32;
@@ -226,13 +227,12 @@ impl App {
     }
 
     /// Turns the 3D view and changes its distance, except from a gesture made on the
-    /// interface. A drag belongs to the place it started from.
-    fn handle_orbit_gestures(&mut self, scroll: f32) {
+    /// interface (`over_interface: bool`). A drag belongs to the place it started from.
+    fn handle_orbit_gestures(&mut self, scroll: f32, over_interface: bool) {
         /// Zoom per unit of the wheel: a notch brings the camera about 11 % closer.
         const ZOOM_SPEED: f32 = 4.;
 
         let context = &mut self.context;
-        let over_interface = self.egui_glium.egui_ctx().is_pointer_over_area();
         if context.input.poll_gesture(&context.bindings.toggle_mouse) {
             let turning = *context.turning.get_or_insert(!over_interface);
             if turning && context.ui_state.in_relief {
@@ -249,8 +249,13 @@ impl App {
         }
     }
 
+    /// Handles the gestures of an event, except those the interface keeps for itself:
+    /// Escape then closes a list or cancels a value instead of leaving. Returns
+    /// `Some(())` when the user leaves.
     fn handle_input_events_window(&mut self) -> Option<()> {
-        if self.context.input.poll_gesture(&self.context.bindings.exit)
+        let focus = InterfaceFocus::of(self.egui_glium.egui_ctx());
+        let exit = &self.context.bindings.exit;
+        if (!focus.keyboard && self.context.input.poll_gesture(exit))
             || self.context.input.poll_gesture(&Gesture::QuitTrigger)
             || self.context.ui_state.quit
         {
@@ -261,25 +266,20 @@ impl App {
             .context
             .input
             .poll_analog2d(&self.context.bindings.scroll);
-        self.handle_orbit_gestures(step.y);
-        if !self.context.ui_state.in_relief && !float_eq(step.y, 0.0, 1e-3) {
+        self.handle_orbit_gestures(step.y, focus.pointer);
+        if !self.context.ui_state.in_relief && !focus.pointer && !float_eq(step.y, 0.0, 1e-3) {
             self.context.camera.zoom(-step.y * 10.);
         }
 
-        if self
-            .context
-            .input
-            .poll_gesture(&self.context.bindings.speedup)
-        {
-            self.context.camera_speed += 5.;
-        }
-        if self
-            .context
-            .input
-            .poll_gesture(&self.context.bindings.speeddown)
-            && self.context.camera_speed > 10.
-        {
-            self.context.camera_speed -= 5.;
+        let context = &mut self.context;
+        if !focus.keyboard {
+            if context.input.poll_gesture(&context.bindings.speedup) {
+                context.camera_speed += 5.;
+            }
+            if context.input.poll_gesture(&context.bindings.speeddown) && context.camera_speed > 10.
+            {
+                context.camera_speed -= 5.;
+            }
         }
 
         self.context.input.tick_reset();
@@ -298,11 +298,13 @@ impl App {
                 .input
                 .poll_analog2d(&self.context.bindings.movement);
 
-            if step.y != 0. || step.x != 0. {
+            // The keys read by the interface do not move the map.
+            let focus = InterfaceFocus::of(self.egui_glium.egui_ctx());
+            if (step.y != 0. || step.x != 0.) && !focus.keyboard {
                 let offset = step * self.context.camera_speed * duration as f32;
                 if !self.context.ui_state.in_relief {
                     self.context.camera.pan(offset);
-                } else if !self.egui_glium.egui_ctx().wants_keyboard_input() {
+                } else {
                     self.context.orbit.walk(offset * WALK_SPEED);
                 }
             }
