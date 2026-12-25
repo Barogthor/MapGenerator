@@ -1,0 +1,371 @@
+//! Generation of the map and of its vertices on a worker thread: the window keeps
+//! answering meanwhile.
+
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::thread;
+
+use math::map::{Map, MapSettings};
+
+use crate::mesh::{MapColors, MapMesh};
+use crate::view::View;
+use crate::State;
+
+/// What the worker is doing, shown to the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Work {
+    /// Nothing.
+    #[default]
+    Idle,
+    /// Building the vertices of the map for another view or display.
+    Drawing,
+    /// Generating another map, then building its vertices.
+    Generating,
+}
+
+/// What is asked to the worker: the vertices of a map in a view and a display.
+pub struct Job {
+    /// The map to draw, or the one the generated map takes the `Boundary` of.
+    pub map: Arc<Map>,
+    /// Settings of the map to generate first; `None` to draw `map` as it is.
+    pub settings: Option<MapSettings>,
+    /// What the colors of the map stand for.
+    pub view: View,
+    /// Whether the map is drawn in relief (3D) or from above (2D).
+    pub in_relief: bool,
+    /// Whether the map on display only changes its view: the worker then leaves out
+    /// what stays the same.
+    pub colors_only: bool,
+}
+
+impl Job {
+    /// Returns the `Job` the interface asks for, if any: another map when
+    /// `State::regenerate`, taken here, or the `shown: &Arc<Map>` in the view and the
+    /// display of the `State` when they differ from the `drawn: (View, bool)` ones.
+    pub fn next(state: &mut State, shown: &Arc<Map>, drawn: (View, bool)) -> Option<Self> {
+        if !state.regenerate && (state.view, state.in_relief) == drawn {
+            return None;
+        }
+        let settings = std::mem::take(&mut state.regenerate).then_some(state.settings);
+        Some(Self {
+            map: shown.clone(),
+            colors_only: settings.is_none() && state.in_relief == drawn.1,
+            settings,
+            view: state.view,
+            in_relief: state.in_relief,
+        })
+    }
+}
+
+/// Vertices built by the worker.
+pub enum Drawing {
+    /// Everything drawn for the map.
+    Whole(MapMesh),
+    /// What changes in the vertices already drawn, see `Job::colors_only`.
+    Colors(MapColors),
+}
+
+/// What the worker gives back: the map of a `Job`, generated or not, and its vertices.
+pub struct Built {
+    /// The map of the `Job`, or the one generated from its settings.
+    pub map: Arc<Map>,
+    pub drawing: Drawing,
+    /// View and display the vertices were built for, those of the `Job`.
+    pub view: View,
+    pub in_relief: bool,
+}
+
+impl Built {
+    /// Tells whether the result is still to be shown, as a `bool`: another map always
+    /// is, but the `shown: &Arc<Map>` drawn again is not once the `State` asks for
+    /// another view or display than the one it was built for.
+    pub fn is_wanted(&self, state: &State, shown: &Arc<Map>) -> bool {
+        !Arc::ptr_eq(&self.map, shown)
+            || (self.view, self.in_relief) == (state.view, state.in_relief)
+    }
+}
+
+/// Runs one `Job` at a time on its own thread.
+#[derive(Default)]
+pub struct Worker {
+    /// Where the running job leaves its result, and what it is doing.
+    running: Option<(Receiver<Built>, Work)>,
+}
+
+impl Worker {
+    /// Tells what the worker is doing, as a `Work`: it stays busy until `poll` has
+    /// given the result back.
+    pub fn work(&self) -> Work {
+        self.running.as_ref().map_or(Work::Idle, |(_, work)| *work)
+    }
+
+    /// Starts a `Job`, unless another one is running: returns `false` then, and the job
+    /// is dropped rather than queued. `wake` is called from the worker thread once the
+    /// result is ready for `poll`.
+    pub fn start(&mut self, job: Job, wake: impl FnOnce() + Send + 'static) -> bool {
+        if self.running.is_some() {
+            return false;
+        }
+        let work = match job.settings {
+            Some(_) => Work::Generating,
+            None => Work::Drawing,
+        };
+        let (sender, receiver) = channel();
+        thread::spawn(move || {
+            // Nobody waits for the result once the window is closed.
+            let _ = sender.send(build(job));
+            wake();
+        });
+        self.running = Some((receiver, work));
+        true
+    }
+
+    /// Takes the result of the job, as a `Built`, once it is ready: `None` until then,
+    /// and when nothing runs.
+    ///
+    /// # Panics
+    /// When the job panicked, as it would have without a worker.
+    pub fn poll(&mut self) -> Option<Built> {
+        let (receiver, _) = self.running.as_ref()?;
+        match receiver.try_recv() {
+            Ok(built) => {
+                self.running = None;
+                Some(built)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => panic!("the worker failed"),
+        }
+    }
+}
+
+/// Does a `Job` on the current thread.
+fn build(job: Job) -> Built {
+    let Job {
+        map,
+        settings,
+        view,
+        in_relief,
+        colors_only,
+    } = job;
+    let map = match settings {
+        Some(settings) => Arc::new(map.regenerate(settings)),
+        None => map,
+    };
+    let drawing = if colors_only {
+        Drawing::Colors(MapColors::new(&map, view, in_relief))
+    } else {
+        Drawing::Whole(MapMesh::new(&map, view, in_relief))
+    };
+    Built {
+        map,
+        drawing,
+        view,
+        in_relief,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use math::glm::Vec2;
+    use math::map::new_map;
+    use math::Boundary;
+    use std::time::Duration;
+
+    fn map() -> Arc<Map> {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        Arc::new(new_map(boundary, MapSettings::default()))
+    }
+
+    /// Asks for a view and a display, as the interface does.
+    fn state(view: View, in_relief: bool) -> State {
+        State {
+            view,
+            in_relief,
+            ..State::default()
+        }
+    }
+
+    /// Runs a job until the worker wakes the caller.
+    fn run(worker: &mut Worker, job: Job) -> Built {
+        let (sender, woken) = channel();
+        assert!(worker.start(job, move || sender.send(()).unwrap()));
+        woken.recv_timeout(Duration::from_secs(120)).unwrap();
+        worker.poll().expect("woken before the result")
+    }
+
+    fn whole(built: &Built) -> &MapMesh {
+        match &built.drawing {
+            Drawing::Whole(mesh) => mesh,
+            Drawing::Colors(_) => panic!("only the colors were built"),
+        }
+    }
+
+    fn heights(mesh: &MapMesh) -> Vec<f32> {
+        let vertices = mesh.ground.vertices.iter();
+        vertices.map(|vertex| vertex.position[2]).collect()
+    }
+
+    #[test]
+    fn the_worker_generates_the_map_and_its_vertices() {
+        for in_relief in [true, false] {
+            let mut worker = Worker::default();
+            assert_eq!(worker.work(), Work::Idle);
+            assert!(worker.poll().is_none());
+            let old = map();
+            let mut asked = state(View::Elevation, in_relief);
+            asked.regenerate = true;
+            asked.settings = MapSettings {
+                seed: 77,
+                ..MapSettings::default()
+            };
+            let job = Job::next(&mut asked, &old, (View::Elevation, in_relief)).unwrap();
+            assert!(
+                !job.colors_only,
+                "another map keeps nothing of the vertices"
+            );
+            let (sender, woken) = channel();
+            assert!(worker.start(job, move || sender.send(()).unwrap()));
+            assert_eq!(worker.work(), Work::Generating);
+            woken.recv_timeout(Duration::from_secs(120)).unwrap();
+            let built = worker.poll().expect("woken before the result");
+            assert_eq!(worker.work(), Work::Idle);
+
+            assert_eq!(built.map.settings(), &asked.settings);
+            let corners = |map: &Map| {
+                let boundary = map.get_boundary();
+                [boundary.top_left(), boundary.bottom_right()]
+            };
+            assert_eq!(corners(&built.map), corners(&old));
+            assert_ne!(built.map.graph(), old.graph());
+            assert_eq!((built.view, built.in_relief), (View::Elevation, in_relief));
+            let expected = MapMesh::new(&built.map, View::Elevation, in_relief);
+            let mesh = whole(&built);
+            assert!(!mesh.ground.indices.is_empty());
+            assert_eq!(mesh.ground.indices, expected.ground.indices);
+            assert_eq!(mesh.outlines.indices, expected.outlines.indices);
+            assert_eq!(heights(mesh), heights(&expected));
+            assert_eq!(heights(mesh).iter().any(|&z| z > 0.), in_relief);
+            // A new map is shown even when the user has changed the view meanwhile.
+            assert!(built.is_wanted(&state(View::Plates, !in_relief), &old));
+        }
+    }
+
+    #[test]
+    fn a_job_is_refused_while_another_one_runs() {
+        let mut worker = Worker::default();
+        let (sender, woken) = channel();
+        let job = |settings| Job {
+            map: map(),
+            settings,
+            view: View::Biomes,
+            in_relief: false,
+            colors_only: false,
+        };
+        let wake = move || sender.send(()).unwrap();
+        assert!(worker.start(job(None), wake));
+        assert_eq!(worker.work(), Work::Drawing);
+        // Neither queued nor run: the worker would wake this one too.
+        assert!(!worker.start(job(None), || panic!("a second job ran")));
+        assert!(!worker.start(job(Some(MapSettings::default())), || panic!(
+            "a second job ran"
+        )));
+        woken.recv_timeout(Duration::from_secs(120)).unwrap();
+        // Busy until the result is taken, even once it is ready.
+        assert_eq!(worker.work(), Work::Drawing);
+        assert!(!worker.start(job(None), || panic!("a second job ran")));
+        assert!(worker.poll().is_some());
+        assert!(worker.poll().is_none());
+        assert_eq!(worker.work(), Work::Idle);
+    }
+
+    #[test]
+    fn another_display_draws_the_same_map_again() {
+        let mut worker = Worker::default();
+        let map = map();
+        let mut asked = state(View::Plates, true);
+        let job = Job::next(&mut asked, &map, (View::Plates, false)).unwrap();
+        assert!(job.settings.is_none() && !job.colors_only);
+        let built = run(&mut worker, job);
+        assert!(Arc::ptr_eq(&built.map, &map));
+        assert_eq!((built.view, built.in_relief), (View::Plates, true));
+        let expected = MapMesh::new(&map, View::Plates, true);
+        let mesh = whole(&built);
+        assert!(!mesh.layers.is_empty());
+        assert_eq!(mesh.layers.len(), expected.layers.len());
+        assert_eq!(mesh.ground.indices, expected.ground.indices);
+        assert_eq!(mesh.outlines.indices, expected.outlines.indices);
+        assert_eq!(heights(mesh), heights(&expected));
+        assert!(heights(mesh).iter().any(|&z| z > 0.5), "not in relief");
+    }
+
+    #[test]
+    fn another_view_only_builds_what_changes() {
+        let mut worker = Worker::default();
+        let map = map();
+        for in_relief in [false, true] {
+            let mut asked = state(View::Plates, in_relief);
+            let job = Job::next(&mut asked, &map, (View::Biomes, in_relief)).unwrap();
+            assert!(job.settings.is_none() && job.colors_only);
+            let built = run(&mut worker, job);
+            assert!(Arc::ptr_eq(&built.map, &map));
+            let Drawing::Colors(colors) = &built.drawing else {
+                panic!("the whole map was built again");
+            };
+            let expected = MapMesh::new(&map, View::Plates, in_relief);
+            assert_eq!(colors.ground.len(), expected.ground.vertices.len());
+            assert_eq!(colors.layers.len(), expected.layers.len());
+            let color = |vertices: &[crate::VertexColor]| -> Vec<_> {
+                vertices.iter().map(|v| v.color).collect()
+            };
+            assert_eq!(color(&colors.ground), color(&expected.ground.vertices));
+        }
+    }
+
+    #[test]
+    fn the_interface_asks_for_one_job_at_a_time() {
+        let map = map();
+        let drawn = (View::Biomes, false);
+        // Nothing to do while the map on display is the one asked for.
+        let mut asked = state(View::Biomes, false);
+        assert!(Job::next(&mut asked, &map, drawn).is_none());
+
+        // A generation takes the request, with the settings and the display of the moment.
+        let mut asked = state(View::Elevation, true);
+        asked.regenerate = true;
+        asked.settings.seed = 31;
+        let job = Job::next(&mut asked, &map, drawn).unwrap();
+        assert!(!asked.regenerate, "the same generation would run twice");
+        assert_eq!(job.settings, Some(asked.settings));
+        assert_eq!((job.view, job.in_relief), (View::Elevation, true));
+        assert!(Arc::ptr_eq(&job.map, &map));
+        // Once it is shown, nothing is left to do.
+        assert!(Job::next(&mut asked, &map, (View::Elevation, true)).is_none());
+
+        // A generation in the view on display still builds everything.
+        let mut asked = state(View::Biomes, false);
+        asked.regenerate = true;
+        assert!(!Job::next(&mut asked, &map, drawn).unwrap().colors_only);
+    }
+
+    #[test]
+    fn a_display_the_user_has_left_is_not_shown() {
+        let map = map();
+        let built = |view, in_relief| Built {
+            map: map.clone(),
+            drawing: Drawing::Colors(MapColors {
+                ground: vec![],
+                layers: vec![],
+            }),
+            view,
+            in_relief,
+        };
+        let asked = state(View::Biomes, false);
+        assert!(built(View::Biomes, false).is_wanted(&asked, &map));
+        // The user went to 3D or to the plates, then back, while the worker drew them.
+        assert!(!built(View::Biomes, true).is_wanted(&asked, &map));
+        assert!(!built(View::Plates, false).is_wanted(&asked, &map));
+        // What is on display then stays the one asked for: no other job follows.
+        assert!(Job::next(&mut state(View::Biomes, false), &map, (View::Biomes, false)).is_none());
+    }
+}

@@ -356,8 +356,8 @@ mod tests {
     fn drawn(camera: &MapCamera, map: &Map, screen: Rect) -> Rect {
         let matrix = Mat4::from(camera.view_projection()) * camera.model().get();
         let mut drawn = Rect::NOTHING;
-        let mut vertices = region_triangles(map.graph(), |region| region.color);
-        vertices.extend(region_outlines(map.graph()));
+        let mut vertices = region_triangles(map.graph(), |region| region.color).unrolled();
+        vertices.extend(region_outlines(map.graph()).unrolled());
         for vertex in vertices {
             let [x, y, z] = vertex.position;
             let clip = matrix * vec4(x, y, z, 1.);
@@ -520,7 +520,9 @@ mod tests {
                 relief: ReliefSource::Tectonic,
                 ..MapSettings::default()
             };
-            let ground = relief_mesh(&new_map(boundary(), settings), View::Biomes).ground;
+            let ground = relief_mesh(&new_map(boundary(), settings), View::Biomes)
+                .ground
+                .unrolled();
             for window in SHAPES {
                 let case = format!("size {size}, window {window:?}");
                 let (camera, free, screen) = orbit(window);

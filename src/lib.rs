@@ -1,3 +1,4 @@
+use background::Work;
 use egui::{Color32, Context, Grid, Layout, Rect, SidePanel, TopBottomPanel, Ui, Widget};
 use glium::draw_parameters::PolygonOffset;
 use glium::uniforms::{UniformValue, Uniforms};
@@ -14,6 +15,7 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use view::{boundary_color, boundary_label, volcano_color, volcano_label, View};
 
+pub mod background;
 pub mod camera;
 pub mod mesh;
 pub mod pipeline;
@@ -122,7 +124,10 @@ pub struct State {
     pub view: View,
     /// Whether the map is shown in relief (3D) or from above (2D).
     pub in_relief: bool,
+    /// Asks for another map: set by the interface, taken once its generation starts.
     pub regenerate: bool,
+    /// What is being prepared away from the window, shown next to the button.
+    pub work: Work,
     /// Settings of the next generation.
     pub settings: MapSettings,
 }
@@ -139,6 +144,7 @@ impl Default for State {
             view: View::default(),
             in_relief: false,
             regenerate: false,
+            work: Work::Idle,
             settings: MapSettings {
                 size: 128,
                 relief: ReliefSource::Tectonic,
@@ -430,15 +436,33 @@ fn show_volcano_legend(ui: &mut Ui) {
     }
 }
 
+/// What the user reads while a `Work` goes on, as a `&str`: `None` when nothing does.
+fn work_label(work: Work) -> Option<&'static str> {
+    match work {
+        Work::Idle => None,
+        Work::Drawing => Some("Drawing…"),
+        Work::Generating => Some("Generating…"),
+    }
+}
+
 /// Runs the interface: returns the `Rect` its panels leave free for the map.
 pub fn show_window(egui: &Context, state: &mut State) -> Rect {
     TopBottomPanel::top("my_top_bar").show(egui, |ui| {
         ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
-            if ui.button("Generate").clicked() {
+            // One generation at a time: a click during it would only run it again.
+            let idle = state.work != Work::Generating;
+            if ui
+                .add_enabled(idle, egui::Button::new("Generate"))
+                .clicked()
+            {
                 state.regenerate = true;
             }
             ui.add(label("Seed"));
             ui.add(egui::Slider::new(&mut state.settings.seed, 1..=2u64.pow(16)).logarithmic(true));
+            if let Some(text) = work_label(state.work) {
+                ui.spinner();
+                ui.label(text);
+            }
         });
     });
     SidePanel::left("my_side_panel")
@@ -665,6 +689,36 @@ mod tests {
         }
         assert!(button.is_some(), "no {label}");
         state
+    }
+
+    #[test]
+    fn a_generation_shows_and_cannot_be_asked_twice() {
+        let working = |work| State {
+            work,
+            ..State::default()
+        };
+        assert!(click(State::default(), "Generate").regenerate);
+        // The views are still switched while the worker draws: only the last one counts.
+        assert!(click(working(Work::Drawing), "Generate").regenerate);
+        assert!(!click(working(Work::Generating), "Generate").regenerate);
+        assert!(click(working(Work::Generating), "3D").in_relief);
+
+        let signs = ["Drawing…", "Generating…"];
+        let idle = shapes_of(State::default());
+        assert!(signs.iter().all(|sign| height(&idle, sign).is_none()));
+        for (work, sign) in [Work::Drawing, Work::Generating].into_iter().zip(signs) {
+            let shapes = shapes_of(working(work));
+            // On the row of the button, which does not move: neither does the map.
+            let row = height(&shapes, sign).unwrap_or_else(|| panic!("no {sign}"));
+            let button = height(&shapes, "Generate").unwrap();
+            assert!(
+                (row - button).abs() < 4.,
+                "{sign} at {row}, button at {button}"
+            );
+            assert_eq!(height(&idle, "Generate"), Some(button));
+            let below = height(&idle, "Size:");
+            assert!(below.is_some() && height(&shapes, "Size:") == below);
+        }
     }
 
     #[test]

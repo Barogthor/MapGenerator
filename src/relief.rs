@@ -9,7 +9,8 @@ use math::graph::{MapGraph, Region};
 use math::map::Map;
 
 use crate::mesh::{
-    edge_corners, map_outlines, map_regions, region_sites, view_layers, MapMesh, FRAME_VERTICES,
+    edge_corners, map_outlines, map_regions, region_sites, view_layers, FanMesh, IndexedMesh,
+    MapColors, MapMesh, FRAME_VERTICES,
 };
 use crate::view::View;
 use crate::VertexColor;
@@ -25,13 +26,17 @@ pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
         ground: relief.ground(|region| view.color(region, map.settings())),
         layers: relief.drape(&view_layers(map, view)),
         sites: raise(region_sites(map.graph()), relief.site_heights()),
-        // The frame of the map stays at the sea level.
-        outlines: raise(
-            map_outlines(map),
-            [0.; FRAME_VERTICES]
-                .into_iter()
-                .chain(relief.outline_heights()),
-        ),
+        outlines: relief.outlines(map_outlines(map)),
+    }
+}
+
+/// Builds what a `View` changes in the `relief_mesh` of a `Map`, as a `MapColors`.
+pub fn relief_colors(map: &Map, view: View) -> MapColors {
+    let relief = Relief::new(map.graph(), map.settings().sea_level);
+    let ground = relief.ground(|region| view.color(region, map.settings()));
+    MapColors {
+        ground: ground.vertices,
+        layers: relief.drape(&view_layers(map, view)),
     }
 }
 
@@ -90,8 +95,8 @@ impl<'a> Relief<'a> {
     }
 
     /// Fills every region of the map like `region_triangles`, in relief and in the light:
-    /// a `Vec<VertexColor>`. The water keeps the color given by `color`.
-    fn ground(&self, color: impl Fn(&Region) -> [f32; 3]) -> Vec<VertexColor> {
+    /// an `IndexedMesh`. The water keeps the color given by `color`.
+    fn ground(&self, color: impl Fn(&Region) -> [f32; 3]) -> IndexedMesh {
         let land = |region: &Region| region.in_map && !region.water;
         // Normal of the land at each point: the larger a triangle, the more it counts.
         let mut site_normals = vec![Vec3::zeros(); self.sites.len()];
@@ -108,25 +113,27 @@ impl<'a> Relief<'a> {
             }
         }
 
-        let mut vertices = vec![];
+        let mut ground = FanMesh::new(self.graph);
         for (id, region) in self.graph.regions.iter().enumerate() {
             if !region.in_map {
                 continue;
             }
             let color = color(region);
-            for ([from, to], triangle) in edge_corners(region).zip(self.triangles(id)) {
-                let normals = [site_normals[id], corner_normals[from], corner_normals[to]];
-                for (point, normal) in triangle.into_iter().zip(normals) {
-                    let color = if land(region) {
-                        lit(color, normal)
-                    } else {
-                        color
-                    };
-                    vertices.push(VertexColor::new(point.x, point.y, point.z, color));
-                }
-            }
+            let corners = region.corners.iter();
+            let corners = corners.map(|&corner| (self.corners[corner], corner_normals[corner]));
+            let points = [(self.sites[id], site_normals[id])]
+                .into_iter()
+                .chain(corners);
+            ground.push(points.map(|(point, normal)| {
+                let color = if land(region) {
+                    lit(color, normal)
+                } else {
+                    color
+                };
+                VertexColor::new(point.x, point.y, point.z, color)
+            }));
         }
-        vertices
+        ground.finish()
     }
 
     /// Heights of the sites of the map, in the order of `region_sites`.
@@ -135,10 +142,13 @@ impl<'a> Relief<'a> {
         sites.filter(|(region, _)| region.in_map).map(|(_, p)| p.z)
     }
 
-    /// Heights of the ends of the edges of the map, in the order of `region_outlines`.
-    fn outline_heights(&self) -> impl Iterator<Item = f32> + '_ {
-        let ends = map_regions(self.graph).flat_map(edge_corners).flatten();
-        ends.map(|corner| self.corners[corner].z)
+    /// Lays the `map_outlines` on the ground, as an `IndexedMesh`: the frame of the map
+    /// stays at the sea level, the other vertices take the height of their corner.
+    fn outlines(&self, mut outlines: IndexedMesh) -> IndexedMesh {
+        let corners = self.corners.iter().map(|corner| corner.z);
+        let heights = [0.; FRAME_VERTICES].into_iter().chain(corners);
+        outlines.vertices = raise(outlines.vertices, heights);
+        outlines
     }
 
     /// Lays flat counterclockwise triangles on the ground: cuts them along its
@@ -309,8 +319,8 @@ mod tests {
         for map in MAPS.iter() {
             let regions = region_of_each_vertex(map.graph());
             for view in View::ALL {
-                let flat = MapMesh::flat(map, view).ground;
-                let relief = relief_mesh(map, view).ground;
+                let flat = MapMesh::flat(map, view).ground.unrolled();
+                let relief = relief_mesh(map, view).ground.unrolled();
                 assert_eq!(relief.len(), regions.len());
                 assert!(relief.iter().any(|v| v.position[2] > 0.5), "not in relief");
                 // The 2D mesh also holds the vertices it always had.
@@ -339,7 +349,7 @@ mod tests {
         for map in MAPS.iter() {
             let graph = map.graph();
             let sea_level = map.settings().sea_level;
-            let ground = relief_mesh(map, View::Biomes).ground;
+            let ground = relief_mesh(map, View::Biomes).ground.unrolled();
             let mut heights: HashMap<_, f32> = HashMap::new();
             for vertex in &ground {
                 let height = vertex.position[2];
@@ -419,7 +429,7 @@ mod tests {
         };
         let slopes = |towards| {
             let graph = roof(towards);
-            let ground = Relief::new(&graph, 0.5).ground(|_| COLOR);
+            let ground = Relief::new(&graph, 0.5).ground(|_| COLOR).unrolled();
             let (facing, opposite) = ground.split_at(ground.len() / 2);
             (brightness(facing), brightness(opposite))
         };
@@ -432,7 +442,7 @@ mod tests {
         // A flat ground keeps its color.
         let mut flat = roof(diagonal);
         flat.corners.iter_mut().for_each(|c| c.elevation = 0.85);
-        for vertex in Relief::new(&flat, 0.5).ground(|_| COLOR) {
+        for vertex in Relief::new(&flat, 0.5).ground(|_| COLOR).vertices {
             let gaps = vertex.color.iter().zip(COLOR).map(|(a, b)| (a - b).abs());
             assert!(gaps.fold(0., f32::max) < 1e-4, "{:?}", vertex.color);
         }
@@ -501,7 +511,8 @@ mod tests {
     fn assert_on_the_ground(map: &Map, view: View) {
         let flat = MapMesh::flat(map, view);
         let relief = relief_mesh(map, view);
-        let ground = Ground::new(&relief.ground);
+        let ground = Ground::new(&relief.ground.unrolled());
+        let outlines = relief.outlines.unrolled();
         let on_ground = |points: &[Vec3], what: &str| {
             // The ends, the middle, and the middle of every side.
             let middle = points.iter().sum::<Vec3>() / points.len() as f32;
@@ -516,7 +527,7 @@ mod tests {
             (&relief.layers, 3, "layer"),
             (&relief.sites, 1, "site"),
             // The frame of the map stays around it.
-            (&relief.outlines[FRAME_VERTICES..].to_vec(), 2, "outline"),
+            (&outlines[2 * FRAME_VERTICES..].to_vec(), 2, "outline"),
         ] {
             // Only the layers depend on the view.
             if what != "layer" && view != View::default() {
@@ -529,7 +540,9 @@ mod tests {
             }
         }
         assert_eq!(relief.sites.len(), flat.sites.len());
-        assert_eq!(relief.outlines.len(), flat.outlines.len());
+        assert_eq!(relief.outlines.indices, flat.outlines.indices);
+        let frame = &relief.outlines.vertices[..FRAME_VERTICES];
+        assert!(frame.iter().all(|v| v.position[2] == 0.), "raised frame");
         // Nothing is lost, except what sticks out of the map.
         let (drawn, whole) = (flat_area(&relief.layers), flat_area(&flat.layers));
         let kept = drawn / whole;
