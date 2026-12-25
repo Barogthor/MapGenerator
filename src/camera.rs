@@ -231,6 +231,12 @@ impl OrbitCamera {
         self.target = self.target.map(|x| x.clamp(-bound, bound));
     }
 
+    /// Returns the angle of the horizontal gaze, as a `f32` in radians clockwise from the
+    /// north.
+    pub fn heading(&self) -> f32 {
+        self.heading
+    }
+
     /// Turns around the target by `offset: Vec2` in radians: to the right the near side of
     /// the map goes right, and down the map is seen from higher.
     pub fn turn(&mut self, offset: Vec2) {

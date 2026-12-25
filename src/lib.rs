@@ -457,6 +457,67 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
     egui.available_rect()
 }
 
+/// Radius of the compass, in points.
+const COMPASS_RADIUS: f32 = 30.;
+
+/// Direction on the screen of a direction of the map, as an `egui::Vec2` of the same
+/// length: `angle: f32` in degrees counterclockwise from the east, seen by a gaze turned
+/// by `heading: f32`, in radians clockwise from the north.
+fn compass_direction(angle: f32, heading: f32) -> egui::Vec2 {
+    // Clockwise from the top of the screen, whose y axis goes down.
+    let (sin, cos) = (std::f32::consts::FRAC_PI_2 - angle.to_radians() - heading).sin_cos();
+    egui::vec2(sin, -cos)
+}
+
+/// Draws a compass in the top right corner of the `free: Rect` area left to the map, turned
+/// with the `heading: f32` of the gaze, in radians clockwise from the north: 0 from above.
+/// Its arrow follows the wind of the `drawn: &MapSettings` of the map, when it has one; a
+/// faint one shows that of the `next: &MapSettings` generation while it differs.
+pub fn show_compass(
+    egui: &Context,
+    free: Rect,
+    heading: f32,
+    drawn: &MapSettings,
+    next: &MapSettings,
+) {
+    let margin = COMPASS_RADIUS + 26.;
+    let center = free.right_top() + egui::vec2(-margin, margin);
+    if !free.contains(center + egui::vec2(-margin, margin)) {
+        return;
+    }
+    let painter = egui.layer_painter(egui::LayerId::background());
+    let ink = Color32::from_gray(235);
+    painter.circle(
+        center,
+        COMPASS_RADIUS,
+        Color32::from_black_alpha(150),
+        egui::Stroke::new(1.5_f32, ink),
+    );
+    for (cardinal, angle) in [("E", 0.), ("N", 90.), ("W", 180.), ("S", 270.)] {
+        let direction = compass_direction(angle, heading);
+        let tick = [COMPASS_RADIUS - 5., COMPASS_RADIUS].map(|radius| center + radius * direction);
+        painter.line_segment(tick, egui::Stroke::new(1.5_f32, ink));
+        painter.text(
+            center + (COMPASS_RADIUS + 11.) * direction,
+            egui::Align2::CENTER_CENTER,
+            cardinal,
+            egui::FontId::proportional(13.),
+            ink,
+        );
+    }
+    let arrow = |settings: &MapSettings, color: Color32| {
+        let half = (COMPASS_RADIUS - 8.) * compass_direction(settings.wind_angle, heading);
+        painter.arrow(center - half, 2. * half, egui::Stroke::new(2.5_f32, color));
+    };
+    let wind = |settings: &MapSettings| (settings.wind > 0.).then_some(settings.wind_angle);
+    if wind(next) != wind(drawn) && next.wind > 0. {
+        arrow(next, Color32::from_white_alpha(70));
+    }
+    if drawn.wind > 0. {
+        arrow(drawn, swatch_color(math::biomes::FRESH_WATER_COLOR.into()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,5 +829,139 @@ mod tests {
             assert_eq!(parse_percentage(text), Some(0.4), "{text:?}");
         }
         assert_eq!(parse_percentage("many"), None);
+    }
+
+    /// Shapes of the compass alone, in a free area of 600 points.
+    fn compass(heading: f32, drawn: MapSettings, next: MapSettings) -> Vec<Shape> {
+        let free = Rect::from_min_size(pos2(300., 20.), vec2(600., 600.));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(900., 620.))),
+            ..RawInput::default()
+        };
+        let context = Context::default();
+        let output = context.run(input, |egui| {
+            show_compass(egui, free, heading, &drawn, &next)
+        });
+        output.shapes.into_iter().map(|s| s.shape).collect()
+    }
+
+    fn center_of(shapes: &[Shape], label: &str) -> egui::Pos2 {
+        let found = shapes.iter().find_map(|shape| match shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(shape.visual_bounding_rect().center())
+            }
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("no {label}"))
+    }
+
+    /// Tips of the arrows of a compass: the end of the first segment of each.
+    fn arrows(shapes: &[Shape]) -> Vec<(egui::Pos2, Color32)> {
+        let thick = shapes.iter().filter_map(|shape| match shape {
+            Shape::LineSegment { points, stroke } if stroke.width == 2.5 => {
+                Some((points[1], stroke.color))
+            }
+            _ => None,
+        });
+        // A shaft, then both sides of the head, which start from the tip.
+        thick.step_by(3).collect()
+    }
+
+    #[test]
+    fn compass_directions_follow_the_map_and_the_gaze() {
+        let close = |actual: egui::Vec2, x: f32, y: f32| {
+            assert!(
+                (actual - vec2(x, y)).length() < 1e-5,
+                "{actual:?}, not ({x}, {y})"
+            );
+        };
+        // From above, the north is up and the east on the right.
+        close(compass_direction(90., 0.), 0., -1.);
+        close(compass_direction(0., 0.), 1., 0.);
+        close(compass_direction(180., 0.), -1., 0.);
+        close(compass_direction(270., 0.), 0., 1.);
+        // Looking east, the east is up and the north on the left.
+        let east = std::f32::consts::FRAC_PI_2;
+        close(compass_direction(0., east), 0., -1.);
+        close(compass_direction(90., east), -1., 0.);
+    }
+
+    #[test]
+    fn the_compass_tells_the_cardinals_and_the_wind() {
+        let wind = |wind, wind_angle| MapSettings {
+            wind,
+            wind_angle,
+            ..MapSettings::default()
+        };
+        let center = pos2(900. - 56., 20. + 56.);
+        let shapes = compass(0., wind(0.7, 0.), wind(0.7, 0.));
+        for (cardinal, x, y) in [
+            ("N", 0., -41.),
+            ("E", 41., 0.),
+            ("S", 0., 41.),
+            ("W", -41., 0.),
+        ] {
+            let offset = center_of(&shapes, cardinal) - center;
+            assert!(
+                (offset - vec2(x, y)).length() < 3.,
+                "{cardinal}: {offset:?}"
+            );
+        }
+        // The arrow points where the wind blows to: the east, then the north-west.
+        let tips = arrows(&shapes);
+        assert_eq!(tips.len(), 1, "{tips:?}");
+        assert!(
+            (tips[0].0 - center - vec2(22., 0.)).length() < 1e-3,
+            "{tips:?}"
+        );
+        let tips = arrows(&compass(0., wind(0.7, 135.), wind(0.7, 135.)));
+        let side = 22. * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (tips[0].0 - center - vec2(-side, -side)).length() < 1e-3,
+            "{tips:?}"
+        );
+
+        // The compass turns with the gaze: looking east, the north is on the left.
+        let turned = compass(std::f32::consts::FRAC_PI_2, wind(0.7, 0.), wind(0.7, 0.));
+        let offset = center_of(&turned, "N") - center;
+        assert!((offset - vec2(-41., 0.)).length() < 3., "{offset:?}");
+        assert!((arrows(&turned)[0].0 - center - vec2(0., -22.)).length() < 1e-3);
+    }
+
+    #[test]
+    fn the_compass_tells_the_wind_of_the_map_from_the_next_one() {
+        let wind = |wind, wind_angle| MapSettings {
+            wind,
+            wind_angle,
+            ..MapSettings::default()
+        };
+        // No wind, no arrow, whatever the angle.
+        assert!(arrows(&compass(0., wind(0., 0.), wind(0., 90.))).is_empty());
+        // A faint arrow for the next map, under that of the map.
+        let tips = arrows(&compass(0., wind(0.7, 0.), wind(0.7, 90.)));
+        assert_eq!(tips.len(), 2, "{tips:?}");
+        assert!(tips[0].1.a() < tips[1].1.a(), "{tips:?}");
+        assert!(
+            tips[0].0.y < tips[1].0.y,
+            "the faint arrow is not that of the north"
+        );
+        // Another share of the same wind moves no arrow.
+        assert_eq!(arrows(&compass(0., wind(0.7, 0.), wind(0.2, 0.))).len(), 1);
+        // A wind to come on a map without one, then the other way round.
+        let tips = arrows(&compass(0., wind(0., 0.), wind(0.5, 0.)));
+        assert!(tips.len() == 1 && tips[0].1.a() < 255, "{tips:?}");
+        let tips = arrows(&compass(0., wind(0.5, 0.), wind(0., 0.)));
+        assert!(tips.len() == 1 && tips[0].1.a() == 255, "{tips:?}");
+    }
+
+    #[test]
+    fn the_compass_needs_room() {
+        let context = Context::default();
+        let settings = MapSettings::default();
+        let output = context.run(RawInput::default(), |egui| {
+            let narrow = Rect::from_min_size(pos2(0., 0.), vec2(100., 400.));
+            show_compass(egui, narrow, 0., &settings, &settings);
+        });
+        assert!(output.shapes.is_empty());
     }
 }

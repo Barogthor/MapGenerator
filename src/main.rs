@@ -23,8 +23,8 @@ use MapGenerator::tick::{
 };
 use MapGenerator::view::View;
 use MapGenerator::{
-    draw_params, relief_ground_params, relief_layer_params, show_window, InterfaceFocus, State,
-    UniformStorage,
+    draw_params, relief_ground_params, relief_layer_params, show_compass, show_window,
+    InterfaceFocus, State, UniformStorage,
 };
 
 const WIDTH: f32 = 1920f32;
@@ -140,6 +140,13 @@ impl App {
             let screen = egui_ctx.screen_rect();
             self.context.camera.follow(map, free, screen);
             self.context.orbit.follow(map, free, screen);
+            // The map still shows the previous display until the next event.
+            let heading = match self.context.drawn.1 {
+                true => self.context.orbit.heading(),
+                false => 0.,
+            };
+            let (drawn, next) = (self.context.map.settings(), &self.context.ui_state.settings);
+            show_compass(egui_ctx, free, heading, drawn, next);
         });
 
         let mut frame = self.display.draw();
