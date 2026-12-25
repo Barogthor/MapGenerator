@@ -123,12 +123,13 @@ pub fn map_outlines(edges: &EdgeLines, map: &Map) -> IndexedMesh {
 
 /// Triangles of what runs over the regions of a `Map` in a `View`, as a
 /// `Vec<VertexColor>`: the boundaries, movements and volcanoes of the plates, or the
-/// rivers. What runs between the cells follows their `EdgeLines`.
+/// rivers. Only the rivers follow the `EdgeLines`: the plates are an information over the
+/// map, along straight edges.
 pub fn view_layers(edges: &EdgeLines, map: &Map, view: View) -> Vec<VertexColor> {
     match view {
         View::Plates => [
-            boundary_strips(edges),
-            plate_boundaries(edges),
+            boundary_strips(map.graph()),
+            plate_boundaries(map.graph()),
             plate_arrows(map.graph()),
             volcano_marks(map.graph()),
         ]
@@ -284,27 +285,31 @@ pub fn plate_arrows(graph: &MapGraph) -> Vec<VertexColor> {
         .collect()
 }
 
-/// Draws the boundaries between the plates: a `Vec<VertexColor>` of one thick line along
-/// the `EdgeLines` per edge between two cells of different plates.
-pub fn plate_boundaries(edges: &EdgeLines) -> Vec<VertexColor> {
+/// Draws the boundaries between the plates: a `Vec<VertexColor>` of two
+/// counterclockwise triangles per edge between two cells of different plates.
+pub fn plate_boundaries(graph: &MapGraph) -> Vec<VertexColor> {
     /// Width of the lines, in map units.
     const WIDTH: f32 = 0.3;
 
-    let lines = edges.graph().plate_edges().flat_map(|edge| {
-        let line = edges.line(edge.corners);
-        thick_line(line, WIDTH, BOUNDARY_Z, PresetColors::BLACK.into())
+    let edges = graph.plate_edges().map(|edge| edge.corners);
+    let lines = edges.flat_map(|corners| {
+        let ends = corners.map(|id| graph.corners[id].pos);
+        thick_line(
+            ends.into_iter(),
+            WIDTH,
+            BOUNDARY_Z,
+            PresetColors::BLACK.into(),
+        )
     });
     lines.collect()
 }
 
 /// Colors both sides of the boundaries between the plates: a `Vec<VertexColor>` of
-/// two triangles per side of a segment of the `EdgeLines`, in the color of the
-/// `BoundaryKind` of its cell.
-pub fn boundary_strips(edges: &EdgeLines) -> Vec<VertexColor> {
+/// two triangles per side of an edge, in the color of the `BoundaryKind` of its cell.
+pub fn boundary_strips(graph: &MapGraph) -> Vec<VertexColor> {
     /// Width of a strip, in map units: the same at every size of the map.
     const WIDTH: f32 = 0.6;
 
-    let graph = edges.graph();
     // Both sides of every edge: the cell, and the ends counterclockwise around it.
     let sides = graph.plate_edges().flat_map(|edge| {
         let ([first, second], [from, to]) = (edge.regions, edge.corners);
@@ -324,28 +329,22 @@ pub fn boundary_strips(edges: &EdgeLines) -> Vec<VertexColor> {
         }
     }
 
-    let mut vertices = Vec::with_capacity(6 * edges.segments() * sides.len());
+    let mut vertices = Vec::with_capacity(6 * sides.len());
     for (region, ends) in sides {
         let Some(boundary) = region.boundary else {
             continue;
         };
+        let [from, to] = ends.map(|id| graph.corners[id].pos);
         let [inner_from, inner_to] = ends.map(|id| {
             let normal = normals[&(region.plate, id)].try_normalize(f32::EPSILON);
             graph.corners[id].pos + WIDTH * normal.unwrap_or_default()
         });
         let color = boundary_color(boundary.kind);
-        // Only the side along the edge is broken: the other one stays straight.
-        let line = edges.line(ends).enumerate().map(|(i, outer)| {
-            let ratio = i as f32 / edges.segments() as f32;
-            (outer, inner_from * (1. - ratio) + inner_to * ratio)
-        });
-        for ((from, inner_from), (to, inner_to)) in line.clone().zip(line.skip(1)) {
-            for [a, b, c] in [[from, to, inner_to], [from, inner_to, inner_from]] {
-                // Small cells zigzag within the strip, and may turn a triangle over.
-                let clockwise = (b - a).perp(&(c - a)) < 0.;
-                let triangle = if clockwise { [a, c, b] } else { [a, b, c] };
-                vertices.extend(triangle.map(|p| VertexColor::new(p.x, p.y, STRIP_Z, color)));
-            }
+        for [a, b, c] in [[from, to, inner_to], [from, inner_to, inner_from]] {
+            // Small cells zigzag within the strip, and may turn a triangle over.
+            let clockwise = (b - a).perp(&(c - a)) < 0.;
+            let triangle = if clockwise { [a, c, b] } else { [a, b, c] };
+            vertices.extend(triangle.map(|p| VertexColor::new(p.x, p.y, STRIP_Z, color)));
         }
     }
     vertices
@@ -807,7 +806,7 @@ mod tests {
         }
         assert!(expected.len() > 200, "{} edges", expected.len());
 
-        let vertices = plate_boundaries(&EdgeLines::straight(graph));
+        let vertices = plate_boundaries(graph);
         assert_eq!(vertices.len(), 6 * expected.len(), "one quad per edge");
         let quads: Vec<Vec<_>> = vertices
             .chunks(6)
@@ -856,7 +855,7 @@ mod tests {
                     }
                 }
             }
-            let strips = boundary_strips(&EdgeLines::straight(graph));
+            let strips = boundary_strips(graph);
             assert_eq!(strips.len(), 6 * sides.len(), "size {size}");
             let mut quads: HashMap<_, Vec<_>> = HashMap::new();
             for quad in strips.chunks(6) {
@@ -891,7 +890,7 @@ mod tests {
             assert!((0.3..0.8).contains(&width), "size {size}: {width} wide");
             // Over the outlines, under the black line between the plates.
             let outline = region_outlines(&EdgeLines::straight(graph)).vertices[0].position[2];
-            let line = plate_boundaries(&EdgeLines::straight(graph))[0].position[2];
+            let line = plate_boundaries(graph)[0].position[2];
             let between = |v: &VertexColor| outline < v.position[2] && v.position[2] < line;
             assert!(strips.iter().all(between));
         }
@@ -1255,7 +1254,7 @@ mod tests {
             layers
         };
 
-        // Rivers and boundaries: as wide as before, along the pieces of their edges.
+        // Rivers along the pieces of their edges, boundaries along the straight ones.
         let rivers = graph.corners.iter().enumerate();
         let rivers = rivers.filter(|(_, corner)| corner.river_flow > 0);
         let rivers = rivers.filter_map(|(id, corner)| {
@@ -1263,21 +1262,25 @@ mod tests {
             Some(([id, corner.downhill?], width))
         });
         let boundaries = graph.plate_edges().map(|edge| (edge.corners, 0.3));
-        let layers: [(&str, Vec<_>, Vec<_>, [f32; 3]); 2] = [
+        // The rivers are part of the land, the plates only an information over it.
+        let straight = EdgeLines::straight(graph);
+        let layers: [(&str, EdgeLines, Vec<_>, Vec<_>, [f32; 3]); 2] = [
             (
                 "river",
+                edges,
                 rivers.collect(),
                 drawn(View::Biomes, OVERLAY_Z),
                 FRESH_WATER_COLOR.into(),
             ),
             (
                 "boundary",
+                straight,
                 boundaries.collect(),
                 drawn(View::Plates, BOUNDARY_Z),
                 PresetColors::BLACK.into(),
             ),
         ];
-        for (what, drawn_edges, triangles, color) in layers {
+        for (what, edges, drawn_edges, triangles, color) in layers {
             assert!(
                 drawn_edges.len() > 20,
                 "{name}: {} {what}",
@@ -1299,12 +1302,18 @@ mod tests {
             }
         }
 
-        // Strips: each side of the pieces has the color of its cell, without any hole.
+        // Strips: each side of the straight edges has the color of its cell, without any hole.
         let strips = drawn(View::Plates, STRIP_Z);
         let painting = Painting::new(&strips);
-        let (mut count, mut other) = (0, 0);
+        let (mut count, mut other, mut hidden) = (0, 0, vec![]);
         for edge in graph.plate_edges() {
+            // They hide the irregular line between the cells of both plates.
             let line: Vec<_> = edges.line(edge.corners).collect();
+            let middles = line.windows(2).map(|piece| (piece[0] + piece[1]) / 2.);
+            for point in line.iter().copied().chain(middles) {
+                hidden.push(painting.color_at(point).is_some());
+            }
+            let line: Vec<_> = straight.line(edge.corners).collect();
             for piece in line.windows(2) {
                 let along = piece[1] - piece[0];
                 let Some(left) = Vec2::new(-along.y, along.x).try_normalize(1e-3) else {
@@ -1332,6 +1341,8 @@ mod tests {
         });
         let width = drawn.sum::<f32>() / lengths.sum::<f32>();
         assert!((0.3..0.8).contains(&width), "{name}: {width} wide");
+        let shown = hidden.iter().filter(|hidden| !**hidden).count();
+        assert_eq!(shown, 0, "{name}: {shown} of {} points shown", hidden.len());
         assert!(count > 1000, "{name}: {count} strips");
         assert!(
             other as f32 <= 0.02 * count as f32,

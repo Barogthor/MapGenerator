@@ -252,7 +252,16 @@ impl<'a> Relief<'a> {
                     if apart(0) || apart(1) {
                         continue;
                     }
-                    let piece = clip(&points, [a, b, c]);
+                    let mut piece = clip(&points, [a, b, c]);
+                    // The rounding takes a piece out of the thinnest triangles, those of a
+                    // wall between two close corners. The straight edges of the largest
+                    // maps keep the exact mesh they had.
+                    if self.segments > 1 {
+                        let (least, most) = (a.inf(&b).inf(&c), a.sup(&b).sup(&c));
+                        for point in &mut piece {
+                            *point = point.sup(&least).inf(&most);
+                        }
+                    }
                     // A convex piece is a fan of triangles around its first point.
                     for i in 2..piece.len() {
                         vertices.extend([0, i - 1, i].map(|i| {
