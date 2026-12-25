@@ -27,18 +27,35 @@ const BOUNDARY_Z: f32 = 1.5;
 const STRIP_Z: f32 = 1.25;
 
 /// Number of vertices of the frame of the map, at the start of `MapMesh::outlines`.
-pub(crate) const FRAME_VERTICES: usize = 8;
+pub(crate) const FRAME_VERTICES: usize = 4;
+
+/// Vertices shared by the shapes drawn from them: every shape lists its own by their
+/// index, a `u32` as the largest maps hold more than `u16::MAX` vertices.
+#[derive(Clone, Debug, Default)]
+pub struct IndexedMesh {
+    pub vertices: Vec<VertexColor>,
+    /// Indices in `vertices`: three per triangle, or two per line.
+    pub indices: Vec<u32>,
+}
+
+impl IndexedMesh {
+    /// Vertices in the order they are drawn, one per index: a `Vec<VertexColor>`.
+    pub fn unrolled(&self) -> Vec<VertexColor> {
+        let drawn = self.indices.iter();
+        drawn.map(|&index| self.vertices[index as usize]).collect()
+    }
+}
 
 /// Everything drawn for a map, as vertices.
 pub struct MapMesh {
     /// Triangles filling the regions.
-    pub ground: Vec<VertexColor>,
+    pub ground: IndexedMesh,
     /// Triangles of what runs over the regions, in the order they cover each other.
     pub layers: Vec<VertexColor>,
     /// One point per region.
     pub sites: Vec<VertexColor>,
     /// Lines: the frame of the map, then the edges of the regions.
-    pub outlines: Vec<VertexColor>,
+    pub outlines: IndexedMesh,
 }
 
 impl MapMesh {
@@ -54,9 +71,17 @@ impl MapMesh {
     }
 }
 
-/// Outlines of a `Map` seen from above, as a `Vec<VertexColor>`: its frame, then its cells.
-pub fn map_outlines(map: &Map) -> Vec<VertexColor> {
-    [map_frame(map.get_boundary()), region_outlines(map.graph())].concat()
+/// Outlines of a `Map` seen from above, as an `IndexedMesh` of lines: the
+/// `FRAME_VERTICES` of its frame, then one vertex per corner of its graph.
+pub fn map_outlines(map: &Map) -> IndexedMesh {
+    let mut outlines = map_frame(map.get_boundary());
+    let cells = region_outlines(map.graph());
+    outlines.vertices.extend(cells.vertices);
+    let indices = cells.indices.iter();
+    outlines
+        .indices
+        .extend(indices.map(|index| index + FRAME_VERTICES as u32));
+    outlines
 }
 
 /// Triangles of what runs over the regions in a `View`, as a `Vec<VertexColor>`:
@@ -74,44 +99,87 @@ pub fn view_layers(map: &Map, view: View) -> Vec<VertexColor> {
     }
 }
 
-/// Outlines the `Boundary` of the map: a `Vec<VertexColor>` of two vertices per side.
-fn map_frame(boundary: &Boundary) -> Vec<VertexColor> {
+/// Outlines the `Boundary` of the map: an `IndexedMesh` of one line per side, between
+/// its `FRAME_VERTICES` corners.
+fn map_frame(boundary: &Boundary) -> IndexedMesh {
     let corners = [
         boundary.top_left(),
         boundary.top_right(),
         boundary.bottom_right(),
         boundary.bottom_left(),
     ];
-    let sides = (0..4).flat_map(|i| [corners[i], corners[(i + 1) % 4]]);
-    sides
-        .map(|pos| VertexColor::new(pos.x, pos.y, 1.0, PresetColors::TEAL.into()))
-        .collect()
+    let vertices =
+        corners.map(|pos| VertexColor::new(pos.x, pos.y, 1.0, PresetColors::TEAL.into()));
+    IndexedMesh {
+        vertices: vertices.into(),
+        indices: vec![0, 1, 1, 2, 2, 3, 3, 0],
+    }
 }
 
-/// Fills every region of the map: a `Vec<VertexColor>` of counterclockwise
-/// triangles, one per edge of the cell, in the color given by `color`. Ghost
-/// regions are skipped.
-pub fn region_triangles(graph: &MapGraph, color: impl Fn(&Region) -> [f32; 3]) -> Vec<VertexColor> {
-    let mut vertices = vec![];
+/// Fills every region of the map: an `IndexedMesh` of counterclockwise triangles, one
+/// per edge of the cell, in the color given by `color`. Ghost regions are skipped.
+pub fn region_triangles(graph: &MapGraph, color: impl Fn(&Region) -> [f32; 3]) -> IndexedMesh {
+    let mut ground = FanMesh::new(graph);
     for region in map_regions(graph) {
         let color = color(region);
-        for [from, to] in edges(graph, region) {
-            for pos in [region.site, from, to] {
-                vertices.push(VertexColor::new(pos.x, pos.y, 0.0, color));
+        let corners = region
+            .corners
+            .iter()
+            .map(|&corner| graph.corners[corner].pos);
+        let points = [region.site].into_iter().chain(corners);
+        ground.push(points.map(|pos| VertexColor::new(pos.x, pos.y, 0.0, color)));
+    }
+    ground.0
+}
+
+/// Triangles filling the regions of a map, each one as a fan around its site: the
+/// vertices of a region are its site, then its corners, shared by its triangles.
+pub(crate) struct FanMesh(pub IndexedMesh);
+
+impl FanMesh {
+    /// An empty mesh, with the room the regions of a `MapGraph` take.
+    pub(crate) fn new(graph: &MapGraph) -> Self {
+        let corners: usize = map_regions(graph).map(|region| region.corners.len()).sum();
+        Self(IndexedMesh {
+            vertices: Vec::with_capacity(map_regions(graph).count() + corners),
+            indices: Vec::with_capacity(3 * corners),
+        })
+    }
+
+    /// Adds a region: its site, then its corners counterclockwise. One triangle per
+    /// edge is drawn, from the site to both ends of the edge.
+    pub(crate) fn push(&mut self, region: impl Iterator<Item = VertexColor>) {
+        let IndexedMesh { vertices, indices } = &mut self.0;
+        let site = vertices.len() as u32;
+        vertices.extend(region);
+        let corners = vertices.len() as u32 - site - 1;
+        for edge in 0..corners {
+            indices.extend([site, site + 1 + edge, site + 1 + (edge + 1) % corners]);
+        }
+    }
+}
+
+/// Outlines every region of the map: an `IndexedMesh` of one line per cell edge, each
+/// edge once, between one vertex per corner of the graph. Ghost regions are skipped.
+pub fn region_outlines(graph: &MapGraph) -> IndexedMesh {
+    let corners = graph.corners.iter().map(|corner| corner.pos);
+    let vertices =
+        corners.map(|pos| VertexColor::new(pos.x, pos.y, 1.0, PresetColors::BLACK.into()));
+    let mut indices = Vec::with_capacity(6 * map_regions(graph).count());
+    for (id, region) in graph.regions.iter().enumerate().filter(|(_, r)| r.in_map) {
+        // The first edge is shared with the second neighbor, see `Region::corners`.
+        let neighbors = region.neighbors.iter().cycle().skip(1);
+        for (ends, &neighbor) in edge_corners(region).zip(neighbors) {
+            // An edge between two cells of the map is drawn by the first one only.
+            if id < neighbor || !graph.regions[neighbor].in_map {
+                indices.extend(ends.map(|corner| corner as u32));
             }
         }
     }
-    vertices
-}
-
-/// Outlines every region of the map: a `Vec<VertexColor>` holding two vertices
-/// per cell edge, as expected by a `LinesList`. Ghost regions are skipped.
-pub fn region_outlines(graph: &MapGraph) -> Vec<VertexColor> {
-    map_regions(graph)
-        .flat_map(|region| edges(graph, region))
-        .flatten()
-        .map(|pos| VertexColor::new(pos.x, pos.y, 1.0, PresetColors::BLACK.into()))
-        .collect()
+    IndexedMesh {
+        vertices: vertices.collect(),
+        indices,
+    }
 }
 
 /// Sites of the regions of the map, one `VertexColor` each. Ghost regions are skipped.
@@ -125,8 +193,9 @@ pub fn region_sites(graph: &MapGraph) -> Vec<VertexColor> {
 /// Draws the rivers: a `Vec<VertexColor>` of two counterclockwise triangles per
 /// corner a river leaves. `cell_side: f32` is the side of a cell in map units.
 pub fn river_triangles(graph: &MapGraph, cell_side: f32) -> Vec<VertexColor> {
-    let mut vertices = vec![];
-    for corner in graph.corners.iter().filter(|c| c.river_flow > 0) {
+    let rivers = graph.corners.iter().filter(|c| c.river_flow > 0);
+    let mut vertices = Vec::with_capacity(6 * rivers.clone().count());
+    for corner in rivers {
         let Some(next) = corner.downhill else {
             continue;
         };
@@ -195,7 +264,7 @@ pub fn boundary_strips(graph: &MapGraph) -> Vec<VertexColor> {
         }
     }
 
-    let mut vertices = vec![];
+    let mut vertices = Vec::with_capacity(6 * sides.len());
     for (region, ends) in sides {
         let Some(boundary) = region.boundary else {
             continue;
@@ -284,6 +353,7 @@ pub(crate) fn map_regions(graph: &MapGraph) -> impl Iterator<Item = &Region> {
 }
 
 /// Positions of both ends of every edge of a region, counterclockwise.
+#[cfg(test)]
 fn edges<'a>(graph: &'a MapGraph, region: &'a Region) -> impl Iterator<Item = [Vec2; 2]> + 'a {
     edge_corners(region).map(|ends| ends.map(|corner| graph.corners[corner].pos))
 }
@@ -315,9 +385,11 @@ mod tests {
             pos: Vec2::new(x, y),
             ..Corner::default()
         };
-        let region = |x, y, in_map, corners| Region {
+        let region = |x, y, in_map, corners: Vec<usize>| Region {
             site: Vec2::new(x, y),
             in_map,
+            // Each cell only has the other one around it.
+            neighbors: vec![usize::from(!in_map); corners.len()],
             corners,
             color: if in_map { MAP_COLOR } else { [1.; 3] },
             ..Region::default()
@@ -380,7 +452,7 @@ mod tests {
     #[test]
     fn a_cell_is_filled_exactly_once() {
         let graph = square_and_ghost();
-        let mut triangles = region_triangles(&graph, |r| r.color);
+        let mut triangles = region_triangles(&graph, |r| r.color).unrolled();
         triangles.retain(|v| v.color == MAP_COLOR);
         let outline: Vec<_> = graph.corners[..4].iter().map(|c| c.pos).collect();
         assert_filled(&triangles, graph.regions[1].site, &outline);
@@ -389,13 +461,15 @@ mod tests {
     #[test]
     fn ghost_cells_are_never_drawn() {
         let graph = square_and_ghost();
-        assert_eq!(region_triangles(&graph, |r| r.color).len(), 3 * 4);
-        assert_eq!(region_outlines(&graph).len(), 2 * 4);
+        let ground = region_triangles(&graph, |r| r.color);
+        // The site and the corners of the square are shared by its triangles.
+        assert_eq!((ground.vertices.len(), ground.indices.len()), (5, 3 * 4));
+        assert_eq!(region_outlines(&graph).indices.len(), 2 * 4);
         assert_eq!(region_sites(&graph).len(), 1);
-        for vertex in region_triangles(&graph, |r| r.color) {
+        for vertex in ground.vertices {
             assert_eq!(vertex.color, MAP_COLOR);
         }
-        for vertex in region_outlines(&graph) {
+        for vertex in region_outlines(&graph).unrolled() {
             assert_ne!(position(&vertex), graph.corners[4].pos);
         }
         let sites = region_sites(&graph);
@@ -405,12 +479,57 @@ mod tests {
     #[test]
     fn outlines_list_both_ends_of_every_edge() {
         let graph = square_and_ghost();
-        let outlines = region_outlines(&graph);
+        let outlines = region_outlines(&graph).unrolled();
         let edges: Vec<_> = outlines.chunks(2).map(|e| [&e[0], &e[1]]).collect();
         let edges: Vec<_> = edges.iter().map(|e| e.map(position)).collect();
         let pos = |c: usize| graph.corners[c].pos;
         let expected = [[0, 1], [1, 2], [2, 3], [3, 0]].map(|e| e.map(pos));
         assert_eq!(edges, expected);
+    }
+
+    #[test]
+    fn every_edge_of_a_real_map_is_outlined_once() {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        let map = new_map(boundary, MapSettings::default());
+        let graph = map.graph();
+        // Ends of every edge of the cells of the map, whatever the cell and the way around it.
+        let sides = map_regions(graph).flat_map(edge_corners);
+        let mut expected: Vec<_> = sides
+            .map(|[from, to]| [from.min(to), from.max(to)])
+            .collect();
+        let sides = expected.len();
+        expected.sort();
+        expected.dedup();
+        assert!(
+            expected.len() < sides * 6 / 10,
+            "most edges lie between two cells"
+        );
+
+        let outlines = region_outlines(graph);
+        let lines = outlines.indices.chunks(2);
+        let mut drawn: Vec<_> = lines
+            .map(|l| [l[0].min(l[1]), l[0].max(l[1])].map(|i| i as usize))
+            .collect();
+        drawn.sort();
+        assert_eq!(drawn, expected);
+        // Each vertex is the corner of its index.
+        assert_eq!(outlines.vertices.len(), graph.corners.len());
+        for (vertex, corner) in outlines.vertices.iter().zip(&graph.corners) {
+            assert_eq!(position(vertex), corner.pos);
+        }
+        // The frame comes first, and moves the corners after it.
+        let whole = map_outlines(&map);
+        assert_eq!(
+            whole.indices.len(),
+            2 * FRAME_VERTICES + outlines.indices.len()
+        );
+        assert_eq!(
+            whole.unrolled()[2 * FRAME_VERTICES..]
+                .iter()
+                .map(position)
+                .collect::<Vec<_>>(),
+            outlines.unrolled().iter().map(position).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -421,7 +540,7 @@ mod tests {
         let cells: Vec<_> = graph.regions.iter().filter(|r| r.in_map).collect();
         assert!(!cells.is_empty(), "no region in the map");
 
-        let triangles = region_triangles(graph, |r| r.color);
+        let triangles = region_triangles(graph, |r| r.color).unrolled();
         let mut rest = &triangles[..];
         for region in cells {
             let outline: Vec<_> = region
@@ -520,7 +639,7 @@ mod tests {
     #[test]
     fn rivers_cover_the_outlines() {
         let graph = river(&[(0., 0., 1), (1., 0., 1)]);
-        let outline = region_outlines(&square_and_ghost())[0].position[2];
+        let outline = region_outlines(&square_and_ghost()).vertices[0].position[2];
         assert!(river_triangles(&graph, 1.)
             .iter()
             .all(|v| v.position[2] > outline));
@@ -571,7 +690,7 @@ mod tests {
             assert!(area(&points) >= 0., "clockwise triangle, culled");
         }
         // Over the outlines, under the arrows.
-        let outline = region_outlines(graph)[0].position[2];
+        let outline = region_outlines(graph).vertices[0].position[2];
         let arrow = plate_arrows(graph)[0].position[2];
         let between = |v: &VertexColor| outline < v.position[2] && v.position[2] < arrow;
         assert!(vertices.iter().all(between));
@@ -632,7 +751,7 @@ mod tests {
             let width = drawn / length;
             assert!((0.3..0.8).contains(&width), "size {size}: {width} wide");
             // Over the outlines, under the black line between the plates.
-            let outline = region_outlines(graph)[0].position[2];
+            let outline = region_outlines(graph).vertices[0].position[2];
             let line = plate_boundaries(graph)[0].position[2];
             let between = |v: &VertexColor| outline < v.position[2] && v.position[2] < line;
             assert!(strips.iter().all(between));
@@ -733,8 +852,9 @@ mod tests {
             MapMesh::flat(&map, View::Biomes),
             relief_mesh(&map, View::Biomes),
         ] {
+            let ground = mesh.ground.unrolled();
             for crater in &craters {
-                let center = mesh.ground.iter().filter(|v| position(v) == crater.site);
+                let center = ground.iter().filter(|v| position(v) == crater.site);
                 // Flat: the light leaves its color.
                 let gap = |v: &VertexColor| Vec3::from(v.color) - Vec3::from(lava);
                 let same = center.filter(|v| gap(v).amax() < 0.01).count();
@@ -775,7 +895,7 @@ mod tests {
             lengths.push(tips[0].norm());
         }
         assert!((lengths[0] / lengths[1] - 2.).abs() < 1e-3, "{lengths:?}");
-        let outline = region_outlines(&square_and_ghost())[0].position[2];
+        let outline = region_outlines(&square_and_ghost()).vertices[0].position[2];
         assert!(arrows.iter().all(|v| v.position[2] > outline));
     }
 }

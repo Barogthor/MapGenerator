@@ -12,7 +12,7 @@ use glium::Surface;
 use math::glm::Vec2;
 use math::map::new_map;
 use math::Boundary;
-use MapGenerator::mesh::MapMesh;
+use MapGenerator::mesh::{IndexedMesh, MapMesh};
 use MapGenerator::pipeline::{RegionPipeline, SitePipeline, WirePipeline};
 use MapGenerator::relief::relief_mesh;
 use MapGenerator::view::View;
@@ -33,18 +33,27 @@ fn main() {
     let (_window, display) = SimpleWindowBuilder::new()
         .set_window_builder(Window::default_attributes().with_visible(false))
         .build(&event_loop);
-    let mut ground = RegionPipeline::new(vec![], &display);
-    let mut layers = RegionPipeline::new(vec![], &display);
-    let mut sites = SitePipeline::new(vec![], &display);
-    let mut outlines = WirePipeline::new(vec![], &display);
+    let mut ground = RegionPipeline::new(&display);
+    let mut layers = RegionPipeline::new(&display);
+    let mut sites = SitePipeline::new(&[], &display);
+    let mut outlines = WirePipeline::new(&IndexedMesh::default(), &display);
 
-    let identity = [[1f32, 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
-    let scale = [[1f32 / 32., 0., 0., 0.], [0., 1. / 32., 0., 0.], [0., 0., 0.01, 0.], [0., 0., 0., 1.]];
+    let identity = [
+        [1f32, 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., 0., 1.],
+    ];
+    let scale = [
+        [1f32 / 32., 0., 0., 0.],
+        [0., 1. / 32., 0., 0.],
+        [0., 0., 0.01, 0.],
+        [0., 0., 0., 1.],
+    ];
     let mut uniforms = UniformStorage::default();
     uniforms.add("vp", scale.as_uniform_value());
     uniforms.add("model", identity.as_uniform_value());
 
-    let bytes = std::mem::size_of::<VertexColor>();
     for in_relief in [false, true] {
         for view in View::ALL {
             let start = Instant::now();
@@ -54,12 +63,20 @@ fn main() {
                 MapMesh::flat(&map, view)
             };
             let built = start.elapsed();
-            let counts = [&mesh.ground, &mesh.layers, &mesh.sites, &mesh.outlines].map(Vec::len);
+            let vertices = [
+                mesh.ground.vertices.len(),
+                mesh.layers.len(),
+                mesh.sites.len(),
+                mesh.outlines.vertices.len(),
+            ];
+            let indices = [mesh.ground.indices.len(), mesh.outlines.indices.len()];
+            let bytes = vertices.iter().sum::<usize>() * size_of::<VertexColor>()
+                + indices.iter().sum::<usize>() * size_of::<u32>();
             let start = Instant::now();
-            ground.update_vertexes(&display, mesh.ground);
-            layers.update_vertexes(&display, mesh.layers);
-            sites.update_vertexes(&display, mesh.sites);
-            outlines.update_vertexes(&display, mesh.outlines);
+            ground.update_indexed(&display, &mesh.ground);
+            layers.update_vertexes(&display, &mesh.layers);
+            sites.update_vertexes(&display, &mesh.sites);
+            outlines.update_vertexes(&display, &mesh.outlines);
             display.finish();
             let uploaded = start.elapsed();
             let mut frames = vec![];
@@ -76,13 +93,18 @@ fn main() {
                 frame.finish().unwrap();
             }
             frames.sort();
-            let total: usize = counts.iter().sum();
             println!(
-                "{} {view:?}: mesh {built:.0?}, upload {uploaded:.0?}, frame {:.1?}; vertices: ground {}, layers {}, sites {}, outlines {} ({} MB)",
+                "{} {view:?}: mesh {built:.0?}, upload {uploaded:.0?}, frame {:.1?}; vertices: \
+                 ground {} (+{} indices), layers {}, sites {}, outlines {} (+{} indices): {} MB",
                 if in_relief { "3D" } else { "2D" },
                 frames[frames.len() / 2],
-                counts[0], counts[1], counts[2], counts[3],
-                total * bytes / 1_000_000,
+                vertices[0],
+                indices[0],
+                vertices[1],
+                vertices[2],
+                vertices[3],
+                indices[1],
+                bytes / 1_000_000,
             );
         }
     }

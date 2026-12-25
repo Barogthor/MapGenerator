@@ -63,10 +63,12 @@ fn main() {
     let input = Input::create();
     let binding = Binding::create();
 
-    let region_pipeline = RegionPipeline::new(mesh.ground, &display);
-    let layer_pipeline = RegionPipeline::new(mesh.layers, &display);
-    let site_pipeline = SitePipeline::new(mesh.sites, &display);
-    let wire_pipeline = WirePipeline::new(mesh.outlines, &display);
+    let mut region_pipeline = RegionPipeline::new(&display);
+    region_pipeline.update_indexed(&display, &mesh.ground);
+    let mut layer_pipeline = RegionPipeline::new(&display);
+    layer_pipeline.update_vertexes(&display, &mesh.layers);
+    let site_pipeline = SitePipeline::new(&mesh.sites, &display);
+    let wire_pipeline = WirePipeline::new(&mesh.outlines, &display);
 
     let camera = MapCamera::default();
     // let (mut w, mut h) = (
@@ -196,12 +198,14 @@ impl App {
         let display = &self.display;
         context
             .region_pipeline
-            .update_vertexes(display, mesh.ground);
-        context.layer_pipeline.update_vertexes(display, mesh.layers);
-        context.site_pipeline.update_vertexes(display, mesh.sites);
+            .update_indexed(display, &mesh.ground);
+        context
+            .layer_pipeline
+            .update_vertexes(display, &mesh.layers);
+        context.site_pipeline.update_vertexes(display, &mesh.sites);
         context
             .wire_pipeline
-            .update_vertexes(display, mesh.outlines);
+            .update_vertexes(display, &mesh.outlines);
     }
 
     /// Draws the map from above: the height of the vertices sorts them.
