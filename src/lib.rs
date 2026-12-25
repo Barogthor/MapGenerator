@@ -150,6 +150,27 @@ impl Default for State {
     }
 }
 
+/// Inputs the interface keeps for itself: the map must not react to them too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterfaceFocus {
+    /// `true` while a widget reads the keys, or a list or a picker is open: Escape
+    /// closes it, the arrows and the letters go to it.
+    pub keyboard: bool,
+    /// `true` while the pointer is over a panel or a list: the wheel scrolls it.
+    pub pointer: bool,
+}
+
+impl InterfaceFocus {
+    /// Reads what the interface of an `egui::Context` keeps, as an `InterfaceFocus`.
+    /// To call when an event arrives: the interface only handles it at the next frame.
+    pub fn of(egui: &Context) -> Self {
+        Self {
+            keyboard: egui.wants_keyboard_input() || egui.memory(|memory| memory.any_popup_open()),
+            pointer: egui.is_pointer_over_area(),
+        }
+    }
+}
+
 fn label<'a>(title: &'a str) -> impl Widget + 'a {
     let label = format!("{title}:");
     move |ui: &mut Ui| ui.label(label)
@@ -463,6 +484,44 @@ mod tests {
             }
             _ => None,
         })
+    }
+
+    #[test]
+    fn the_interface_keeps_the_inputs_it_uses() {
+        let context = Context::default();
+        let mut state = State::default();
+        let mut free = Rect::NOTHING;
+        // An event, then the frame after it: the interface reacts one frame late.
+        let mut after = |events: Vec<egui::Event>| {
+            for events in [events, vec![]] {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 680.))),
+                    events,
+                    ..RawInput::default()
+                };
+                let _ = context.run(input, |egui| free = show_window(egui, &mut state));
+            }
+            (InterfaceFocus::of(&context), free)
+        };
+        let (focus, free) = after(vec![]);
+        assert_eq!(focus, InterfaceFocus::default());
+
+        // Over the map, the wheel and the keys are for the camera.
+        let (focus, _) = after(vec![egui::Event::PointerMoved(free.center())]);
+        assert_eq!(focus, InterfaceFocus::default());
+        // Over the panel of the settings, the wheel is for the interface.
+        let (focus, _) = after(vec![egui::Event::PointerMoved(pos2(20., free.center().y))]);
+        assert!(focus.pointer && !focus.keyboard, "{focus:?}");
+
+        // Tab gives the keys to a widget: the arrows then change its value.
+        let (focus, _) = after(vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(focus.keyboard, "{focus:?}");
     }
 
     #[test]
