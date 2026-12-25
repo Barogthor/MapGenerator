@@ -304,7 +304,7 @@ mod tests {
     use crate::{show_window, State};
     use egui::{pos2, vec2, Context, RawInput};
     use math::glm::{vec4, Mat4, Vec3};
-    use math::map::{new_map, Map, MapSettings, ReliefSource, MAP_SIZES};
+    use math::map::{new_map, Map, MapSettings, ReliefSource, TESTED_SIZES};
 
     /// Windows in points: the default one, a smaller one, and the default one
     /// on a screen scaled to 150 %.
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn the_whole_map_fits_the_view() {
-        for map in MAP_SIZES.map(map) {
+        for map in TESTED_SIZES.map(map) {
             for window in SHAPES {
                 let (free, screen) = areas(window);
                 let mut camera = MapCamera::default();
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn the_whole_relief_fits_the_view() {
-        for size in MAP_SIZES {
+        for size in TESTED_SIZES {
             let settings = MapSettings {
                 seed: 4000,
                 size,

@@ -122,7 +122,7 @@ mod tests {
     use super::*;
     use crate::boundaries::BoundaryKind::{self, *};
     use crate::graph::Region;
-    use crate::map::{ReliefSource, MAP_SIZES};
+    use crate::map::{ReliefSource, TESTED_SIZES};
     use crate::plates::tests::{check_all, generate, small};
     use crate::water::assign_water;
 
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn erosion_is_alike_at_every_size() {
         // Mean share of their height above the sea that the mountains keep.
-        let kept = MAP_SIZES.map(|size| {
+        let kept = TESTED_SIZES.map(|size| {
             let cases: Vec<_> = (1..=10)
                 .map(|seed| MapSettings {
                     size,

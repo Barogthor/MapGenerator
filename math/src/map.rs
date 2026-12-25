@@ -33,7 +33,10 @@ pub(crate) const MAP_HALF_EXTENT: f32 = 32.0;
 const GHOST_RINGS: i32 = 2;
 
 /// Sizes offered to the user, see `MapSettings::size`.
-pub const MAP_SIZES: [u32; 3] = [64, 128, 192];
+pub const MAP_SIZES: [u32; 6] = [64, 128, 192, 256, 384, 512];
+
+/// Sizes the tests generate: the larger ones take them too long.
+pub const TESTED_SIZES: [u32; 3] = [64, 128, 192];
 
 /// What the elevation comes from, chosen by the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

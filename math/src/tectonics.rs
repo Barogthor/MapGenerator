@@ -427,7 +427,7 @@ mod tests {
     use super::*;
     use crate::boundaries::{assign_boundaries, tests::two_plates};
     use crate::graph::Region;
-    use crate::map::{MapSettings, ReliefSource, MAP_SIZES};
+    use crate::map::{MapSettings, ReliefSource, TESTED_SIZES};
     use crate::plates::tests::{check_all, generate, small};
     use crate::plates::Plate;
 
@@ -592,7 +592,7 @@ mod tests {
     #[test]
     fn a_range_and_its_trench_lie_at_the_same_distance_at_every_size() {
         let slices = [-20.0..-12., -4.0..-1., 0.5..2.0, 6.0..12.];
-        let sizes = MAP_SIZES.map(|size| {
+        let sizes = TESTED_SIZES.map(|size| {
             // The noises even out over a few seeds.
             let mut means = [0.; 4];
             for seed in 1..=4 {
@@ -902,7 +902,7 @@ mod tests {
     #[test]
     fn the_excess_spreads_as_far_at_every_size() {
         // Area over 60 km, in square map units, without and with wear.
-        let areas = MAP_SIZES.map(|size| {
+        let areas = TESTED_SIZES.map(|size| {
             [0., WEAR].map(|wear| {
                 let areas = (1..=2).map(|seed| {
                     let settings = MapSettings {

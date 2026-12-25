@@ -348,11 +348,13 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     });
     ui.end_row();
     ui.add(label("Size"));
-    ui.horizontal(|ui| {
-        for size in MAP_SIZES {
-            ui.selectable_value(&mut state.settings.size, size, size.to_string());
-        }
-    });
+    egui::ComboBox::from_id_salt("size")
+        .selected_text(state.settings.size.to_string())
+        .show_ui(ui, |ui| {
+            for size in MAP_SIZES {
+                ui.selectable_value(&mut state.settings.size, size, size.to_string());
+            }
+        });
     ui.end_row();
     ui.add(label("Relief"));
     ui.horizontal(|ui| {
