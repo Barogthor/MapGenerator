@@ -20,10 +20,12 @@ const FRAME_MARGIN: f32 = 0.05;
 const ZOOM_RANGE: (f32, f32) = (7., 48.);
 
 /// Orthographic camera looking at the map from above.
-#[derive(Default)]
 pub struct MapCamera {
     system: CameraSystem,
+    /// Its `top` is half the height of the view; its sides follow from `aspect`.
     projection: Ortho,
+    /// Width of the screen over its height: a unit is as long in both directions.
+    aspect: f32,
     /// Middle of the area left free for the map, from -1 to 1 across the screen.
     focus: Vec2,
     /// Half the side of the map, in camera units: the middle of the free area stays
@@ -31,6 +33,19 @@ pub struct MapCamera {
     half_map: f32,
     /// `true` once the user has zoomed or moved: the framing is now theirs.
     moved: bool,
+}
+
+impl Default for MapCamera {
+    fn default() -> Self {
+        Self {
+            system: CameraSystem::default(),
+            projection: Ortho::default(),
+            aspect: 1.,
+            focus: Vec2::zeros(),
+            half_map: 0.,
+            moved: false,
+        }
+    }
 }
 
 impl MapCamera {
@@ -43,17 +58,29 @@ impl MapCamera {
         }
         let focus = 2. * (free.center() - screen.center()) / screen.size();
         self.focus = Vec2::new(focus.x, -focus.y);
+        self.aspect = screen.aspect_ratio();
         self.half_map = MAP_SCALE * map.top_right().amax();
         if self.moved {
             self.settle();
             return;
         }
         let half_map = self.half_map * (1. + FRAME_MARGIN);
-        // The view is as wide as high, whatever the window: the tightest side decides.
-        let free_share = (free.size() / screen.size()).min_elem();
-        self.zoom_to(half_map / free_share);
-        self.system.pos.x = -self.focus.x * self.projection.top;
-        self.system.pos.y = -self.focus.y * self.projection.top;
+        // The map is square: the tightest side of the free area decides.
+        let free_share = free.size() / screen.size();
+        self.zoom_to(half_map / free_share.y.min(free_share.x * self.aspect));
+        let centered = self.centered();
+        self.system.pos.x = centered.x;
+        self.system.pos.y = centered.y;
+    }
+
+    /// Where the camera stands when the middle of the free area shows the center of
+    /// the map, as a `Vec2`.
+    fn centered(&self) -> Vec2 {
+        let half_height = self.projection.top;
+        -Vec2::new(
+            self.focus.x * half_height * self.aspect,
+            self.focus.y * half_height,
+        )
     }
 
     /// Widens the view by `step: f32` on each side, or narrows it when negative,
@@ -65,8 +92,9 @@ impl MapCamera {
 
     fn zoom_to(&mut self, half_view: f32) {
         let step = half_view.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1) - self.projection.top;
+        let before = self.centered();
         self.projection.zoom(step);
-        let offset = -step * self.focus;
+        let offset = self.centered() - before;
         self.system.pos += vec3(offset.x, offset.y, 0.);
     }
 
@@ -79,8 +107,7 @@ impl MapCamera {
 
     /// Brings the camera back over the map: the middle of the free area never leaves it.
     fn settle(&mut self) {
-        // Where the camera stands when that middle shows the center of the map.
-        let centered = -self.focus * self.projection.top;
+        let centered = self.centered();
         let bound = self.half_map;
         let pos = &mut self.system.pos;
         pos.x = centered.x + (pos.x - centered.x).clamp(-bound, bound);
@@ -96,7 +123,13 @@ impl MapCamera {
 
     /// Returns the view and projection matrix, as a `RawMat4`.
     pub fn view_projection(&self) -> RawMat4 {
-        (self.projection.get() * self.system.view()).into()
+        let half_width = self.projection.top * self.aspect;
+        let projection = Ortho {
+            left: -half_width,
+            right: half_width,
+            ..self.projection
+        };
+        (projection.get() * self.system.view()).into()
     }
 }
 
@@ -322,12 +355,21 @@ mod tests {
     #[test]
     fn the_whole_map_fits_the_view() {
         for map in MAP_SIZES.map(map) {
-            for window in WINDOWS {
+            for window in SHAPES {
                 let (free, screen) = areas(window);
                 let mut camera = MapCamera::default();
                 camera.follow(map.get_boundary(), free, screen);
                 let drawn = drawn(&camera, &map, screen);
                 let case = format!("size {}, window {window:?}", map.settings().size);
+                // As large in both directions of the screen: not stretched.
+                let matrix = Mat4::from(camera.view_projection()) * camera.model().get();
+                let point = |x, y| project(&matrix, vec3(x, y, 0.), screen).unwrap();
+                let width = (point(1., 0.) - point(-1., 0.)).length();
+                let height = (point(0., 1.) - point(0., -1.)).length();
+                assert!(
+                    (width / height - 1.).abs() < 1e-3,
+                    "{case}: {width}, {height}"
+                );
                 assert!(free.contains_rect(drawn), "{case}: {drawn:?} in {free:?}");
                 // It is not lost in the middle of the screen either.
                 let filled = (drawn.width() / free.width()).max(drawn.height() / free.height());
@@ -365,16 +407,17 @@ mod tests {
         // The zoom aims at the middle of the free area, not of the window.
         let off_center = zoomed(-0.3, 20).center() - whole.center();
         assert!(off_center.length() < 1., "off by {off_center:?}");
-        // As close as before this framing: 14 units of the camera across the screen.
+        // As close as before this framing: 14 units of the camera across the height
+        // of the screen.
         let closest = zoomed(-0.3, 1000);
         assert!(
-            closest.width() >= 32. / 14.1 * screen.width(),
+            closest.width() >= 32. / 14.1 * screen.height(),
             "{closest:?}"
         );
         // However long the wheel turns, the map is neither flipped nor lost.
-        assert!(closest.width() < 10. * screen.width(), "{closest:?}");
+        assert!(closest.width() < 10. * screen.height(), "{closest:?}");
         let farthest = zoomed(0.3, 1000);
-        assert!(farthest.width() > 0.2 * screen.width(), "{farthest:?}");
+        assert!(farthest.width() > 0.2 * screen.height(), "{farthest:?}");
 
         let mut camera = start();
         camera.pan(Vec2::new(3., -2.));
