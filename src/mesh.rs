@@ -10,6 +10,7 @@ use math::graph::{MapGraph, Region};
 use math::map::Map;
 use math::Boundary;
 
+use crate::relief::{relief_colors, relief_mesh};
 use crate::view::{boundary_color, volcano_color, View};
 use crate::VertexColor;
 
@@ -40,7 +41,8 @@ pub struct IndexedMesh {
 
 impl IndexedMesh {
     /// Vertices in the order they are drawn, one per index: a `Vec<VertexColor>`.
-    pub fn unrolled(&self) -> Vec<VertexColor> {
+    #[cfg(test)]
+    pub(crate) fn unrolled(&self) -> Vec<VertexColor> {
         let drawn = self.indices.iter();
         drawn.map(|&index| self.vertices[index as usize]).collect()
     }
@@ -58,7 +60,40 @@ pub struct MapMesh {
     pub outlines: IndexedMesh,
 }
 
+/// What a `View` alone changes in a `MapMesh`: the map and the display stay the same.
+pub struct MapColors {
+    /// Vertices of `MapMesh::ground`, whose indices do not change.
+    pub ground: Vec<VertexColor>,
+    /// Replaces `MapMesh::layers`.
+    pub layers: Vec<VertexColor>,
+}
+
+impl MapColors {
+    /// Builds what a `View` changes in the `MapMesh` of a `Map`: in relief (3D) when
+    /// `in_relief: bool`, from above (2D) otherwise.
+    pub fn new(map: &Map, view: View, in_relief: bool) -> Self {
+        if in_relief {
+            return relief_colors(map, view);
+        }
+        let ground = region_triangles(map.graph(), |region| view.color(region, map.settings()));
+        Self {
+            ground: ground.vertices,
+            layers: view_layers(map, view),
+        }
+    }
+}
+
 impl MapMesh {
+    /// Builds what is drawn for a `Map` in a `View`: in relief (3D) when
+    /// `in_relief: bool`, from above (2D) otherwise.
+    pub fn new(map: &Map, view: View, in_relief: bool) -> Self {
+        if in_relief {
+            relief_mesh(map, view)
+        } else {
+            Self::flat(map, view)
+        }
+    }
+
     /// Builds what is drawn for a `Map` seen from above, in a given `View`.
     pub fn flat(map: &Map, view: View) -> Self {
         let graph = map.graph();
@@ -129,12 +164,12 @@ pub fn region_triangles(graph: &MapGraph, color: impl Fn(&Region) -> [f32; 3]) -
         let points = [region.site].into_iter().chain(corners);
         ground.push(points.map(|pos| VertexColor::new(pos.x, pos.y, 0.0, color)));
     }
-    ground.0
+    ground.finish()
 }
 
 /// Triangles filling the regions of a map, each one as a fan around its site: the
 /// vertices of a region are its site, then its corners, shared by its triangles.
-pub(crate) struct FanMesh(pub IndexedMesh);
+pub(crate) struct FanMesh(IndexedMesh);
 
 impl FanMesh {
     /// An empty mesh, with the room the regions of a `MapGraph` take.
@@ -144,6 +179,11 @@ impl FanMesh {
             vertices: Vec::with_capacity(map_regions(graph).count() + corners),
             indices: Vec::with_capacity(3 * corners),
         })
+    }
+
+    /// Returns the triangles of the regions added so far, as an `IndexedMesh`.
+    pub(crate) fn finish(self) -> IndexedMesh {
+        self.0
     }
 
     /// Adds a region: its site, then its corners counterclockwise. One triangle per
@@ -375,8 +415,6 @@ mod tests {
     use math::plates::Plate;
     use math::volcanoes::Volcano;
 
-    use crate::relief::relief_mesh;
-
     const MAP_COLOR: [f32; 3] = [0.1, 0.2, 0.3];
 
     /// A square cell of area 4 in the map, next to a ghost triangle.
@@ -530,6 +568,37 @@ mod tests {
                 .collect::<Vec<_>>(),
             outlines.unrolled().iter().map(position).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_view_only_changes_the_colors_and_the_layers() {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        let settings = MapSettings {
+            relief: ReliefSource::Tectonic,
+            ..MapSettings::default()
+        };
+        let map = new_map(boundary, settings);
+        let raw = |vertices: &[VertexColor]| -> Vec<_> {
+            vertices.iter().map(|v| (v.position, v.color)).collect()
+        };
+        for in_relief in [false, true] {
+            let shown = MapMesh::new(&map, View::Biomes, in_relief);
+            assert_eq!(
+                shown.ground.vertices.iter().any(|v| v.position[2] > 0.5),
+                in_relief
+            );
+            for view in View::ALL {
+                let whole = MapMesh::new(&map, view, in_relief);
+                let colors = MapColors::new(&map, view, in_relief);
+                assert_eq!(raw(&colors.ground), raw(&whole.ground.vertices));
+                assert_eq!(raw(&colors.layers), raw(&whole.layers));
+                // What the colors leave in place is the same in every view.
+                assert_eq!(whole.ground.indices, shown.ground.indices);
+                assert_eq!(whole.outlines.indices, shown.outlines.indices);
+                assert_eq!(raw(&whole.outlines.vertices), raw(&shown.outlines.vertices));
+                assert_eq!(raw(&whole.sites), raw(&shown.sites));
+            }
+        }
     }
 
     #[test]

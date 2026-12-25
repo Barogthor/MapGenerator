@@ -6,14 +6,16 @@ use glium::{
     Display, DrawError, DrawParameters, Frame, IndexBuffer, Program, Surface, VertexBuffer,
 };
 
-use crate::mesh::IndexedMesh;
+use crate::mesh::{IndexedMesh, MapColors, MapMesh};
 use crate::{UniformStorage, VertexColor};
 
 /// Vertices on the graphics card, with the indices of the shapes drawn from them when
 /// they share their vertices.
 struct Buffers {
     vertexes: VertexBuffer<VertexColor>,
+    /// `None` when every vertex is drawn once, in order.
     indexes: Option<IndexBuffer<u32>>,
+    /// Shape drawn from the vertices: points, lines or triangles.
     primitive: PrimitiveType,
     program: Program,
 }
@@ -34,7 +36,7 @@ impl Buffers {
         }
     }
 
-    /// Replaces the vertices, each one drawn once, in order.
+    /// Replaces the vertices, and keeps the indices of the shapes drawn from them.
     fn update(
         &mut self,
         display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
@@ -42,7 +44,6 @@ impl Buffers {
     ) {
         self.vertexes =
             VertexBuffer::new(display, vertices).expect("failed to build a vertex buffer");
-        self.indexes = None;
     }
 
     /// Replaces the vertices by those of an `IndexedMesh`, drawn in the order of its indices.
@@ -56,6 +57,7 @@ impl Buffers {
         self.indexes = Some(indexes.expect("failed to build an index buffer"));
     }
 
+    /// Draws the shapes on a `Frame`.
     fn draw(
         &self,
         frame: &mut Frame,
@@ -80,21 +82,16 @@ impl Buffers {
 pub struct SitePipeline(Buffers);
 
 impl SitePipeline {
-    /// Builds the pipeline of the `sites: &[VertexColor]`, one point each.
-    pub fn new(
-        sites: &[VertexColor],
-        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
-    ) -> Self {
+    /// Builds the pipeline of the sites, without any vertex yet.
+    pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
         let vertex_src = include_str!("../resources/shaders/voronoi_site.vs.glsl");
         let frag_src = include_str!("../resources/shaders/voronoi_site.fs.glsl");
-        let mut pipeline = Self(Buffers::new(
+        Self(Buffers::new(
             display,
             PrimitiveType::Points,
             vertex_src,
             frag_src,
-        ));
-        pipeline.update_vertexes(display, sites);
-        pipeline
+        ))
     }
 
     /// Replaces the sites by `data: &[VertexColor]`.
@@ -121,25 +118,20 @@ impl SitePipeline {
 pub struct WirePipeline(Buffers);
 
 impl WirePipeline {
-    /// Builds the pipeline of the `wires: &IndexedMesh`, two indices per line.
-    pub fn new(
-        wires: &IndexedMesh,
-        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
-    ) -> Self {
+    /// Builds the pipeline of the lines, without any vertex yet.
+    pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
         let vertex_src = include_str!("../resources/shaders/voronoi_wire.vs.glsl");
         let frag_src = include_str!("../resources/shaders/voronoi_wire.fs.glsl");
-        let mut pipeline = Self(Buffers::new(
+        Self(Buffers::new(
             display,
             PrimitiveType::LinesList,
             vertex_src,
             frag_src,
-        ));
-        pipeline.update_vertexes(display, wires);
-        pipeline
+        ))
     }
 
-    /// Replaces the lines by those of `data: &IndexedMesh`.
-    pub fn update_vertexes(
+    /// Replaces the lines by those of `data: &IndexedMesh`, two indices each.
+    pub fn update_indexed(
         &mut self,
         display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
         data: &IndexedMesh,
@@ -174,7 +166,8 @@ impl RegionPipeline {
         ))
     }
 
-    /// Replaces the triangles by those of `data: &[VertexColor]`, three vertices each.
+    /// Replaces the vertices by `data: &[VertexColor]`: three per triangle, or as many
+    /// as before when the triangles were given by `update_indexed`, whose indices stay.
     pub fn update_vertexes(
         &mut self,
         display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
@@ -200,5 +193,48 @@ impl RegionPipeline {
         draw_parameters: &DrawParameters<'_>,
     ) -> Result<(), DrawError> {
         self.0.draw(frame, uniforms, draw_parameters)
+    }
+}
+
+/// The pipelines drawing a map: what a `MapMesh` is sent to.
+pub struct MapPipelines {
+    pub ground: RegionPipeline,
+    pub layers: RegionPipeline,
+    pub sites: SitePipeline,
+    pub outlines: WirePipeline,
+}
+
+impl MapPipelines {
+    /// Builds the pipelines of a map, without any vertex yet.
+    pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
+        Self {
+            ground: RegionPipeline::new(display),
+            layers: RegionPipeline::new(display),
+            sites: SitePipeline::new(display),
+            outlines: WirePipeline::new(display),
+        }
+    }
+
+    /// Sends a whole `MapMesh` to the graphics card.
+    pub fn upload(
+        &mut self,
+        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
+        mesh: &MapMesh,
+    ) {
+        self.ground.update_indexed(display, &mesh.ground);
+        self.layers.update_vertexes(display, &mesh.layers);
+        self.sites.update_vertexes(display, &mesh.sites);
+        self.outlines.update_indexed(display, &mesh.outlines);
+    }
+
+    /// Sends what another view changes in the `MapMesh` already there: the rest stays
+    /// on the graphics card.
+    pub fn upload_colors(
+        &mut self,
+        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
+        colors: &MapColors,
+    ) {
+        self.ground.update_vertexes(display, &colors.ground);
+        self.layers.update_vertexes(display, &colors.layers);
     }
 }

@@ -10,7 +10,7 @@ use math::map::Map;
 
 use crate::mesh::{
     edge_corners, map_outlines, map_regions, region_sites, view_layers, FanMesh, IndexedMesh,
-    MapMesh, FRAME_VERTICES,
+    MapColors, MapMesh, FRAME_VERTICES,
 };
 use crate::view::View;
 use crate::VertexColor;
@@ -27,6 +27,16 @@ pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
         layers: relief.drape(&view_layers(map, view)),
         sites: raise(region_sites(map.graph()), relief.site_heights()),
         outlines: relief.outlines(map_outlines(map)),
+    }
+}
+
+/// Builds what a `View` changes in the `relief_mesh` of a `Map`, as a `MapColors`.
+pub fn relief_colors(map: &Map, view: View) -> MapColors {
+    let relief = Relief::new(map.graph(), map.settings().sea_level);
+    let ground = relief.ground(|region| view.color(region, map.settings()));
+    MapColors {
+        ground: ground.vertices,
+        layers: relief.drape(&view_layers(map, view)),
     }
 }
 
@@ -123,7 +133,7 @@ impl<'a> Relief<'a> {
                 VertexColor::new(point.x, point.y, point.z, color)
             }));
         }
-        ground.0
+        ground.finish()
     }
 
     /// Heights of the sites of the map, in the order of `region_sites`.
@@ -502,6 +512,7 @@ mod tests {
         let flat = MapMesh::flat(map, view);
         let relief = relief_mesh(map, view);
         let ground = Ground::new(&relief.ground.unrolled());
+        let outlines = relief.outlines.unrolled();
         let on_ground = |points: &[Vec3], what: &str| {
             // The ends, the middle, and the middle of every side.
             let middle = points.iter().sum::<Vec3>() / points.len() as f32;
@@ -516,11 +527,7 @@ mod tests {
             (&relief.layers, 3, "layer"),
             (&relief.sites, 1, "site"),
             // The frame of the map stays around it.
-            (
-                &relief.outlines.unrolled()[2 * FRAME_VERTICES..].to_vec(),
-                2,
-                "outline",
-            ),
+            (&outlines[2 * FRAME_VERTICES..].to_vec(), 2, "outline"),
         ] {
             // Only the layers depend on the view.
             if what != "layer" && view != View::default() {

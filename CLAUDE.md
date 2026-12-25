@@ -81,9 +81,9 @@ It should inspire itself with architecture coming from game engines to optimize 
 - `color.rs` - Color types and presets
 
 **Rendering System (main crate):**
-- `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points), indexed (`u32`) for the ground and the outlines
+- `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points), gathered in `MapPipelines`; the ground and the outlines are indexed (`u32`), the layers are not
 - `mesh.rs` - Conversion of the graph into vertices (window-independent), gathered in a `MapMesh`: the cells share their vertices through an `IndexedMesh`, and each outline edge is drawn once
-- `background.rs` - `Worker`: generates the map and builds its `MapMesh` on a thread, one `Job` at a time; the window only sends the result to the graphics card
+- `background.rs` - `Worker`: generates the map and builds its `MapMesh` on a thread, one `Job` at a time; the window only sends the result to the graphics card, and another view of the same display only sends its `MapColors`
 - `relief.rs` - The `MapMesh` in relief (3D): one height per site and corner, light baked in the vertex colors, rivers and plate layers cut along the triangles of the ground
 - `view.rs` - Colors of the regions in each view (biomes, elevation or plates) and of the boundaries
 - `camera.rs` - Framing of the whole map, zoom and movements: `MapCamera` from above (2D), `OrbitCamera` around the relief (3D)

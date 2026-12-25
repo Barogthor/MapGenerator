@@ -15,9 +15,10 @@ use math::map::{new_map, Map};
 use math::{float_eq, Boundary, Transform};
 use std::sync::Arc;
 use ui::{Binding, Gesture, Input};
-use MapGenerator::background::{map_mesh, Built, Job, Work, Worker};
+use MapGenerator::background::{Built, Drawing, Job, Work, Worker};
 use MapGenerator::camera::{MapCamera, OrbitCamera};
-use MapGenerator::pipeline::{RegionPipeline, SitePipeline, WirePipeline};
+use MapGenerator::mesh::MapMesh;
+use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::tick::{
     TickSystem, TICK_DRAW_ID, TICK_FRAME_ID, TICK_RENDER_EGUI_ID, TICK_RENDER_ID,
 };
@@ -41,7 +42,7 @@ fn main() {
     let state = State::default();
     let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
     let map = Arc::new(new_map(boundary, state.settings));
-    let mesh = map_mesh(&map, state.view, state.in_relief);
+    let mesh = MapMesh::new(&map, state.view, state.in_relief);
     let camera_speed = 50.0f32;
     let mut tick_system = TickSystem::default();
     tick_system.register_listener(TICK_FRAME_ID);
@@ -63,12 +64,8 @@ fn main() {
     let input = Input::create();
     let binding = Binding::create();
 
-    let mut region_pipeline = RegionPipeline::new(&display);
-    region_pipeline.update_indexed(&display, &mesh.ground);
-    let mut layer_pipeline = RegionPipeline::new(&display);
-    layer_pipeline.update_vertexes(&display, &mesh.layers);
-    let site_pipeline = SitePipeline::new(&mesh.sites, &display);
-    let wire_pipeline = WirePipeline::new(&mesh.outlines, &display);
+    let mut pipelines = MapPipelines::new(&display);
+    pipelines.upload(&display, &mesh);
 
     let camera = MapCamera::default();
     // let (mut w, mut h) = (
@@ -88,10 +85,7 @@ fn main() {
         bindings: binding,
         map,
         worker: Worker::default(),
-        region_pipeline,
-        layer_pipeline,
-        site_pipeline,
-        wire_pipeline,
+        pipelines,
         camera_speed,
     };
 
@@ -123,10 +117,7 @@ struct AppContext {
     map: Arc<Map>,
     /// Generates the next map and builds the vertices, away from the window.
     worker: Worker,
-    region_pipeline: RegionPipeline,
-    layer_pipeline: RegionPipeline,
-    site_pipeline: SitePipeline,
-    wire_pipeline: WirePipeline,
+    pipelines: MapPipelines,
     camera_speed: f32,
 }
 
@@ -149,7 +140,7 @@ impl App {
             let screen = egui_ctx.screen_rect();
             self.context.camera.follow(map, free, screen);
             self.context.orbit.follow(map, free, screen);
-            // The map still shows the previous display until the next event.
+            // The map still shows the previous display until the worker has drawn the next one.
             let heading = match self.context.drawn.1 {
                 true => self.context.orbit.heading(),
                 false => 0.,
@@ -164,7 +155,7 @@ impl App {
             (c[0], c[1], c[2], c[3])
         };
         frame.clear_color_and_depth(bgc, 1.);
-        // The vertices are still those of the previous display until the next event.
+        // The vertices are those of the previous display until the worker has built the next ones.
         let (_, in_relief) = self.context.drawn;
         let (vp, model) = if in_relief {
             (self.context.orbit.view_projection(), Transform::new())
@@ -202,27 +193,27 @@ impl App {
     /// the requests wait: only the last one of each kind is kept.
     fn advance_work(&mut self) {
         if let Some(built) = self.context.worker.poll() {
-            self.show(built);
+            // Not a view the user has left while it was drawn.
+            if built.is_wanted(&self.context.ui_state, &self.context.map) {
+                self.show(built);
+            }
         }
         let context = &mut self.context;
         let state = &mut context.ui_state;
-        let wanted = (state.view, state.in_relief);
-        if (state.regenerate || wanted != context.drawn) && context.worker.work() == Work::Idle {
-            let job = Job {
-                map: context.map.clone(),
-                settings: std::mem::take(&mut state.regenerate).then_some(state.settings),
-                view: state.view,
-                in_relief: state.in_relief,
-            };
-            let proxy = self.proxy.clone();
-            context.worker.start(job, move || {
-                // The event loop is gone when the window closes during a generation.
-                let _ = proxy.send_event(());
-            });
+        if context.worker.work() == Work::Idle {
+            if let Some(job) = Job::next(state, &context.map, context.drawn) {
+                let proxy = self.proxy.clone();
+                context.worker.start(job, move || {
+                    // The event loop is gone when the window closes during a generation.
+                    let _ = proxy.send_event(());
+                });
+            }
         }
-        let work = match state.regenerate {
-            true => Work::Generating,
-            false => context.worker.work(),
+        // A generation waiting for the worker to be free has already been asked for.
+        let work = if state.regenerate {
+            Work::Generating
+        } else {
+            context.worker.work()
         };
         if work != state.work {
             state.work = work;
@@ -233,25 +224,12 @@ impl App {
     /// Puts a map and its vertices on display.
     fn show(&mut self, built: Built) {
         let context = &mut self.context;
-        let Built {
-            map,
-            mesh,
-            view,
-            in_relief,
-        } = built;
-        context.map = map;
-        context.drawn = (view, in_relief);
-        let display = &self.display;
-        context
-            .region_pipeline
-            .update_indexed(display, &mesh.ground);
-        context
-            .layer_pipeline
-            .update_vertexes(display, &mesh.layers);
-        context.site_pipeline.update_vertexes(display, &mesh.sites);
-        context
-            .wire_pipeline
-            .update_vertexes(display, &mesh.outlines);
+        match &built.drawing {
+            Drawing::Whole(mesh) => context.pipelines.upload(&self.display, mesh),
+            Drawing::Colors(colors) => context.pipelines.upload_colors(&self.display, colors),
+        }
+        context.map = built.map;
+        context.drawn = (built.view, built.in_relief);
         self.window.request_redraw();
     }
 
@@ -259,7 +237,7 @@ impl App {
     fn draw_flat(&self, frame: &mut Frame, uniforms: &UniformStorage) {
         let context = &self.context;
         let params = draw_params();
-        for pipeline in [&context.region_pipeline, &context.layer_pipeline] {
+        for pipeline in [&context.pipelines.ground, &context.pipelines.layers] {
             pipeline.draw(frame, uniforms, &params).unwrap();
         }
         self.draw_marks(frame, uniforms, &params);
@@ -268,13 +246,13 @@ impl App {
     /// Draws the map in relief: what lies on the ground is painted over it, in order.
     fn draw_relief(&self, frame: &mut Frame, uniforms: &UniformStorage) {
         let context = &self.context;
-        let ground = &context.region_pipeline;
+        let ground = &context.pipelines.ground;
         ground
             .draw(frame, uniforms, &relief_ground_params())
             .unwrap();
         let params = relief_layer_params();
         self.draw_marks(frame, uniforms, &params);
-        let layers = &context.layer_pipeline;
+        let layers = &context.pipelines.layers;
         layers.draw(frame, uniforms, &params).unwrap();
     }
 
@@ -282,7 +260,7 @@ impl App {
     fn draw_marks(&self, frame: &mut Frame, uniforms: &UniformStorage, params: &DrawParameters) {
         let context = &self.context;
         if context.ui_state.show_sites {
-            let sites = &context.site_pipeline;
+            let sites = &context.pipelines.sites;
             sites.draw(frame, uniforms, params).unwrap();
         }
         // Smaller than a few pixels, the cells would disappear under their outlines.
@@ -293,7 +271,7 @@ impl App {
         };
         if context.ui_state.show_outlines && outlines_fit(context.map.cell_side(), pixels_per_unit)
         {
-            let outlines = &context.wire_pipeline;
+            let outlines = &context.pipelines.outlines;
             outlines.draw(frame, uniforms, params).unwrap();
         }
     }
