@@ -8,6 +8,7 @@ use math::glm::{vec3, Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::Map;
 
+use crate::edges::EdgeLines;
 use crate::mesh::{
     edge_corners, map_outlines, map_regions, region_sites, view_layers, FanMesh, IndexedMesh,
     MapColors, MapMesh, FRAME_VERTICES,
@@ -19,24 +20,26 @@ use crate::VertexColor;
 pub const MAX_HEIGHT: f32 = 3.;
 
 /// Builds what is drawn for a `Map` in relief, in a given `View`: a `MapMesh` whose
-/// layers, sites and outlines lie exactly on the ground.
+/// layers, sites and outlines lie exactly on the ground. Its edges are straight.
 pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
+    let edges = EdgeLines::straight(map.graph());
     let relief = Relief::new(map.graph(), map.settings().sea_level);
     MapMesh {
         ground: relief.ground(|region| view.color(region, map.settings())),
-        layers: relief.drape(&view_layers(map, view)),
+        layers: relief.drape(&view_layers(&edges, map, view)),
         sites: raise(region_sites(map.graph()), relief.site_heights()),
-        outlines: relief.outlines(map_outlines(map)),
+        outlines: relief.outlines(map_outlines(&edges, map)),
     }
 }
 
 /// Builds what a `View` changes in the `relief_mesh` of a `Map`, as a `MapColors`.
 pub fn relief_colors(map: &Map, view: View) -> MapColors {
+    let edges = EdgeLines::straight(map.graph());
     let relief = Relief::new(map.graph(), map.settings().sea_level);
     let ground = relief.ground(|region| view.color(region, map.settings()));
     MapColors {
         ground: ground.vertices,
-        layers: relief.drape(&view_layers(map, view)),
+        layers: relief.drape(&view_layers(&edges, map, view)),
     }
 }
 
@@ -113,7 +116,7 @@ impl<'a> Relief<'a> {
             }
         }
 
-        let mut ground = FanMesh::new(self.graph);
+        let mut ground = FanMesh::new(self.graph, 1);
         for (id, region) in self.graph.regions.iter().enumerate() {
             if !region.in_map {
                 continue;
@@ -263,6 +266,7 @@ fn height_on([a, b, c]: [Vec3; 3], point: Vec2) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::region_triangles;
     use math::graph::Corner;
     use math::map::{new_map, MapSettings, ReliefSource, ReshapingFn};
     use math::Boundary;
@@ -306,6 +310,17 @@ mod tests {
         Vec3::from(vertex.position)
     }
 
+    /// The map seen from above, with the straight edges of the relief.
+    fn straight_mesh(map: &Map, view: View) -> MapMesh {
+        let edges = EdgeLines::straight(map.graph());
+        MapMesh {
+            ground: region_triangles(&edges, |region| view.color(region, map.settings())),
+            layers: view_layers(&edges, map, view),
+            sites: region_sites(map.graph()),
+            outlines: map_outlines(&edges, map),
+        }
+    }
+
     /// Regions of the map, once per vertex of the ground.
     fn region_of_each_vertex(graph: &MapGraph) -> Vec<&Region> {
         let regions = graph.regions.iter().filter(|r| r.in_map);
@@ -319,7 +334,7 @@ mod tests {
         for map in MAPS.iter() {
             let regions = region_of_each_vertex(map.graph());
             for view in View::ALL {
-                let flat = MapMesh::flat(map, view).ground.unrolled();
+                let flat = straight_mesh(map, view).ground.unrolled();
                 let relief = relief_mesh(map, view).ground.unrolled();
                 assert_eq!(relief.len(), regions.len());
                 assert!(relief.iter().any(|v| v.position[2] > 0.5), "not in relief");
@@ -509,7 +524,7 @@ mod tests {
     }
 
     fn assert_on_the_ground(map: &Map, view: View) {
-        let flat = MapMesh::flat(map, view);
+        let flat = straight_mesh(map, view);
         let relief = relief_mesh(map, view);
         let ground = Ground::new(&relief.ground.unrolled());
         let outlines = relief.outlines.unrolled();

@@ -17,6 +17,7 @@ use view::{boundary_color, boundary_label, volcano_color, volcano_label, View};
 
 pub mod background;
 pub mod camera;
+pub mod edges;
 pub mod mesh;
 pub mod pipeline;
 pub mod relief;
