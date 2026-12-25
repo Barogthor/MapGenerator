@@ -405,6 +405,7 @@ mod tests {
                 corner(-1., -1.),
             ],
             plates: vec![],
+            volcanoes: vec![],
         }
     }
 

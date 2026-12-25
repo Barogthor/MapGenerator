@@ -12,6 +12,7 @@ pub mod map;
 pub mod plates;
 pub mod rivers;
 pub mod tectonics;
+pub mod volcanoes;
 pub mod water;
 
 pub type RawMat4 = [[f32; 4]; 4];

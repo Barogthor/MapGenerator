@@ -8,9 +8,10 @@ use math::erosion::EROSIONS;
 use math::map::{DistanceFn, MapSettings, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use math::tectonics::{EPOCHS, ITERATIONS};
+use math::volcanoes::{HOTSPOT_COUNTS, VOLCANO_SHARES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
-use view::{boundary_color, boundary_label, View};
+use view::{boundary_color, boundary_label, volcano_color, volcano_label, View};
 
 pub mod camera;
 pub mod mesh;
@@ -141,6 +142,8 @@ impl Default for State {
                 size: 128,
                 relief: ReliefSource::Tectonic,
                 erosion: 1.,
+                volcano_share: 0.5,
+                hotspot_count: 3,
                 ..MapSettings::default()
             },
         }
@@ -179,6 +182,18 @@ fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.end_row();
     ui.add(label("Erosion"));
     ui.add(percentage_slider(&mut state.settings.erosion, EROSIONS));
+    ui.end_row();
+    ui.add(label("Volcanoes"));
+    ui.add(percentage_slider(
+        &mut state.settings.volcano_share,
+        VOLCANO_SHARES,
+    ));
+    ui.end_row();
+    ui.add(label("Hotspots"));
+    ui.add(egui::Slider::new(
+        &mut state.settings.hotspot_count,
+        HOTSPOT_COUNTS,
+    ));
     ui.end_row();
 }
 
@@ -347,9 +362,9 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.end_row();
 }
 
-/// Color of a `BoundaryKind` in the interface, the same as on the map.
-fn swatch_color(kind: BoundaryKind) -> Color32 {
-    let [r, g, b] = boundary_color(kind).map(|channel| (255. * channel).round() as u8);
+/// A color of the map, in the interface.
+fn swatch_color(color: [f32; 3]) -> Color32 {
+    let [r, g, b] = color.map(|channel| (255. * channel).round() as u8);
     Color32::from_rgb(r, g, b)
 }
 
@@ -360,8 +375,22 @@ fn show_boundary_legend(ui: &mut Ui) {
     for kind in BoundaryKind::ALL {
         ui.horizontal(|ui| {
             let (swatch, _) = ui.allocate_exact_size(egui::vec2(16., 10.), egui::Sense::hover());
-            ui.painter().rect_filled(swatch, 0., swatch_color(kind));
+            ui.painter()
+                .rect_filled(swatch, 0., swatch_color(boundary_color(kind)));
             ui.label(boundary_label(kind));
+        });
+    }
+}
+
+/// Tells the marks of the volcanoes apart.
+fn show_volcano_legend(ui: &mut Ui) {
+    for active in [true, false] {
+        ui.horizontal(|ui| {
+            let (swatch, _) = ui.allocate_exact_size(egui::vec2(16., 12.), egui::Sense::hover());
+            let color = swatch_color(volcano_color(active));
+            let outline = egui::Stroke::new(1.5_f32, Color32::WHITE);
+            ui.painter().circle(swatch.center(), 5., color, outline);
+            ui.label(volcano_label(active));
         });
     }
 }
@@ -389,6 +418,7 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
                 });
             if state.view == View::Plates {
                 show_boundary_legend(ui);
+                show_volcano_legend(ui);
             }
         });
     egui.available_rect()
@@ -554,6 +584,74 @@ mod tests {
                 if let (Some(row), Some(value)) = (row, height(&shapes, percentage)) {
                     assert!((row - value).abs() < 4., "{percentage} is on another row");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_volcanoes_only_show_with_the_plates() {
+        assert_eq!(State::default().settings.volcano_share, 0.5);
+        assert_eq!(VOLCANO_SHARES, 0.0..=1.0);
+        assert_eq!(State::default().settings.hotspot_count, 3);
+        assert_eq!(HOTSPOT_COUNTS, 0..=8);
+        for (count, text) in [(0, "0"), (3, "3"), (8, "8")] {
+            for (relief, shown) in [(ReliefSource::Tectonic, true), (ReliefSource::Noise, false)] {
+                let mut state = State::default();
+                state.settings.relief = relief;
+                state.settings.hotspot_count = count;
+                let shapes = shapes_of(state);
+                let row = height(&shapes, "Hotspots:");
+                assert_eq!(row.is_some(), shown, "{relief:?}");
+                let Some(row) = row else { continue };
+                // The other rows may hold the same number.
+                let value = shapes.iter().any(|shape| match shape {
+                    Shape::Text(label) if label.galley.text() == text => {
+                        (shape.visual_bounding_rect().center().y - row).abs() < 4.
+                    }
+                    _ => false,
+                });
+                assert!(value, "no {text} on the row of the hotspots");
+            }
+        }
+        for (share, percentage) in [(0., "0 %"), (0.43, "43 %"), (1., "100 %")] {
+            for (relief, shown) in [(ReliefSource::Tectonic, true), (ReliefSource::Noise, false)] {
+                let mut state = State::default();
+                state.settings.relief = relief;
+                state.settings.volcano_share = share;
+                // Tells apart the row of the erosion.
+                state.settings.erosion = 1.7;
+                let shapes = shapes_of(state);
+                let row = height(&shapes, "Volcanoes:");
+                assert_eq!(row.is_some(), shown, "{relief:?}");
+                assert_eq!(height(&shapes, percentage).is_some(), shown, "{relief:?}");
+                if let (Some(row), Some(value)) = (row, height(&shapes, percentage)) {
+                    assert!((row - value).abs() < 4., "{percentage} is on another row");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_legend_of_the_plates_tells_the_volcanoes() {
+        let [plates, biomes, elevation] = [View::Plates, View::Biomes, View::Elevation].map(shapes);
+        assert_ne!(volcano_label(true), volcano_label(false));
+        for active in [true, false] {
+            let label = volcano_label(active);
+            let row = height(&plates, label);
+            let row = row.unwrap_or_else(|| panic!("no legend for {label}"));
+            assert!((0.0..680.).contains(&row), "{label} is out of the window");
+            // The same disc as on the map, on the same row.
+            let [r, g, b] = volcano_color(active).map(|channel| (255. * channel).round() as u8);
+            let mark = plates.iter().any(|shape| match shape {
+                Shape::Circle(disc) => {
+                    disc.fill == Color32::from_rgb(r, g, b)
+                        && (shape.visual_bounding_rect().center().y - row).abs() < 5.
+                }
+                _ => false,
+            });
+            assert!(mark, "no mark for {label}");
+            for other in [&biomes, &elevation] {
+                assert_eq!(height(other, label), None);
             }
         }
     }

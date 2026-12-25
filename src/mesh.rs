@@ -1,6 +1,7 @@
 //! Conversion of the map graph into vertices, independent of any window.
 
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 
 use math::biomes::FRESH_WATER_COLOR;
 use math::color::PresetColors;
@@ -9,11 +10,15 @@ use math::graph::{MapGraph, Region};
 use math::map::Map;
 use math::Boundary;
 
-use crate::view::{boundary_color, View};
+use crate::view::{boundary_color, volcano_color, View};
 use crate::VertexColor;
 
 /// Height of the rivers and arrows, above the outlines.
 const OVERLAY_Z: f32 = 2.;
+
+/// Heights of the marks of the volcanoes and of their outlines, above the arrows.
+const MARK_Z: f32 = 3.;
+const OUTLINE_Z: f32 = 2.5;
 
 /// Height of the boundaries of the plates, between their strips and the arrows.
 const BOUNDARY_Z: f32 = 1.5;
@@ -50,13 +55,14 @@ impl MapMesh {
 }
 
 /// Triangles of what runs over the regions in a `View`, as a `Vec<VertexColor>`:
-/// the boundaries and movements of the plates, or the rivers.
+/// the boundaries, movements and volcanoes of the plates, or the rivers.
 pub fn view_layers(map: &Map, view: View) -> Vec<VertexColor> {
     match view {
         View::Plates => [
             boundary_strips(map.graph()),
             plate_boundaries(map.graph()),
             plate_arrows(map.graph()),
+            volcano_marks(map.graph()),
         ]
         .concat(),
         View::Biomes | View::Elevation => river_triangles(map.graph(), map.cell_side()),
@@ -205,6 +211,46 @@ pub fn boundary_strips(graph: &MapGraph) -> Vec<VertexColor> {
     vertices
 }
 
+/// Marks the volcanoes standing out of the water: a `Vec<VertexColor>` of two discs each,
+/// as counterclockwise triangles, in the color given by `volcano_color` over a white one.
+/// Unlike any other shape, a disc still looks the same once laid on a cone.
+pub fn volcano_marks(graph: &MapGraph) -> Vec<VertexColor> {
+    /// Radius of a mark, in map units, without and with its outline.
+    const RADIUS: f32 = 0.65;
+    const OUTLINED_RADIUS: f32 = 0.95;
+
+    let volcanoes = graph.volcanoes.iter();
+    let shown = volcanoes.map(|volcano| (volcano, &graph.regions[volcano.region]));
+    let shown = shown.filter(|(_, region)| !region.water);
+    let marks = shown.flat_map(|(volcano, region)| {
+        let color = volcano_color(volcano.active);
+        [
+            disc(
+                region.site,
+                OUTLINED_RADIUS,
+                OUTLINE_Z,
+                PresetColors::WHITE.into(),
+            ),
+            disc(region.site, RADIUS, MARK_Z, color),
+        ]
+    });
+    marks.flatten().collect()
+}
+
+/// Fills a disc, as a `Vec<VertexColor>` of counterclockwise triangles around its center.
+fn disc(center: Vec2, radius: f32, z: f32, color: [f32; 3]) -> Vec<VertexColor> {
+    const SIDES: u16 = 12;
+
+    let rim = |i: u16| {
+        let (sin, cos) = (TAU * f32::from(i) / f32::from(SIDES)).sin_cos();
+        center + radius * Vec2::new(cos, sin)
+    };
+    let triangles = (0..SIDES).flat_map(|i| [center, rim(i), rim((i + 1) % SIDES)]);
+    triangles
+        .map(|pos| VertexColor::new(pos.x, pos.y, z, color))
+        .collect()
+}
+
 /// Draws a line as two counterclockwise triangles, as OpenGL does not guarantee
 /// thick lines: a `Vec<VertexColor>`, empty when both ends are at the same place.
 fn thick_line([from, to]: [Vec2; 2], width: f32, z: f32, color: [f32; 3]) -> Vec<VertexColor> {
@@ -247,9 +293,14 @@ pub(crate) fn edge_corners(region: &Region) -> impl Iterator<Item = [usize; 2]> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use math::biomes::Biome;
+    use math::glm::Vec3;
     use math::graph::Corner;
-    use math::map::{new_map, MapSettings};
+    use math::map::{new_map, MapSettings, ReliefSource};
     use math::plates::Plate;
+    use math::volcanoes::Volcano;
+
+    use crate::relief::relief_mesh;
 
     const MAP_COLOR: [f32; 3] = [0.1, 0.2, 0.3];
 
@@ -279,6 +330,7 @@ mod tests {
                 corner(3., 0.),
             ],
             plates: vec![],
+            volcanoes: vec![],
         }
     }
 
@@ -395,6 +447,7 @@ mod tests {
             regions: vec![],
             corners: corners.collect(),
             plates: vec![],
+            volcanoes: vec![],
         }
     }
 
@@ -578,6 +631,110 @@ mod tests {
             let line = plate_boundaries(graph)[0].position[2];
             let between = |v: &VertexColor| outline < v.position[2] && v.position[2] < line;
             assert!(strips.iter().all(between));
+        }
+    }
+
+    #[test]
+    fn the_plates_show_the_volcanoes() {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        let mut hidden = 0;
+        for (seed, size, volcano_share, hotspot_count) in [
+            (12345, 64, 1., 0),
+            (12345, 128, 1., 0),
+            (4000, 128, 1., 0),
+            (4000, 128, 0., 3),
+        ] {
+            let settings = MapSettings {
+                seed,
+                size,
+                relief: ReliefSource::Tectonic,
+                erosion: 1.,
+                volcano_share,
+                hotspot_count,
+                ..MapSettings::default()
+            };
+            let map = new_map(boundary.clone(), settings);
+            let graph = map.graph();
+            let volcanoes = graph.volcanoes.iter();
+            let (sunk, shown): (Vec<&Volcano>, Vec<&Volcano>) =
+                volcanoes.partition(|v| graph.regions[v.region].water);
+            hidden += sunk.len();
+            for active in [true, false] {
+                let count = shown.iter().filter(|v| v.active == active).count();
+                assert!(count > 2, "size {size}: {count} volcanoes, {active}");
+            }
+            let relief = relief_mesh(&map, View::Plates).layers;
+            for (layers, display) in [(&view_layers(&map, View::Plates), "2D"), (&relief, "3D")] {
+                // The last triangle drawn over a place is the one that shows.
+                let color_at = |place: Vec2| {
+                    let triangles = layers.chunks(3).filter(|triangle| {
+                        let points: Vec<_> = triangle.iter().map(position).collect();
+                        (0..3).all(|i| {
+                            let along = points[(i + 1) % 3] - points[i];
+                            // The site is the corner of several pieces.
+                            along.perp(&(place - points[i])) >= -1e-5
+                        })
+                    });
+                    let height = |t: &&[VertexColor]| {
+                        if display == "2D" {
+                            t[0].position[2]
+                        } else {
+                            0.
+                        }
+                    };
+                    let top = triangles.max_by(|a, b| height(a).total_cmp(&height(b)));
+                    top.map(|triangle| triangle[0].color)
+                };
+                let site = |v: &Volcano| graph.regions[v.region].site;
+                for volcano in &shown {
+                    let color = color_at(site(volcano));
+                    let expected = Some(volcano_color(volcano.active));
+                    assert_eq!(color, expected, "size {size}, {display}: {volcano:?}");
+                }
+                for volcano in &sunk {
+                    let color = color_at(site(volcano));
+                    let marks = [true, false].map(|active| Some(volcano_color(active)));
+                    assert!(
+                        !marks.contains(&color),
+                        "size {size}, {display}: {volcano:?}"
+                    );
+                }
+            }
+            assert_ne!(volcano_color(true), volcano_color(false));
+            for view in [View::Biomes, View::Elevation] {
+                let marks = [true, false].map(volcano_color);
+                let layers = view_layers(&map, view);
+                assert!(layers.iter().all(|v| !marks.contains(&v.color)), "{view:?}");
+            }
+        }
+        assert!(hidden > 0, "every volcano is out of the water");
+    }
+
+    #[test]
+    fn the_craters_show_in_2d_and_in_3d() {
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        let settings = MapSettings {
+            size: 128,
+            relief: ReliefSource::Tectonic,
+            volcano_share: 1.,
+            ..MapSettings::default()
+        };
+        let map = new_map(boundary, settings);
+        let regions = map.graph().regions.iter();
+        let craters: Vec<_> = regions.filter(|r| r.biome == Biome::Lava).collect();
+        assert!(craters.len() > 3, "{} craters", craters.len());
+        let lava: [f32; 3] = Biome::Lava.color().into();
+        for mesh in [
+            MapMesh::flat(&map, View::Biomes),
+            relief_mesh(&map, View::Biomes),
+        ] {
+            for crater in &craters {
+                let center = mesh.ground.iter().filter(|v| position(v) == crater.site);
+                // Flat: the light leaves its color.
+                let gap = |v: &VertexColor| Vec3::from(v.color) - Vec3::from(lava);
+                let same = center.filter(|v| gap(v).amax() < 0.01).count();
+                assert_eq!(same, crater.corners.len(), "{:?}", crater.site);
+            }
         }
     }
 

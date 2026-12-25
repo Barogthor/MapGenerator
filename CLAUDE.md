@@ -72,6 +72,7 @@ It should inspire itself with architecture coming from game engines to optimize 
 - `boundaries.rs` - What happens where two plates meet: kind and intensity of every boundary cell
 - `tectonics.rs` - Relief of the plates: crust growing over iterations and epochs (push, wear, 70 km cap), then elevation
 - `erosion.rs` - Valleys carved by the water in the relief of the plates: ten passes over the area drained by each corner; the outline of land and water never changes
+- `volcanoes.rs` - Volcanoes along the subductions and the rifts, and in chains behind the hotspots: the extinct ones rise before the erosion, the active ones after it, with a flat crater of lava away from the water
 - `water.rs` - Ocean, lakes and coasts, from the sea level
 - `rivers.rs` - `Drainage`: way of the water down to the ocean, shared with the erosion; rivers flowing from the highlands
 - `biomes.rs` - Moisture spread from the fresh water, then biomes and their colors
@@ -91,9 +92,9 @@ It should inspire itself with architecture coming from game engines to optimize 
 2. Apply Lloyd relaxation for better distribution
 3. Create Delaunay triangulation using Spade
 4. Build the graph of Voronoi regions and corners from the triangulation
-5. Split the regions into plates, choose the continental ones, then classify the boundaries
+5. Split the regions into plates, choose the continental ones, classify the boundaries, then place the volcanoes and the hotspots (plates only)
 6. Grow the crust over the epochs, each with its own movements (the last one is that of the graph), then compute the elevation from it, or from noise, distance and reshaping functions (`ReliefSource`)
-7. Split water into ocean and lakes, erode the relief (plates only), then trace the rivers
+7. Raise the extinct volcanoes, split water into ocean and lakes, erode the relief, raise the active volcanoes and split the water again (plates only, except the water), then trace the rivers
 8. Spread moisture from lakes and rivers, then assign biomes from elevation and moisture
 9. Render in real-time with interactive camera controls
 
@@ -112,7 +113,7 @@ Custom GLSL shaders handle three render passes, shared by both displays (in 3D t
 
 ### State Management
 The `State` struct in `lib.rs` manages:
-- `MapSettings`: seed, size in cells per side, source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, number of plates, share of continent, iterations, epochs and erosion (plates only)
+- `MapSettings`: seed, size in cells per side, source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, number of plates, share of continent, iterations, epochs, erosion, share of volcanoes and number of hotspots (plates only)
 - Displayed view and display (2D or 3D), switched without generating the map again
 - UI state and camera parameters
 - Background color presets

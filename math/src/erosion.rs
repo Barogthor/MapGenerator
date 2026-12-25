@@ -18,8 +18,9 @@ const SEED_MASK: u64 = 0xE20D_ED00;
 
 /// Lowers the land of a `MapGraph` whose elevation and water are assigned, the more water
 /// flows there the lower. `heights: Vec<f32>` are those of its corners, in km, as given by
-/// `assign_tectonic_elevation`: unlike the elevations, they are not cut at the summits.
-/// Neither the bottom of the water nor the outline of the land changes.
+/// `assign_tectonic_elevation` then raised by the extinct volcanoes: unlike the elevations,
+/// they are not cut at the summits. Neither the bottom of the water nor the outline of the
+/// land changes.
 pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSettings) {
     /// The more passes, the better the valleys follow the water they gather.
     const PASSES: usize = 10;
@@ -33,10 +34,19 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
     // A light erosion hardly changes the map, except the mouths of the rivers.
     let rough = settings.erosion.min(1.);
     let noise = roughness_noise(settings.seed);
+    let volcanoes = graph.volcanoes.iter().filter(|v| !v.active);
+    let volcanoes = volcanoes.map(|v| (graph.regions[v.region].site, v.radius));
+    let volcanoes: Vec<_> = volcanoes.collect();
     for (c, height) in heights.iter_mut().enumerate() {
         if is_land(graph.corners[c].elevation) {
+            let pos = graph.corners[c].pos;
             *height = height.max(0.);
-            *height += rough * roughness(graph.corners[c].pos, *height, &noise);
+            let rise = rough * roughness(pos, *height, &noise);
+            // The extinct volcanoes only wear: the irregularities cut into them.
+            let on_volcano = volcanoes
+                .iter()
+                .any(|&(site, radius)| (pos - site).norm() < radius);
+            *height += if on_volcano { -rise.abs() } else { rise };
         }
     }
     for _ in 0..PASSES {

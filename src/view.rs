@@ -2,6 +2,7 @@
 
 use std::f32::consts::TAU;
 
+use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
 use math::graph::Region;
 use math::map::MapSettings;
@@ -87,6 +88,24 @@ pub fn boundary_label(kind: BoundaryKind) -> &'static str {
         BoundaryKind::Rift => "Rift: continent splits",
         BoundaryKind::Ridge => "Ridge: ocean spreads",
         BoundaryKind::Transform => "Transform: plates slide",
+    }
+}
+
+/// Color of an active or extinct volcano in the view of the plates, as a `[f32; 3]`.
+pub fn volcano_color(active: bool) -> [f32; 3] {
+    if active {
+        Biome::Lava.color().into()
+    } else {
+        [0.12, 0.1, 0.1]
+    }
+}
+
+/// What the mark of a volcano stands for: the `&str` of the legend.
+pub fn volcano_label(active: bool) -> &'static str {
+    if active {
+        "Active volcano"
+    } else {
+        "Extinct volcano"
     }
 }
 
