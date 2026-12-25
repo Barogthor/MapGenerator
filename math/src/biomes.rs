@@ -186,9 +186,9 @@ pub fn assign_biomes(graph: &mut MapGraph) {
 /// Covers the active volcanoes of a `MapGraph` out of the water with dark rock, around a
 /// crater of lava.
 fn cover_volcanoes(graph: &mut MapGraph) {
-    /// Share of the radius of a volcano that the rock covers, along a boundary and over a
-    /// hotspot: only the top of these ones stands out of the sea.
+    /// Share of the radius of a volcano that the rock covers.
     const ROCK: f32 = 0.5;
+    /// The same over a hotspot, where the sea hides most of the radius.
     const HOTSPOT_ROCK: f32 = 0.2;
 
     for volcano in graph.volcanoes.iter().filter(|v| v.active) {
