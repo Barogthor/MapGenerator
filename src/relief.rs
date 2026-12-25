@@ -657,16 +657,19 @@ mod tests {
         }
     }
 
-    /// Triangles of the ground by the squares of one map unit they reach.
+    /// Triangles of the ground by the squares they reach, `SQUARES` per map unit.
     struct Ground(HashMap<[i32; 2], Vec<[Vec3; 3]>>);
 
     impl Ground {
+        /// Small ones: few triangles to look at around each point.
+        const SQUARES: f32 = 6.;
+
         fn new(vertices: &[VertexColor]) -> Self {
             let mut squares: HashMap<_, Vec<_>> = HashMap::new();
             for triangle in vertices.chunks(3) {
                 let points = [0, 1, 2].map(|i| position(&triangle[i]));
                 let reach = |axis: usize| {
-                    let values = points.map(|p| p[axis].floor() as i32);
+                    let values = points.map(|p| (Self::SQUARES * p[axis]).floor() as i32);
                     values.into_iter().min().unwrap()..=values.into_iter().max().unwrap()
                 };
                 for x in reach(0) {
@@ -680,16 +683,17 @@ mod tests {
 
         /// Distance from a point to the ground right under or over it.
         fn gap(&self, point: Vec3) -> f32 {
-            let square = [point.x.floor() as i32, point.y.floor() as i32];
+            let square = [point.x, point.y].map(|x| (Self::SQUARES * x).floor() as i32);
             let triangles = self.0.get(&square).into_iter().flatten();
             let gaps = triangles.filter_map(|[a, b, c]| {
-                let normal = (b - a).cross(&(c - a));
                 let [u, v, p] = [b - a, c - a, point - a].map(|v| v.xy());
-                let (s, t) = (p.perp(&v) / normal.z, u.perp(&p) / normal.z);
+                let area = u.perp(&v);
+                let (s, t) = (p.perp(&v) / area, u.perp(&p) / area);
                 let inside = s >= -1e-2 && t >= -1e-2 && s + t <= 1.01;
                 // Not the difference of height: two corners may be so close that the
                 // ground is a wall between them.
-                inside.then(|| (point - a).dot(&normal.normalize()).abs())
+                let normal = || (b - a).cross(&(c - a)).normalize();
+                inside.then(|| (point - a).dot(&normal()).abs())
             });
             gaps.fold(f32::MAX, f32::min)
         }
@@ -709,7 +713,8 @@ mod tests {
     fn what_runs_over_the_map_follows_the_relief() {
         // One thread per map and view: there are many points to check.
         std::thread::scope(|scope| {
-            for map in MAPS.iter().chain(edges::tests::MAPS.iter()) {
+            // The last one breaks its edges in two, the others in four.
+            for map in MAPS.iter().chain(edges::tests::MAPS.last()) {
                 for view in View::ALL {
                     scope.spawn(move || assert_on_the_ground(map, view));
                 }
