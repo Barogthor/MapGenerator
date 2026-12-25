@@ -3,14 +3,16 @@
 //! The sea level is at height 0, whatever its setting.
 
 use std::collections::HashMap;
+use std::iter::once;
 
 use math::glm::{vec3, Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::Map;
 
+use crate::edges::EdgeLines;
 use crate::mesh::{
-    edge_corners, map_outlines, map_regions, region_sites, view_layers, FanMesh, IndexedMesh,
-    MapColors, MapMesh, FRAME_VERTICES,
+    edge_corners, map_outlines, map_regions, outlined_edges, region_sites, view_layers, FanMesh,
+    IndexedMesh, MapColors, MapMesh, FRAME_VERTICES,
 };
 use crate::view::View;
 use crate::VertexColor;
@@ -19,24 +21,26 @@ use crate::VertexColor;
 pub const MAX_HEIGHT: f32 = 3.;
 
 /// Builds what is drawn for a `Map` in relief, in a given `View`: a `MapMesh` whose
-/// layers, sites and outlines lie exactly on the ground.
+/// layers, sites and outlines lie exactly on the ground, along the same edges as in 2D.
 pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
-    let relief = Relief::new(map.graph(), map.settings().sea_level);
+    let edges = EdgeLines::new(map);
+    let relief = Relief::new(edges, map.settings().sea_level);
     MapMesh {
         ground: relief.ground(|region| view.color(region, map.settings())),
-        layers: relief.drape(&view_layers(map, view)),
+        layers: relief.drape(&view_layers(&edges, map, view)),
         sites: raise(region_sites(map.graph()), relief.site_heights()),
-        outlines: relief.outlines(map_outlines(map)),
+        outlines: relief.outlines(map_outlines(&edges, map)),
     }
 }
 
 /// Builds what a `View` changes in the `relief_mesh` of a `Map`, as a `MapColors`.
 pub fn relief_colors(map: &Map, view: View) -> MapColors {
-    let relief = Relief::new(map.graph(), map.settings().sea_level);
+    let edges = EdgeLines::new(map);
+    let relief = Relief::new(edges, map.settings().sea_level);
     let ground = relief.ground(|region| view.color(region, map.settings()));
     MapColors {
         ground: ground.vertices,
-        layers: relief.drape(&view_layers(map, view)),
+        layers: relief.drape(&view_layers(&edges, map, view)),
     }
 }
 
@@ -48,17 +52,26 @@ fn raise(mut vertices: Vec<VertexColor>, heights: impl Iterator<Item = f32>) -> 
     vertices
 }
 
-/// Heights of a `MapGraph`: a single one per site and per corner.
+/// Heights of a `MapGraph`: a single one per site and per corner, from which those of the
+/// points between two corners follow.
 struct Relief<'a> {
     graph: &'a MapGraph,
+    /// Number of segments of every edge.
+    segments: usize,
     sites: Vec<Vec3>,
     corners: Vec<Vec3>,
+    /// Points around the regions of the map, one region after the other: kept, as breaking
+    /// the edges is slow.
+    points: Vec<Vec3>,
+    /// Where the points of each region start in `points`, then where the last ones end.
+    starts: Vec<usize>,
 }
 
 impl<'a> Relief<'a> {
-    /// Raises the land of a `MapGraph` over its `sea_level: f32`. The water is flat, and
-    /// so is the rim of the map: nothing shows below it.
-    fn new(graph: &'a MapGraph, sea_level: f32) -> Self {
+    /// Raises the land of the `MapGraph` of the `EdgeLines` over its `sea_level: f32`. The
+    /// water is flat, and so is the rim of the map: nothing shows below it.
+    fn new(edges: EdgeLines<'a>, sea_level: f32) -> Self {
+        let graph = edges.graph();
         let height = |elevation: f32| {
             // Avoids 0 / 0 when the sea level is the highest elevation.
             let above = (elevation - sea_level) / (1. - sea_level).max(f32::EPSILON);
@@ -81,31 +94,71 @@ impl<'a> Relief<'a> {
             };
             vec3(corner.pos.x, corner.pos.y, height)
         });
-        Self {
+        let count: usize = map_regions(graph).map(|region| region.corners.len()).sum();
+        let mut relief = Self {
             graph,
+            segments: edges.segments(),
             sites: sites.collect(),
             corners: corners.collect(),
+            points: Vec::with_capacity(edges.segments() * count),
+            starts: vec![0],
+        };
+        for region in &graph.regions {
+            if region.in_map {
+                for ends in edge_corners(region) {
+                    relief.points.push(relief.corners[ends[0]]);
+                    let between = edges.between(ends).zip(relief.heights(ends));
+                    let between = between.map(|(point, z)| vec3(point.x, point.y, z));
+                    relief.points.extend(between);
+                }
+            }
+            relief.starts.push(relief.points.len());
         }
+        relief
     }
 
-    /// Triangles filling a region, counterclockwise: its site, then two corners.
+    /// Heights of the points of an edge between its two corners, given by their ids: a `f32`
+    /// each, that of the straight edge as far along it. The same seen from both cells.
+    fn heights(&self, ends: [usize; 2]) -> impl Iterator<Item = f32> {
+        let [from, to] = ends.map(|corner| self.corners[corner].z);
+        self.ratios()
+            .map(move |ratio| from * (1. - ratio) + to * ratio)
+    }
+
+    /// Where the points between two corners are along their edge, from 0 to 1: a `f32` each.
+    fn ratios(&self) -> impl Iterator<Item = f32> {
+        let segments = self.segments;
+        (1..segments).map(move |i| i as f32 / segments as f32)
+    }
+
+    /// Points around a region, counterclockwise from its first corner: none around a ghost.
+    fn outline(&self, region: usize) -> &[Vec3] {
+        &self.points[self.starts[region]..self.starts[region + 1]]
+    }
+
+    /// Triangles filling a region, counterclockwise: its site, then two points around it.
     fn triangles(&self, region: usize) -> impl Iterator<Item = [Vec3; 3]> + '_ {
-        edge_corners(&self.graph.regions[region])
-            .map(move |[from, to]| [self.sites[region], self.corners[from], self.corners[to]])
+        let outline = self.outline(region);
+        let next = outline.iter().cycle().skip(1);
+        let sides = outline.iter().zip(next);
+        sides.map(move |(&from, &to)| [self.sites[region], from, to])
     }
 
     /// Fills every region of the map like `region_triangles`, in relief and in the light:
     /// an `IndexedMesh`. The water keeps the color given by `color`.
     fn ground(&self, color: impl Fn(&Region) -> [f32; 3]) -> IndexedMesh {
         let land = |region: &Region| region.in_map && !region.water;
-        // Normal of the land at each point: the larger a triangle, the more it counts.
+        // Normal of the land at each site and corner: the larger a triangle, the more it
+        // counts. Taken from the triangles along straight edges, as those along the
+        // irregular ones would crease the ground.
         let mut site_normals = vec![Vec3::zeros(); self.sites.len()];
         let mut corner_normals = vec![Vec3::zeros(); self.corners.len()];
         for (id, region) in self.graph.regions.iter().enumerate() {
             if !land(region) {
                 continue;
             }
-            for ([from, to], [a, b, c]) in edge_corners(region).zip(self.triangles(id)) {
+            for [from, to] in edge_corners(region) {
+                let [a, b, c] = [self.sites[id], self.corners[from], self.corners[to]];
                 let normal = (b - a).cross(&(c - a));
                 site_normals[id] += normal;
                 corner_normals[from] += normal;
@@ -113,17 +166,24 @@ impl<'a> Relief<'a> {
             }
         }
 
-        let mut ground = FanMesh::new(self.graph);
+        let mut ground = FanMesh::new(self.graph, self.segments);
         for (id, region) in self.graph.regions.iter().enumerate() {
             if !region.in_map {
                 continue;
             }
             let color = color(region);
-            let corners = region.corners.iter();
-            let corners = corners.map(|&corner| (self.corners[corner], corner_normals[corner]));
-            let points = [(self.sites[id], site_normals[id])]
-                .into_iter()
-                .chain(corners);
+            let sides = self.outline(id).chunks(self.segments);
+            let outline = sides.zip(edge_corners(region)).flat_map(|(points, ends)| {
+                let ends = ends.map(|corner| corner_normals[corner]);
+                // Mixed as directions: the size of the cells around does not count.
+                let between = self.ratios().map(move |ratio| {
+                    let [from, to] = ends.map(direction);
+                    from * (1. - ratio) + to * ratio
+                });
+                let normals = once(ends[0]).chain(between);
+                points.iter().copied().zip(normals)
+            });
+            let points = once((self.sites[id], site_normals[id])).chain(outline);
             ground.push(points.map(|(point, normal)| {
                 let color = if land(region) {
                     lit(color, normal)
@@ -143,10 +203,13 @@ impl<'a> Relief<'a> {
     }
 
     /// Lays the `map_outlines` on the ground, as an `IndexedMesh`: the frame of the map
-    /// stays at the sea level, the other vertices take the height of their corner.
+    /// stays at the sea level, the other vertices take the height of their corner, or of
+    /// their place between two corners.
     fn outlines(&self, mut outlines: IndexedMesh) -> IndexedMesh {
         let corners = self.corners.iter().map(|corner| corner.z);
+        let between = outlined_edges(self.graph).flat_map(|ends| self.heights(ends));
         let heights = [0.; FRAME_VERTICES].into_iter().chain(corners);
+        let heights = heights.chain(between);
         outlines.vertices = raise(outlines.vertices, heights);
         outlines
     }
@@ -156,40 +219,61 @@ impl<'a> Relief<'a> {
     /// the map is lost.
     fn drape(&self, layer: &[VertexColor]) -> Vec<VertexColor> {
         // Regions by the square their site lies in, as wide as the largest region.
-        let regions = map_regions(self.graph);
-        let radii = regions.flat_map(|region| {
-            let corners = region.corners.iter();
-            corners.map(|&c| (self.graph.corners[c].pos - region.site).norm())
+        let regions = 0..self.graph.regions.len();
+        let radii = regions.flat_map(|id| {
+            let site = self.sites[id].xy();
+            let outline = self.outline(id).iter();
+            outline.map(move |point| (point.xy() - site).norm())
         });
         let radius = radii.fold(f32::EPSILON, f32::max);
         let square = |value: f32| (value / radius).floor() as i32;
-        let mut squares: HashMap<[i32; 2], Vec<usize>> = HashMap::new();
+        // With the lowest and highest coordinates of each region.
+        let mut squares: HashMap<[i32; 2], Vec<(usize, [Vec2; 2])>> = HashMap::new();
         for (id, region) in self.graph.regions.iter().enumerate() {
             if region.in_map {
                 let key = [square(region.site.x), square(region.site.y)];
-                squares.entry(key).or_default().push(id);
+                let outline = self.outline(id).iter().map(|point| point.xy());
+                let bounds = outline.fold([region.site; 2], |[low, high], point| {
+                    [low.inf(&point), high.sup(&point)]
+                });
+                squares.entry(key).or_default().push((id, bounds));
             }
         }
 
         let mut vertices = vec![];
+        // Kept from one piece to the next: there are too many to allocate each.
+        let (mut piece, mut spare) = (vec![], vec![]);
         for triangle in layer.as_chunks::<3>().0 {
             let points = triangle.map(|vertex| Vec3::from(vertex.position).xy());
             let low = points[0].inf(&points[1]).inf(&points[2]);
             let high = points[0].sup(&points[1]).sup(&points[2]);
             let reach = |axis: usize| square(low[axis] - radius)..=square(high[axis] + radius);
             let keys = reach(0).flat_map(|x| reach(1).map(move |y| [x, y]));
-            for &region in keys.filter_map(|key| squares.get(&key)).flatten() {
+            // Much faster than finding that nothing is left of the triangle.
+            let apart = |[least, most]: [Vec2; 2]| {
+                (0..2).any(|axis| most[axis] < low[axis] || least[axis] > high[axis])
+            };
+            for &(region, bounds) in keys.filter_map(|key| squares.get(&key)).flatten() {
+                if apart(bounds) {
+                    continue;
+                }
                 for ground in self.triangles(region) {
                     let [a, b, c] = ground.map(|p| p.xy());
-                    let apart = |axis: usize| {
-                        a[axis].max(b[axis]).max(c[axis]) < low[axis]
-                            || a[axis].min(b[axis]).min(c[axis]) > high[axis]
-                    };
-                    // Much faster than finding that nothing is left.
-                    if apart(0) || apart(1) {
+                    let [least, most] = [a.inf(&b).inf(&c), a.sup(&b).sup(&c)];
+                    if apart([least, most]) {
                         continue;
                     }
-                    let piece = clip(&points, [a, b, c]);
+                    piece.clear();
+                    piece.extend(points);
+                    clip(&mut piece, &mut spare, [a, b, c]);
+                    // The rounding takes a piece out of the thinnest triangles, those of a
+                    // wall between two close corners. The straight edges of the largest
+                    // maps keep the exact mesh they had.
+                    if self.segments > 1 {
+                        for point in &mut piece {
+                            *point = point.sup(&least).inf(&most);
+                        }
+                    }
                     // A convex piece is a fan of triangles around its first point.
                     for i in 2..piece.len() {
                         vertices.extend([0, i - 1, i].map(|i| {
@@ -212,40 +296,46 @@ fn lit(color: [f32; 3], normal: Vec3) -> [f32; 3] {
     /// Share of the light coming from everywhere.
     const AMBIENT: f32 = 0.35;
 
-    let Some(normal) = normal.try_normalize(f32::EPSILON) else {
+    let normal = direction(normal);
+    if normal == Vec3::zeros() {
         return color;
-    };
+    }
     let facing = normal.dot(&Vec3::from(LIGHT)).max(0.) / LIGHT[2];
     let light = AMBIENT + (1. - AMBIENT) * facing;
     color.map(|channel| (channel * light).min(1.))
 }
 
-/// Part of a convex `shape: &[Vec2]` inside a counterclockwise triangle, as the points
-/// of a convex shape: a `Vec<Vec2>`, with fewer than 3 points when they do not overlap.
-fn clip(shape: &[Vec2], triangle: [Vec2; 3]) -> Vec<Vec2> {
-    let mut shape = shape.to_vec();
+/// Direction of a normal, as a `Vec3` of length 1: null when the normal is.
+fn direction(normal: Vec3) -> Vec3 {
+    normal.try_normalize(f32::EPSILON).unwrap_or_default()
+}
+
+/// Cuts a convex `shape: &mut Vec<Vec2>` to its part inside a counterclockwise triangle, as
+/// the points of a convex shape: none when they do not overlap. The content of
+/// `spare: &mut Vec<Vec2>` is lost.
+fn clip(shape: &mut Vec<Vec2>, spare: &mut Vec<Vec2>, triangle: [Vec2; 3]) {
     for i in 0..3 {
         let from = triangle[i];
         let along = triangle[(i + 1) % 3] - from;
         // Positive on the inner side of the edge.
         let side = |point: Vec2| along.perp(&(point - from));
-        let mut kept = vec![];
+        spare.clear();
         for (j, &point) in shape.iter().enumerate() {
             let next = shape[(j + 1) % shape.len()];
             let (here, there) = (side(point), side(next));
             if here >= 0. {
-                kept.push(point);
+                spare.push(point);
             }
             if here * there < 0. {
-                kept.push(point + (next - point) * (here / (here - there)));
+                spare.push(point + (next - point) * (here / (here - there)));
             }
         }
-        shape = kept;
+        std::mem::swap(shape, spare);
         if shape.len() < 3 {
-            return vec![];
+            shape.clear();
+            return;
         }
     }
-    shape
 }
 
 /// Height of a triangle of the ground at a point inside it, as a `f32`.
@@ -263,6 +353,7 @@ fn height_on([a, b, c]: [Vec3; 3], point: Vec2) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edges;
     use math::graph::Corner;
     use math::map::{new_map, MapSettings, ReliefSource, ReshapingFn};
     use math::Boundary;
@@ -306,18 +397,18 @@ mod tests {
         Vec3::from(vertex.position)
     }
 
-    /// Regions of the map, once per vertex of the ground.
-    fn region_of_each_vertex(graph: &MapGraph) -> Vec<&Region> {
-        let regions = graph.regions.iter().filter(|r| r.in_map);
-        regions
-            .flat_map(|r| std::iter::repeat_n(r, 3 * r.corners.len()))
+    /// Regions of the map, once per vertex of the ground drawn.
+    fn region_of_each_vertex(map: &Map) -> Vec<&Region> {
+        let segments = EdgeLines::new(map).segments();
+        map_regions(map.graph())
+            .flat_map(|r| std::iter::repeat_n(r, 3 * segments * r.corners.len()))
             .collect()
     }
 
     #[test]
     fn the_relief_has_the_colors_of_the_map() {
         for map in MAPS.iter() {
-            let regions = region_of_each_vertex(map.graph());
+            let regions = region_of_each_vertex(map);
             for view in View::ALL {
                 let flat = MapMesh::flat(map, view).ground.unrolled();
                 let relief = relief_mesh(map, view).ground.unrolled();
@@ -357,7 +448,7 @@ mod tests {
                 assert_eq!(known, height, "two heights at {:?}", vertex.position);
                 assert!((0.0..=MAX_HEIGHT).contains(&height), "{height}");
             }
-            for (vertex, region) in ground.iter().zip(region_of_each_vertex(graph)) {
+            for (vertex, region) in ground.iter().zip(region_of_each_vertex(map)) {
                 assert!(!region.water || vertex.position[2] == 0., "water not flat");
             }
             let height_of = |elevation: f32| {
@@ -386,6 +477,140 @@ mod tests {
                 raised += (height > 0.5) as usize;
             }
             assert!(raised > 100, "flat: {raised} raised corners");
+        }
+    }
+
+    /// Vertices of the ground of a map in relief, by region: its site, then the points
+    /// around it, `segments` of them from every corner to the next one.
+    fn fans(map: &Map, ground: &IndexedMesh) -> Vec<(usize, Vec<VertexColor>)> {
+        let segments = EdgeLines::new(map).segments();
+        let regions = map_regions(map.graph());
+        let expected = regions.map(|region| 1 + segments * region.corners.len());
+        assert_eq!(
+            ground.vertices.len(),
+            expected.sum::<usize>(),
+            "points missing around the regions"
+        );
+        let mut vertices = ground.vertices.iter().copied();
+        let regions = map.graph().regions.iter().enumerate();
+        let regions = regions.filter(|(_, region)| region.in_map);
+        let fans = regions.map(|(id, region)| {
+            let count = 1 + segments * region.corners.len();
+            (id, vertices.by_ref().take(count).collect())
+        });
+        fans.collect()
+    }
+
+    #[test]
+    fn the_relief_follows_the_noisy_edges() {
+        for map in edges::tests::MAPS.iter() {
+            let name = format!("seed {}, size {}", map.settings().seed, map.settings().size);
+            let segments = EdgeLines::new(map).segments();
+            assert!(segments > 1, "{name}: straight edges");
+            let flat = MapMesh::flat(map, View::Biomes).ground;
+            let ground = relief_mesh(map, View::Biomes).ground;
+            // The same cells as in 2D, in the same order.
+            let keys = |mesh: &IndexedMesh| mesh.vertices.iter().map(key).collect::<Vec<_>>();
+            assert!(keys(&ground) == keys(&flat), "{name}: not the edges of 2D");
+            assert!(ground.indices == flat.indices, "{name}: other triangles");
+
+            // Points of the edges, by their ends and their rank from the first one: not by
+            // place, as two corners at the same one may have two heights.
+            let mut known: HashMap<_, [f32; 3]> = HashMap::new();
+            let (mut shared, mut sloping) = (0, 0);
+            for (id, fan) in fans(map, &ground) {
+                let region = &map.graph().regions[id];
+                if region.water {
+                    assert!(fan.iter().all(|v| v.position[2] == 0.), "{name}: waves");
+                }
+                let outline: Vec<_> = fan[1..].iter().map(|vertex| vertex.position).collect();
+                for (side, ends) in edge_corners(region).enumerate() {
+                    let point = |i: usize| outline[(side * segments + i) % outline.len()];
+                    let (from, to) = (point(0)[2], point(segments)[2]);
+                    for i in 0..=segments {
+                        // Neither hole nor step: the same point seen from both cells.
+                        let place = match i {
+                            0 => [ends[0], ends[0], 0],
+                            _ if i == segments => [ends[1], ends[1], 0],
+                            _ if ends[0] < ends[1] => [ends[0], ends[1], i],
+                            _ => [ends[1], ends[0], segments - i],
+                        };
+                        if let Some(other) = known.insert(place, point(i)) {
+                            assert_eq!(other, point(i), "{name}: step along {ends:?}");
+                            shared += (place[2] > 0) as usize;
+                        }
+                        let (height, within) = (point(i)[2], from.min(to)..=from.max(to));
+                        assert!(within.contains(&height), "{name}: {height} in {within:?}");
+                        let expected = from + (to - from) * i as f32 / segments as f32;
+                        assert!((height - expected).abs() < 1e-5, "{name}: {height}");
+                        sloping += (place[2] > 0 && (to - from).abs() > 0.05) as usize;
+                    }
+                }
+            }
+            assert!(shared > 10_000, "{name}: {shared} points between two cells");
+            assert!(sloping > 1000, "{name}: {sloping} points on slopes");
+        }
+    }
+
+    #[test]
+    fn noisy_edges_keep_the_light() {
+        for map in edges::tests::MAPS.iter() {
+            let name = format!("seed {}, size {}", map.settings().seed, map.settings().size);
+            let graph = map.graph();
+            let segments = EdgeLines::new(map).segments();
+            let color = |region: &Region| View::Biomes.color(region, map.settings());
+            let straight = Relief::new(EdgeLines::straight(graph), map.settings().sea_level);
+            let straight = straight.ground(color).vertices;
+            let ground = relief_mesh(map, View::Biomes).ground;
+            let fans = fans(map, &ground);
+
+            // Normals of the ground between the sites and the corners only.
+            let mut normals = vec![Vec3::zeros(); graph.corners.len()];
+            for (id, fan) in &fans {
+                let region = &graph.regions[*id];
+                let corners: Vec<_> = fan[1..].iter().step_by(segments).map(position).collect();
+                for (i, [from, to]) in edge_corners(region).enumerate() {
+                    let site = position(&fan[0]);
+                    let [a, b] = [i, (i + 1) % corners.len()].map(|i| corners[i] - site);
+                    if !region.water {
+                        normals[from] += a.cross(&b);
+                        normals[to] += a.cross(&b);
+                    }
+                }
+            }
+
+            let mut straight = straight.into_iter();
+            let mut turning = 0;
+            for (id, fan) in &fans {
+                let region = &graph.regions[*id];
+                // Sites and corners: exactly as along straight edges.
+                let kept = fan[..1].iter().chain(fan[1..].iter().step_by(segments));
+                for vertex in kept {
+                    let before = straight.next().unwrap();
+                    assert_eq!(vertex.position, before.position, "{name}");
+                    assert_eq!(vertex.color, before.color, "{name}: another light");
+                }
+                for (ends, points) in edge_corners(region).zip(fan[1..].chunks(segments)) {
+                    let [from, to] = ends.map(|corner| normals[corner].normalize());
+                    for (i, vertex) in points.iter().enumerate().skip(1) {
+                        let ratio = i as f32 / segments as f32;
+                        let expected = if region.water {
+                            color(region)
+                        } else {
+                            lit(color(region), from * (1. - ratio) + to * ratio)
+                        };
+                        let gap = Vec3::from(vertex.color) - Vec3::from(expected);
+                        let at = vertex.position;
+                        assert!(gap.amax() < 1e-4, "{name}: {gap:?} at {at:?}");
+                        turning += (!region.water && from.dot(&to) < 0.95) as usize;
+                    }
+                }
+            }
+            assert!(straight.next().is_none());
+            assert!(
+                turning > 1000,
+                "{name}: {turning} points between two lights"
+            );
         }
     }
 
@@ -429,7 +654,9 @@ mod tests {
         };
         let slopes = |towards| {
             let graph = roof(towards);
-            let ground = Relief::new(&graph, 0.5).ground(|_| COLOR).unrolled();
+            let ground = Relief::new(EdgeLines::straight(&graph), 0.5)
+                .ground(|_| COLOR)
+                .unrolled();
             let (facing, opposite) = ground.split_at(ground.len() / 2);
             (brightness(facing), brightness(opposite))
         };
@@ -442,22 +669,28 @@ mod tests {
         // A flat ground keeps its color.
         let mut flat = roof(diagonal);
         flat.corners.iter_mut().for_each(|c| c.elevation = 0.85);
-        for vertex in Relief::new(&flat, 0.5).ground(|_| COLOR).vertices {
+        for vertex in Relief::new(EdgeLines::straight(&flat), 0.5)
+            .ground(|_| COLOR)
+            .vertices
+        {
             let gaps = vertex.color.iter().zip(COLOR).map(|(a, b)| (a - b).abs());
             assert!(gaps.fold(0., f32::max) < 1e-4, "{:?}", vertex.color);
         }
     }
 
-    /// Triangles of the ground by the squares of one map unit they reach.
+    /// Triangles of the ground by the squares they reach, `SQUARES` per map unit.
     struct Ground(HashMap<[i32; 2], Vec<[Vec3; 3]>>);
 
     impl Ground {
+        /// Small ones: few triangles to look at around each point.
+        const SQUARES: f32 = 6.;
+
         fn new(vertices: &[VertexColor]) -> Self {
             let mut squares: HashMap<_, Vec<_>> = HashMap::new();
             for triangle in vertices.chunks(3) {
                 let points = [0, 1, 2].map(|i| position(&triangle[i]));
                 let reach = |axis: usize| {
-                    let values = points.map(|p| p[axis].floor() as i32);
+                    let values = points.map(|p| (Self::SQUARES * p[axis]).floor() as i32);
                     values.into_iter().min().unwrap()..=values.into_iter().max().unwrap()
                 };
                 for x in reach(0) {
@@ -471,16 +704,17 @@ mod tests {
 
         /// Distance from a point to the ground right under or over it.
         fn gap(&self, point: Vec3) -> f32 {
-            let square = [point.x.floor() as i32, point.y.floor() as i32];
+            let square = [point.x, point.y].map(|x| (Self::SQUARES * x).floor() as i32);
             let triangles = self.0.get(&square).into_iter().flatten();
             let gaps = triangles.filter_map(|[a, b, c]| {
-                let normal = (b - a).cross(&(c - a));
                 let [u, v, p] = [b - a, c - a, point - a].map(|v| v.xy());
-                let (s, t) = (p.perp(&v) / normal.z, u.perp(&p) / normal.z);
+                let area = u.perp(&v);
+                let (s, t) = (p.perp(&v) / area, u.perp(&p) / area);
                 let inside = s >= -1e-2 && t >= -1e-2 && s + t <= 1.01;
                 // Not the difference of height: two corners may be so close that the
                 // ground is a wall between them.
-                inside.then(|| (point - a).dot(&normal.normalize()).abs())
+                let normal = || (b - a).cross(&(c - a)).normalize();
+                inside.then(|| (point - a).dot(&normal()).abs())
             });
             gaps.fold(f32::MAX, f32::min)
         }
@@ -500,7 +734,8 @@ mod tests {
     fn what_runs_over_the_map_follows_the_relief() {
         // One thread per map and view: there are many points to check.
         std::thread::scope(|scope| {
-            for map in MAPS.iter() {
+            // The last one breaks its edges in two, the others in four.
+            for map in MAPS.iter().chain(edges::tests::MAPS.last()) {
                 for view in View::ALL {
                     scope.spawn(move || assert_on_the_ground(map, view));
                 }
@@ -540,7 +775,10 @@ mod tests {
             }
         }
         assert_eq!(relief.sites.len(), flat.sites.len());
-        assert_eq!(relief.outlines.indices, flat.outlines.indices);
+        assert!(
+            relief.outlines.indices == flat.outlines.indices,
+            "{view:?}: other outlines than in 2D"
+        );
         let frame = &relief.outlines.vertices[..FRAME_VERTICES];
         assert!(frame.iter().all(|v| v.position[2] == 0.), "raised frame");
         // Nothing is lost, except what sticks out of the map.

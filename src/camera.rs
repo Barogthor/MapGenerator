@@ -310,6 +310,7 @@ impl OrbitCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edges::EdgeLines;
     use crate::mesh::{region_outlines, region_triangles};
     use crate::relief::relief_mesh;
     use crate::view::View;
@@ -356,8 +357,9 @@ mod tests {
     fn drawn(camera: &MapCamera, map: &Map, screen: Rect) -> Rect {
         let matrix = Mat4::from(camera.view_projection()) * camera.model().get();
         let mut drawn = Rect::NOTHING;
-        let mut vertices = region_triangles(map.graph(), |region| region.color).unrolled();
-        vertices.extend(region_outlines(map.graph()).unrolled());
+        let edges = EdgeLines::new(map);
+        let mut vertices = region_triangles(&edges, |region| region.color).unrolled();
+        vertices.extend(region_outlines(&edges).unrolled());
         for vertex in vertices {
             let [x, y, z] = vertex.position;
             let clip = matrix * vec4(x, y, z, 1.);
