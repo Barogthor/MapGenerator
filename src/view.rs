@@ -25,22 +25,27 @@ impl View {
     pub fn color(self, region: &Region, settings: &MapSettings) -> [f32; 3] {
         match self {
             Self::Biomes => region.color,
-            Self::Elevation => elevation_color(region.elevation, settings.sea_level),
+            Self::Elevation => elevation_color(region, settings.sea_level),
             Self::Plates => plate_color(region, settings.plate_count),
         }
     }
 }
 
-/// From dark to light blue under the sea, then from green to white above it.
-fn elevation_color(elevation: f32, sea_level: f32) -> [f32; 3] {
+/// From dark to light blue on the water, then from green to white on the land. The
+/// `Region` tells which one it is, not its elevation: a cell whose corners are mostly
+/// under the sea is water even with a mean elevation above it, and the coast is the
+/// same as in the other views.
+fn elevation_color(region: &Region, sea_level: f32) -> [f32; 3] {
     const ABYSS: [f32; 3] = [0., 0.05, 0.25];
     const SHORE: [f32; 3] = [0.45, 0.7, 0.95];
     const PLAIN: [f32; 3] = [0.25, 0.5, 0.2];
     const HILL: [f32; 3] = [0.75, 0.65, 0.35];
     const SUMMIT: [f32; 3] = [1., 1., 1.];
 
-    if elevation < sea_level {
-        return mix(ABYSS, SHORE, elevation / sea_level);
+    let elevation = region.elevation;
+    if region.water {
+        // Avoids 0 / 0 when the sea level is the lowest elevation.
+        return mix(ABYSS, SHORE, elevation / sea_level.max(f32::EPSILON));
     }
     // Avoids 0 / 0 when the sea level is the highest elevation.
     let height = (elevation - sea_level) / (1. - sea_level).max(f32::EPSILON);
@@ -118,7 +123,10 @@ fn mix(from: [f32; 3], to: [f32; 3], ratio: f32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use math::glm::Vec2;
+    use math::map::{new_map, ReliefSource};
     use math::plates::PLATE_COUNTS;
+    use math::Boundary;
 
     fn luminance(color: [f32; 3]) -> f32 {
         color.iter().sum()
@@ -148,6 +156,7 @@ mod tests {
         let color = |elevation, sea_level| {
             let region = Region {
                 elevation,
+                water: elevation < sea_level,
                 ..Region::default()
             };
             let settings = MapSettings {
@@ -178,6 +187,39 @@ mod tests {
         for (elevation, sea_level) in [(0., 0.), (1., 1.), (-0.5, 0.5), (1.5, 0.5)] {
             let color = color(elevation, sea_level);
             assert!(color.iter().all(|c| (0.0..=1.0).contains(c)), "{color:?}");
+        }
+    }
+
+    #[test]
+    fn the_elevation_view_has_the_coast_of_the_map() {
+        let is_sea = |[r, _, b]: [f32; 3]| b > r + 0.1;
+        // The mean elevation of a cell may be on the other side of the sea level.
+        for (water, elevation) in [(true, 0.6), (false, 0.4), (true, 0.5), (false, 0.5)] {
+            let region = Region {
+                water,
+                elevation,
+                ..Region::default()
+            };
+            let color = View::Elevation.color(&region, &MapSettings::default());
+            assert_eq!(is_sea(color), water, "{elevation}: {color:?}");
+            assert!(color.iter().all(|c| (0.0..=1.0).contains(c)), "{color:?}");
+        }
+
+        for relief in [ReliefSource::Noise, ReliefSource::Tectonic] {
+            let settings = MapSettings {
+                relief,
+                ..MapSettings::default()
+            };
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let map = new_map(boundary, settings);
+            let regions = map.graph().regions.iter().filter(|region| region.in_map);
+            let mut across = 0;
+            for region in regions {
+                let color = View::Elevation.color(region, &settings);
+                assert_eq!(is_sea(color), region.water, "{relief:?}: {region:?}");
+                across += usize::from(region.water != (region.elevation < settings.sea_level));
+            }
+            assert!(across > 0, "{relief:?}: no cell across the sea level");
         }
     }
 
