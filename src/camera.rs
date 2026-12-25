@@ -26,6 +26,9 @@ pub struct MapCamera {
     projection: Ortho,
     /// Middle of the area left free for the map, from -1 to 1 across the screen.
     focus: Vec2,
+    /// Half the side of the map, in camera units: the middle of the free area stays
+    /// over it.
+    half_map: f32,
     /// `true` once the user has zoomed or moved: the framing is now theirs.
     moved: bool,
 }
@@ -40,10 +43,12 @@ impl MapCamera {
         }
         let focus = 2. * (free.center() - screen.center()) / screen.size();
         self.focus = Vec2::new(focus.x, -focus.y);
+        self.half_map = MAP_SCALE * map.top_right().amax();
         if self.moved {
+            self.settle();
             return;
         }
-        let half_map = MAP_SCALE * map.top_right().amax() * (1. + FRAME_MARGIN);
+        let half_map = self.half_map * (1. + FRAME_MARGIN);
         // The view is as wide as high, whatever the window: the tightest side decides.
         let free_share = (free.size() / screen.size()).min_elem();
         self.zoom_to(half_map / free_share);
@@ -65,10 +70,21 @@ impl MapCamera {
         self.system.pos += vec3(offset.x, offset.y, 0.);
     }
 
-    /// Moves the camera by `offset: Vec2`.
+    /// Moves the camera by `offset: Vec2`, as long as the map stays in sight.
     pub fn pan(&mut self, offset: Vec2) {
         self.moved = true;
         self.system.pos += vec3(offset.x, offset.y, 0.);
+        self.settle();
+    }
+
+    /// Brings the camera back over the map: the middle of the free area never leaves it.
+    fn settle(&mut self) {
+        // Where the camera stands when that middle shows the center of the map.
+        let centered = -self.focus * self.projection.top;
+        let bound = self.half_map;
+        let pos = &mut self.system.pos;
+        pos.x = centered.x + (pos.x - centered.x).clamp(-bound, bound);
+        pos.y = centered.y + (pos.y - centered.y).clamp(-bound, bound);
     }
 
     /// Returns the `Transform` from the map to the world.
@@ -366,6 +382,20 @@ mod tests {
         let moved = drawn(&camera, &map, screen);
         assert!(moved.left() < whole.left() - 10. && moved.top() < whole.top() - 10.);
         assert!((moved.width() - whole.width()).abs() < 0.1);
+
+        // However long the keys are held, the map is not lost.
+        for way in [Vec2::new(1000., 1000.), Vec2::new(-1000., 300.)] {
+            let mut camera = start();
+            for _ in 0..3 {
+                camera.pan(way);
+                camera.follow(boundary, free, screen);
+            }
+            let moved = drawn(&camera, &map, screen);
+            assert!(
+                moved.expand(1.).contains(free.center()),
+                "{way:?}: {moved:?}"
+            );
+        }
     }
 
     #[test]

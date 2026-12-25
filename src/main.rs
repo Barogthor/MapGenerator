@@ -30,6 +30,13 @@ use MapGenerator::{
 const WIDTH: f32 = 1920f32;
 const HEIGHT: f32 = 1080f32;
 
+/// Slowest and fastest moves of the camera, in units per second for a held key.
+const CAMERA_SPEEDS: (f32, f32) = (10., 200.);
+
+/// Longest time a frame moves the camera for, in seconds: a frame held back by a
+/// generation does not throw the camera away.
+const LONGEST_STEP: f64 = 0.1;
+
 fn main() {
     let state = State::default();
     let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
@@ -276,10 +283,11 @@ impl App {
             if context.input.poll_gesture(&context.bindings.speedup) {
                 context.camera_speed += 5.;
             }
-            if context.input.poll_gesture(&context.bindings.speeddown) && context.camera_speed > 10.
-            {
+            if context.input.poll_gesture(&context.bindings.speeddown) {
                 context.camera_speed -= 5.;
             }
+            let (slowest, fastest) = CAMERA_SPEEDS;
+            context.camera_speed = context.camera_speed.clamp(slowest, fastest);
         }
 
         self.context.input.tick_reset();
@@ -301,7 +309,8 @@ impl App {
             // The keys read by the interface do not move the map.
             let focus = InterfaceFocus::of(self.egui_glium.egui_ctx());
             if (step.y != 0. || step.x != 0.) && !focus.keyboard {
-                let offset = step * self.context.camera_speed * duration as f32;
+                let duration = duration.min(LONGEST_STEP) as f32;
+                let offset = step * self.context.camera_speed * duration;
                 if !self.context.ui_state.in_relief {
                     self.context.camera.pan(offset);
                 } else {
