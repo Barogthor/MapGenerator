@@ -9,6 +9,7 @@ use math::map::{DistanceFn, MapSettings, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use math::tectonics::{EPOCHS, ITERATIONS};
 use math::volcanoes::{HOTSPOT_COUNTS, VOLCANO_SHARES};
+use math::wind::{WINDS, WIND_ANGLES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use view::{boundary_color, boundary_label, volcano_color, volcano_label, View};
@@ -144,6 +145,7 @@ impl Default for State {
                 erosion: 1.,
                 volcano_share: 0.5,
                 hotspot_count: 3,
+                wind: 0.7,
                 ..MapSettings::default()
             },
         }
@@ -380,6 +382,16 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         &mut state.settings.continent_share,
         CONTINENT_SHARES,
     ));
+    ui.end_row();
+    ui.add(label("Wind"));
+    ui.add(percentage_slider(&mut state.settings.wind, WINDS));
+    ui.end_row();
+    ui.add(label("Wind to"));
+    ui.add(
+        egui::Slider::new(&mut state.settings.wind_angle, WIND_ANGLES)
+            .step_by(1.)
+            .suffix("°"),
+    );
     ui.end_row();
 }
 
@@ -685,6 +697,41 @@ mod tests {
                 assert_eq!(height(&shapes, percentage).is_some(), shown, "{relief:?}");
                 if let (Some(row), Some(value)) = (row, height(&shapes, percentage)) {
                     assert!((row - value).abs() < 4., "{percentage} is on another row");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_wind_shows_with_every_relief() {
+        assert_eq!(State::default().settings.wind, 0.7);
+        assert_eq!(State::default().settings.wind_angle, 0.);
+        assert_eq!((WINDS, WIND_ANGLES), (0.0..=1.0, 0.0..=360.0));
+        for (wind, angle, percentage, degrees) in [
+            (0., 0., "0 %", "0°"),
+            (1., 360., "100 %", "360°"),
+            (0.37, 135., "37 %", "135°"),
+        ] {
+            for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
+                let mut state = State::default();
+                state.settings.relief = relief;
+                state.settings.wind = wind;
+                state.settings.wind_angle = angle;
+                // Tells apart the other rows holding a percentage.
+                state.settings.erosion = 1.7;
+                state.settings.volcano_share = 0.43;
+                state.settings.continent_share = 0.21;
+                let shapes = shapes_of(state);
+                for (label, value) in [("Wind:", percentage), ("Wind to:", degrees)] {
+                    let row = height(&shapes, label);
+                    let row = row.unwrap_or_else(|| panic!("{relief:?}: no {label}"));
+                    let on_row = shapes.iter().any(|shape| match shape {
+                        Shape::Text(text) if text.galley.text() == value => {
+                            (shape.visual_bounding_rect().center().y - row).abs() < 4.
+                        }
+                        _ => false,
+                    });
+                    assert!(on_row, "{relief:?}: no {value} on the row of {label}");
                 }
             }
         }
