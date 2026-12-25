@@ -1,6 +1,7 @@
 //! Measures the generation of a map and what its display costs, in a hidden window:
 //! `cargo run --release --example measure -- 512`.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use glium::backend::glutin::SimpleWindowBuilder;
@@ -12,6 +13,7 @@ use glium::Surface;
 use math::glm::Vec2;
 use math::map::new_map;
 use math::Boundary;
+use MapGenerator::background::{Job, Worker};
 use MapGenerator::mesh::{IndexedMesh, MapMesh};
 use MapGenerator::pipeline::{RegionPipeline, SitePipeline, WirePipeline};
 use MapGenerator::relief::relief_mesh;
@@ -25,7 +27,7 @@ fn main() {
     let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
 
     let start = Instant::now();
-    let map = new_map(boundary, settings);
+    let map = Arc::new(new_map(boundary, settings));
     println!("size {size}: generated in {:.0?}", start.elapsed());
 
     let event_loop = EventLoop::builder().build().unwrap();
@@ -108,4 +110,43 @@ fn main() {
             );
         }
     }
+
+    // What the window does while the worker generates the same map again.
+    let mut worker = Worker::default();
+    let job = Job {
+        map,
+        settings: Some(settings),
+        view: View::Biomes,
+        in_relief: false,
+    };
+    let start = Instant::now();
+    worker.start(job, || ());
+    let mut frames = vec![];
+    let built = loop {
+        let frame_start = Instant::now();
+        let mut frame = display.draw();
+        frame.clear_color_and_depth((0., 0., 0., 1.), 1.);
+        ground.draw(&mut frame, &uniforms, &draw_params()).unwrap();
+        // Waits for the graphics card, as the frames of a window wait for the screen.
+        display.finish();
+        frames.push(frame_start.elapsed());
+        frame.finish().unwrap();
+        if let Some(built) = worker.poll() {
+            break built;
+        }
+    };
+    let ready = start.elapsed();
+    let upload = Instant::now();
+    ground.update_indexed(&display, &built.mesh.ground);
+    layers.update_vertexes(&display, &built.mesh.layers);
+    sites.update_vertexes(&display, &built.mesh.sites);
+    outlines.update_vertexes(&display, &built.mesh.outlines);
+    display.finish();
+    println!(
+        "on the worker: map and vertices ready in {ready:.0?}, {} frames drawn meanwhile, \
+         the longest in {:.1?}; then the window waits {:.0?} for the upload",
+        frames.len(),
+        frames.iter().max().unwrap(),
+        upload.elapsed(),
+    );
 }

@@ -6,18 +6,18 @@ use glium::uniforms::AsUniformValue;
 use glium::winit::application::ApplicationHandler;
 use glium::winit::dpi::{PhysicalSize, Size};
 use glium::winit::event::{StartCause, WindowEvent};
-use glium::winit::event_loop::{ActiveEventLoop, EventLoop};
+use glium::winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use glium::winit::window::WindowId;
 use glium::{glutin, winit, DrawParameters, Frame, Surface};
 
 use math::glm::Vec2;
 use math::map::{new_map, Map};
 use math::{float_eq, Boundary, Transform};
+use std::sync::Arc;
 use ui::{Binding, Gesture, Input};
+use MapGenerator::background::{map_mesh, Built, Job, Work, Worker};
 use MapGenerator::camera::{MapCamera, OrbitCamera};
-use MapGenerator::mesh::MapMesh;
 use MapGenerator::pipeline::{RegionPipeline, SitePipeline, WirePipeline};
-use MapGenerator::relief::relief_mesh;
 use MapGenerator::tick::{
     TickSystem, TICK_DRAW_ID, TICK_FRAME_ID, TICK_RENDER_EGUI_ID, TICK_RENDER_ID,
 };
@@ -33,15 +33,15 @@ const HEIGHT: f32 = 1080f32;
 /// Slowest and fastest moves of the camera, in units per second for a held key.
 const CAMERA_SPEEDS: (f32, f32) = (10., 200.);
 
-/// Longest time a frame moves the camera for, in seconds: a frame held back by a
-/// generation does not throw the camera away.
+/// Longest time a frame moves the camera for, in seconds: a frame held back, as by the
+/// vertices of a large map sent to the graphics card, does not throw the camera away.
 const LONGEST_STEP: f64 = 0.1;
 
 fn main() {
     let state = State::default();
     let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
-    let map = new_map(boundary, state.settings);
-    let mesh = MapMesh::flat(&map, state.view);
+    let map = Arc::new(new_map(boundary, state.settings));
+    let mesh = map_mesh(&map, state.view, state.in_relief);
     let camera_speed = 50.0f32;
     let mut tick_system = TickSystem::default();
     tick_system.register_listener(TICK_FRAME_ID);
@@ -87,6 +87,7 @@ fn main() {
         frame_diagnostic: tick_system,
         bindings: binding,
         map,
+        worker: Worker::default(),
         region_pipeline,
         layer_pipeline,
         site_pipeline,
@@ -95,6 +96,7 @@ fn main() {
     };
 
     let mut app = App {
+        proxy: event_loop.create_proxy(),
         egui_glium: egui,
         window,
         display,
@@ -117,7 +119,10 @@ struct AppContext {
     drawn: (View, bool),
     frame_diagnostic: TickSystem,
     bindings: Binding,
-    map: Map,
+    /// The map on display, shared with the worker while it draws it again.
+    map: Arc<Map>,
+    /// Generates the next map and builds the vertices, away from the window.
+    worker: Worker,
     region_pipeline: RegionPipeline,
     layer_pipeline: RegionPipeline,
     site_pipeline: SitePipeline,
@@ -126,6 +131,8 @@ struct AppContext {
 }
 
 struct App {
+    /// Wakes the event loop from the worker thread.
+    proxy: EventLoopProxy<()>,
     egui_glium: egui_glium::EguiGlium,
     window: winit::window::Window,
     display: glium::Display<WindowSurface>,
@@ -184,17 +191,56 @@ impl App {
 
         frame.finish().unwrap();
         self.context.frame_diagnostic.end_tick(TICK_RENDER_ID);
+        // The sign that the worker is busy keeps turning.
+        if self.context.ui_state.work != Work::Idle {
+            self.window.request_redraw();
+        }
     }
 
-    /// Builds the vertices of the map again, for the view and the display of `drawn`.
-    fn update_mesh(&mut self) {
+    /// Shows what the worker has finished, then gives it what the interface asks for:
+    /// another map, or the one on display in another view or display. While it is busy,
+    /// the requests wait: only the last one of each kind is kept.
+    fn advance_work(&mut self) {
+        if let Some(built) = self.context.worker.poll() {
+            self.show(built);
+        }
         let context = &mut self.context;
-        let (view, in_relief) = context.drawn;
-        let mesh = if in_relief {
-            relief_mesh(&context.map, view)
-        } else {
-            MapMesh::flat(&context.map, view)
+        let state = &mut context.ui_state;
+        let wanted = (state.view, state.in_relief);
+        if (state.regenerate || wanted != context.drawn) && context.worker.work() == Work::Idle {
+            let job = Job {
+                map: context.map.clone(),
+                settings: std::mem::take(&mut state.regenerate).then_some(state.settings),
+                view: state.view,
+                in_relief: state.in_relief,
+            };
+            let proxy = self.proxy.clone();
+            context.worker.start(job, move || {
+                // The event loop is gone when the window closes during a generation.
+                let _ = proxy.send_event(());
+            });
+        }
+        let work = match state.regenerate {
+            true => Work::Generating,
+            false => context.worker.work(),
         };
+        if work != state.work {
+            state.work = work;
+            self.window.request_redraw();
+        }
+    }
+
+    /// Puts a map and its vertices on display.
+    fn show(&mut self, built: Built) {
+        let context = &mut self.context;
+        let Built {
+            map,
+            mesh,
+            view,
+            in_relief,
+        } = built;
+        context.map = map;
+        context.drawn = (view, in_relief);
         let display = &self.display;
         context
             .region_pipeline
@@ -206,6 +252,7 @@ impl App {
         context
             .wire_pipeline
             .update_vertexes(display, &mesh.outlines);
+        self.window.request_redraw();
     }
 
     /// Draws the map from above: the height of the vertices sorts them.
@@ -375,16 +422,7 @@ impl ApplicationHandler for App {
             event_loop.exit();
         }
 
-        let regenerate = std::mem::take(&mut self.context.ui_state.regenerate);
-        if regenerate {
-            self.context.map = self.context.map.regenerate(self.context.ui_state.settings);
-        }
-        let display = (self.context.ui_state.view, self.context.ui_state.in_relief);
-        if regenerate || display != self.context.drawn {
-            self.context.drawn = display;
-            self.update_mesh();
-            self.window.request_redraw();
-        }
+        self.advance_work();
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
@@ -398,7 +436,10 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {}
+    /// The worker has finished.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        self.advance_work();
+    }
 
     fn device_event(
         &mut self,
