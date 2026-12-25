@@ -404,6 +404,7 @@ mod tests {
 
     use super::*;
     use crate::biomes::Biome;
+    use crate::graph::Region;
     use crate::map::{assign_plate_relief, ReliefSource, MAP_SIZES};
     use crate::plates::tests::{check_all, small};
     use crate::rivers::assign_rivers;
@@ -1003,6 +1004,34 @@ mod tests {
         // The ring around the crater is always dark, even on the smallest islands.
         assert!(
             3 * rock < coast,
+            "{rock} cells of {coast} are cliffs of rock"
+        );
+    }
+
+    #[test]
+    fn the_rock_leaves_the_coasts_of_the_boundaries() {
+        let counts = check_maps(&HOTSPOT_MAPS[1], |_, graph| {
+            let active = graph.volcanoes.iter().filter(|v| v.active);
+            let shown = active.filter(|v| !graph.regions[v.region].water);
+            let shown: Vec<_> = shown.map(|v| (v, &graph.regions[v.region])).collect();
+            // Cells of the coast on their slopes, but not next to a center: always dark.
+            let coast = graph.regions.iter().enumerate().filter(|(id, r)| {
+                let on_slope = |(volcano, center): &(&Volcano, &Region)| {
+                    volcano.hotspot.is_none() && (r.site - center.site).norm() < volcano.radius / 2.
+                };
+                let by_center = |(volcano, center): &(&Volcano, &Region)| {
+                    volcano.region == *id || center.neighbors.contains(id)
+                };
+                r.in_map && r.coast && shown.iter().any(on_slope) && !shown.iter().any(by_center)
+            });
+            let rock = coast.clone().filter(|(_, r)| r.biome == Biome::Scorched);
+            [rock.count(), coast.count()]
+        });
+        let [rock, coast] = [0, 1].map(|i| counts.iter().map(|c| c[i]).sum::<usize>());
+        assert!(coast >= 40, "{coast} cells only");
+        // The highest and driest ones are of rock by themselves.
+        assert!(
+            10 * rock < coast,
             "{rock} cells of {coast} are cliffs of rock"
         );
     }
