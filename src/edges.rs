@@ -42,6 +42,7 @@ impl<'a> EdgeLines<'a> {
     }
 
     /// Edges of a `MapGraph` left as they are.
+    #[cfg(test)]
     pub fn straight(graph: &'a MapGraph) -> Self {
         Self {
             graph,

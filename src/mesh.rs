@@ -214,24 +214,31 @@ pub fn region_outlines(edges: &EdgeLines) -> IndexedMesh {
     let mut vertices = Vec::with_capacity(graph.corners.len() + between * count);
     vertices.extend(graph.corners.iter().map(|corner| vertex(corner.pos)));
     let mut indices = Vec::with_capacity(2 * edges.segments() * count);
-    for (id, region) in graph.regions.iter().enumerate().filter(|(_, r)| r.in_map) {
-        // The first edge is shared with the second neighbor, see `Region::corners`.
-        let neighbors = region.neighbors.iter().cycle().skip(1);
-        for (ends, &neighbor) in edge_corners(region).zip(neighbors) {
-            // An edge between two cells of the map is drawn by the first one only.
-            if id < neighbor || !graph.regions[neighbor].in_map {
-                let mut from = ends[0] as u32;
-                for point in edges.between(ends) {
-                    let to = vertices.len() as u32;
-                    vertices.push(vertex(point));
-                    indices.extend([from, to]);
-                    from = to;
-                }
-                indices.extend([from, ends[1] as u32]);
-            }
+    for ends in outlined_edges(graph) {
+        let mut from = ends[0] as u32;
+        for point in edges.between(ends) {
+            let to = vertices.len() as u32;
+            vertices.push(vertex(point));
+            indices.extend([from, to]);
+            from = to;
         }
+        indices.extend([from, ends[1] as u32]);
     }
     IndexedMesh { vertices, indices }
+}
+
+/// Ids of the corners at both ends of every edge of the cells of the map, each edge once:
+/// in the order of `region_outlines`.
+pub(crate) fn outlined_edges(graph: &MapGraph) -> impl Iterator<Item = [usize; 2]> + '_ {
+    let regions = graph.regions.iter().enumerate().filter(|(_, r)| r.in_map);
+    regions.flat_map(move |(id, region)| {
+        // The first edge is shared with the second neighbor, see `Region::corners`.
+        let neighbors = region.neighbors.iter().cycle().skip(1);
+        let edges = edge_corners(region).zip(neighbors);
+        // An edge between two cells of the map is drawn by the first one only.
+        let first = edges.filter(move |(_, &other)| id < other || !graph.regions[other].in_map);
+        first.map(|(ends, _)| ends)
+    })
 }
 
 /// Sites of the regions of the map, one `VertexColor` each. Ghost regions are skipped.
@@ -986,13 +993,9 @@ mod tests {
         let craters: Vec<_> = regions.filter(|r| r.biome == Biome::Lava).collect();
         assert!(craters.len() > 3, "{} craters", craters.len());
         let lava: [f32; 3] = Biome::Lava.color().into();
-        for (mesh, segments) in [
-            (
-                MapMesh::flat(&map, View::Biomes),
-                EdgeLines::new(&map).segments(),
-            ),
-            (relief_mesh(&map, View::Biomes), 1),
-        ] {
+        let segments = EdgeLines::new(&map).segments();
+        for in_relief in [false, true] {
+            let mesh = MapMesh::new(&map, View::Biomes, in_relief);
             let ground = mesh.ground.unrolled();
             for crater in &craters {
                 let center = ground.iter().filter(|v| position(v) == crater.site);
