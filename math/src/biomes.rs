@@ -221,8 +221,8 @@ fn raw_moisture(graph: &MapGraph, cell_side: f32) -> Vec<f32> {
 
 /// Sets the `biome` of every region of a `MapGraph` whose elevation, water and
 /// moisture are assigned, and the temperature too when its `MapShape` is a planet: the zone
-/// of the land comes from it instead of the elevation, and the cold water is ice. Ghost
-/// land, which is never drawn, is left as it is.
+/// of the land comes from it instead of the elevation, the frozen land is never of rock and
+/// the cold water is ice. Ghost land, which is never drawn, is left as it is.
 pub fn assign_biomes(graph: &mut MapGraph, shape: MapShape) {
     let on_planet = shape == MapShape::Planet;
     let land = graph.regions.iter().filter(|region| region.is_land());
@@ -242,7 +242,11 @@ pub fn assign_biomes(graph: &mut MapGraph, shape: MapShape) {
             let rank = lower as f32 / elevations.len() as f32;
             let height = ELEVATION_ZONES.iter().filter(|&&z| rank >= z).count();
             // Sixth of the moisture range: the ranks have already spread the land over it.
-            let wetness = ((6. * region.moisture) as usize).min(5);
+            let mut wetness = ((6. * region.moisture) as usize).min(5);
+            if frozen {
+                // Tundra on the driest ones: their rock would look like that of the volcanoes.
+                wetness = wetness.max(2);
+            }
             let zone = if on_planet {
                 let zones = TEMPERATURE_ZONES.iter();
                 zones.filter(|&&z| region.temperature < z).count()
@@ -1004,6 +1008,15 @@ mod tests {
         5 - ((6. * region.moisture) as usize).min(5)
     }
 
+    /// Biome expected on a planet from its row and its column of `DESIGN`: the frozen land is
+    /// tundra where that of a flat map is of rock.
+    fn planet_design(row: usize, column: usize) -> Biome {
+        match DESIGN[row][column] {
+            Bare | Scorched => Tundra,
+            biome => biome,
+        }
+    }
+
     /// Cells covered by the rock and the lava of the active volcanoes out of the water.
     fn volcanic_cells(graph: &MapGraph) -> Vec<bool> {
         let shown = graph.volcanoes.iter().filter(|v| v.active);
@@ -1043,7 +1056,7 @@ mod tests {
             let expected = if region.coast && low && row != 0 {
                 Beach
             } else {
-                DESIGN[row][design_column(region)]
+                planet_design(row, design_column(region))
             };
             assert_eq!(region.biome, expected, "{case}: {region:?}");
         }
@@ -1263,7 +1276,7 @@ mod tests {
             return Some((1, 3));
         }
         let column = design_column(region);
-        let mut rows = (0..4).filter(|&row| DESIGN[row][column] == region.biome);
+        let mut rows = (0..4).filter(|&row| planet_design(row, column) == region.biome);
         let first = rows.next()?;
         Some((first, rows.last().unwrap_or(first)))
     }
