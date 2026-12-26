@@ -167,17 +167,9 @@ impl Default for State {
 }
 
 impl State {
-    /// Settings the next map is generated from, as a `MapSettings`: those of the interface,
-    /// except that the noise alone raises a planet, which the plates do not cover yet.
+    /// Settings the next map is generated from, as a `MapSettings`: those of the interface.
     pub fn next_settings(&self) -> MapSettings {
-        let relief = match self.settings.shape {
-            MapShape::Planet => ReliefSource::Noise,
-            MapShape::Flat => self.settings.relief,
-        };
-        MapSettings {
-            relief,
-            ..self.settings
-        }
+        self.settings
     }
 }
 
@@ -221,7 +213,8 @@ fn percentage_slider(share: &mut f32, range: RangeInclusive<f32>) -> egui::Slide
         .custom_parser(parse_percentage)
 }
 
-/// Settings only used by `ReliefSource::Tectonic`.
+/// Settings only used by `ReliefSource::Tectonic`. A planet has neither volcano nor hotspot
+/// yet.
 fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Iterations"));
     ui.add(egui::Slider::new(
@@ -235,6 +228,9 @@ fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Erosion"));
     ui.add(percentage_slider(&mut state.settings.erosion, EROSIONS));
     ui.end_row();
+    if state.settings.shape == MapShape::Planet {
+        return;
+    }
     ui.add(label("Volcanoes"));
     ui.add(percentage_slider(
         &mut state.settings.volcano_share,
@@ -397,19 +393,18 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
             }
         });
     ui.end_row();
-    // The noise alone raises a planet, without distance nor reshaping.
-    if flat {
-        ui.add(label("Relief"));
-        ui.horizontal(|ui| {
-            for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
-                ui.selectable_value(&mut state.settings.relief, relief, format!("{relief:?}"));
-            }
-        });
-        ui.end_row();
-        match state.settings.relief {
-            ReliefSource::Tectonic => show_growth_widgets(ui, state),
-            ReliefSource::Noise => show_noise_widgets(ui, state),
+    ui.add(label("Relief"));
+    ui.horizontal(|ui| {
+        for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
+            ui.selectable_value(&mut state.settings.relief, relief, format!("{relief:?}"));
         }
+    });
+    ui.end_row();
+    match state.settings.relief {
+        ReliefSource::Tectonic => show_growth_widgets(ui, state),
+        // Neither distance nor reshaping shapes the noise of a planet.
+        ReliefSource::Noise if flat => show_noise_widgets(ui, state),
+        ReliefSource::Noise => {}
     }
     ui.add(label("Sea level"));
     ui.add(egui::Slider::new(&mut state.settings.sea_level, 0.0..=1.0).step_by(0.01));
