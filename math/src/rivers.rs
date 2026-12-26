@@ -9,8 +9,8 @@ use crate::graph::MapGraph;
 
 /// Sets the `downhill` and `river_flow` of every corner of a `MapGraph` whose
 /// elevation and water are assigned. `seed: u64` draws the sources of the
-/// `count: usize` rivers; a higher count only adds rivers to the previous ones. None runs
-/// straight from a slope into the ocean, see `long_ways`.
+/// `count: usize` rivers; a higher count only adds rivers to the previous ones. None starts
+/// close to the ocean, see `long_ways`.
 pub fn assign_rivers(graph: &mut MapGraph, seed: u64, count: usize) {
     let elevations: Vec<_> = graph.corners.iter().map(|c| c.elevation).collect();
     let drainage = Drainage::new(graph, &elevations);

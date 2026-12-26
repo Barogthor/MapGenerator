@@ -607,6 +607,7 @@ mod tests {
                 }
             }
             assert!(straight.next().is_none());
+            // Enough of them to check something.
             assert!(turning > 900, "{name}: {turning} points between two lights");
         }
     }
