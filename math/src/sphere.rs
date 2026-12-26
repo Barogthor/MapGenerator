@@ -204,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn the_plates_raise_a_planet_without_any_volcano() {
+    fn the_plates_raise_a_planet_and_its_volcanoes_whatever_the_wind() {
         let tectonic = MapSettings {
             relief: crate::map::ReliefSource::Tectonic,
             erosion: 1.,
@@ -217,20 +217,38 @@ mod tests {
         let differ = differ.filter(|(a, b)| a.elevation != b.elevation).count();
         assert!(differ > 7_900, "{differ} corners raised by the plates");
         assert_complete(&raised, "plates");
-        // Volcanoes and hotspots wait for their own story, and no wind blows on a planet:
-        // their settings leave no trace.
-        let volcanic = generate(MapSettings {
+        assert!(raised.volcanoes.is_empty(), "{:?}", raised.volcanoes);
+        // The plates raise volcanoes along their boundaries and behind their hotspots.
+        let volcanic = MapSettings {
             volcano_share: 1.,
             hotspot_count: 3,
+            ..tectonic
+        };
+        let erupted = generate(volcanic);
+        let chains = erupted.volcanoes.iter().filter(|v| v.hotspot.is_some());
+        let chains = chains.count();
+        let along = erupted.volcanoes.len() - chains;
+        assert!(
+            along >= 5 && chains >= 4,
+            "{along} volcanoes, {chains} in chains"
+        );
+        assert!(
+            erupted != raised,
+            "the volcanoes leave the planet as it was"
+        );
+        // No wind blows on a planet: its settings leave no trace.
+        let windy = generate(MapSettings {
+            wind: 0.7,
+            wind_angle: 135.,
+            ..volcanic
+        });
+        assert!(windy == erupted, "the wind changed the planet");
+        let windy = generate(MapSettings {
             wind: 0.7,
             wind_angle: 135.,
             ..tectonic
         });
-        assert!(volcanic.volcanoes.is_empty(), "{:?}", volcanic.volcanoes);
-        assert!(
-            volcanic == raised,
-            "the volcanoes or the wind changed the planet"
-        );
+        assert!(windy == raised, "the wind changed the planet");
     }
 
     #[test]

@@ -572,19 +572,21 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::LazyLock;
 
-    use math::biomes::FRESH_WATER_COLOR;
+    use math::biomes::{Biome, FRESH_WATER_COLOR};
     use math::boundaries::BoundaryKind;
     use math::color::PresetColors;
     use math::glm::{Vec2, Vec3};
+    use math::graph::MapGraph;
     use math::map::{new_map, Map, MapSettings, MapShape, ReliefSource};
     use math::sphere::PLANET_RADIUS;
+    use math::volcanoes::Volcano;
     use math::Boundary;
 
     use super::Globe;
     use crate::edges::EdgeLines;
     use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
-    use crate::view::{boundary_color, View};
+    use crate::view::{boundary_color, volcano_color, View};
     use crate::VertexColor;
 
     /// A planet as the app generates it: raised by its plates, then worn by the water.
@@ -841,6 +843,241 @@ pub(crate) mod tests {
             crossed * 20 <= facing,
             "{crossed} sides of {facing} under the other strip"
         );
+    }
+
+    /// Color of the last triangle of `layers` drawn over a `place: Vec3` of the planet, seen
+    /// from its center: the one that shows there, as the layers are painted in their order.
+    fn shown_at(layers: &[VertexColor], place: Vec3) -> Option<[f32; 3]> {
+        let covering = layers.chunks(3).filter(|triangle| {
+            let [a, b, c] = [0, 1, 2].map(|i| position(&triangle[i]));
+            // The place is often the corner of several pieces.
+            let inside = |from: Vec3, to: Vec3| from.cross(&to).dot(&place) >= -1e-2;
+            a.dot(&place) > 0. && inside(a, b) && inside(b, c) && inside(c, a)
+        });
+        covering.last().map(|triangle| triangle[0].color)
+    }
+
+    /// Two directions touching the planet at a `place: Vec3`, at a right angle.
+    fn tangents(place: Vec3) -> [Vec3; 2] {
+        let up = place.normalize();
+        let helper = if up.x.abs() < 0.9 {
+            Vec3::x()
+        } else {
+            Vec3::y()
+        };
+        let east = up.cross(&helper).normalize();
+        [east, up.cross(&east)]
+    }
+
+    /// Checks the marks of the volcanoes among the layers of the plates of a globe: a disc
+    /// in the color of each volcano out of the water, 0.65 wide around its site and ringed
+    /// with white up to 0.95, on the `ground`; nothing over the others, nor anywhere else.
+    /// Returns the numbers of marks of active and of extinct volcanoes.
+    fn assert_marks(
+        graph: &MapGraph,
+        layers: &[VertexColor],
+        ground: &Surface,
+        name: &str,
+    ) -> [usize; 2] {
+        let white: [f32; 3] = PresetColors::WHITE.into();
+        let marks = [true, false].map(volcano_color);
+        let site = |volcano: &Volcano| graph.regions[volcano.region].site;
+        let (sunk, shown): (Vec<&Volcano>, Vec<&Volcano>) = graph
+            .volcanoes
+            .iter()
+            .partition(|v| graph.regions[v.region].water);
+        for volcano in &shown {
+            let place = site(volcano);
+            let color = shown_at(layers, place);
+            let expected = Some(volcano_color(volcano.active));
+            assert_eq!(color, expected, "{name}: no mark over {volcano:?}");
+            let [east, north] = tangents(place);
+            for turn in 0..8 {
+                let (sin, cos) = (std::f32::consts::TAU * turn as f32 / 8.).sin_cos();
+                let aside = east * cos + north * sin;
+                let color = shown_at(layers, place + aside * 0.5);
+                assert_eq!(color, expected, "{name}: thin mark over {volcano:?}");
+                let ring = shown_at(layers, place + aside * 0.8);
+                assert_eq!(ring, Some(white), "{name}: no ring around {volcano:?}");
+            }
+        }
+        for volcano in &sunk {
+            let color = shown_at(layers, site(volcano));
+            assert!(
+                color.is_none_or(|color| !marks.contains(&color)),
+                "{name}: a mark over the water of {volcano:?}"
+            );
+        }
+        // Every piece of a mark lies on the ground, faces the sky and stays within its disc.
+        let mut pieces = 0;
+        for triangle in layers.chunks(3) {
+            if !marks.contains(&triangle[0].color) {
+                continue;
+            }
+            pieces += 1;
+            let points = [0, 1, 2].map(|i| position(&triangle[i]));
+            ground.assert_holds(&points, &format!("{name}: mark"));
+            let [a, b, c] = points;
+            let outwards = (b - a).cross(&(c - a)).dot(&(a + b + c).normalize());
+            assert!(
+                outwards > -1e-5,
+                "{name}: a mark seen from inside, at {a:?}"
+            );
+            let of = shown.iter().find(|volcano| {
+                let reach = |point: Vec3| (level(point) - site(volcano)).norm();
+                volcano_color(volcano.active) == triangle[0].color
+                    && points.iter().all(|&point| reach(point) < 0.65 + 0.02)
+            });
+            assert!(
+                of.is_some(),
+                "{name}: a mark away from any volcano at {a:?}"
+            );
+        }
+        assert!(
+            pieces >= 12 * shown.len(),
+            "{name}: {pieces} pieces of marks"
+        );
+        [true, false].map(|active| shown.iter().filter(|v| v.active == active).count())
+    }
+
+    /// A planet as the app generates it, with every volcano of its boundaries.
+    fn volcanic_planet(seed: u64, size: u32) -> Map {
+        let settings = MapSettings {
+            volcano_share: 1.,
+            ..*plate_planet(seed, size).settings()
+        };
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        new_map(boundary, settings)
+    }
+
+    #[test]
+    fn the_volcanoes_show_on_the_globe() {
+        let planets = (1..=20).map(|seed| (seed, 64)).chain([(1, 128)]);
+        let planets: Vec<Map> = std::thread::scope(|scope| {
+            let planets: Vec<_> = planets
+                .map(|(seed, size)| scope.spawn(move || volcanic_planet(seed, size)))
+                .collect();
+            planets.into_iter().map(|p| p.join().unwrap()).collect()
+        });
+        let lava: [f32; 3] = Biome::Lava.color().into();
+        let marks = [true, false].map(volcano_color);
+        let (mut craters, mut active, mut extinct, mut hidden) = (0, 0, 0, 0);
+        for map in &planets {
+            let name = name(map);
+            let graph = map.graph();
+
+            // The craters of lava of the view of the biomes: over every active volcano away
+            // from the water, and never on the coast.
+            let biomes = MapMesh::new(map, View::Biomes, true);
+            let cells = graph.regions.iter().zip(fans(map, &biomes.ground));
+            for (id, (region, fan)) in cells.enumerate() {
+                let mut around = region.neighbors.iter().map(|&i| &graph.regions[i]);
+                let volcano = graph.volcanoes.iter().find(|v| v.region == id);
+                let expected = volcano.is_some_and(|v| v.active)
+                    && !region.water
+                    && !around.any(|other| other.water);
+                let crater = region.biome == Biome::Lava;
+                assert_eq!(crater, expected, "{name}: crater at {:?}", region.site);
+                if !crater {
+                    continue;
+                }
+                assert!(!region.coast, "{name}: a crater on the coast");
+                craters += 1;
+                // Flat, and above the sea: the light leaves the color of the lava.
+                let gap = Vec3::from(fan[0].color) - Vec3::from(lava);
+                assert!(gap.amax() < 0.01, "{name}: a crater of {:?}", fan[0].color);
+                let height = position(&fan[0]).norm() - PLANET_RADIUS;
+                assert!(height > 0.05, "{name}: a crater {height} over the sea");
+                let rim = fan[1..].iter().map(|v| position(v).norm() - PLANET_RADIUS);
+                let rim = rim.fold(0f32, |gap, corner| gap.max((corner - height).abs()));
+                assert!(rim < 5e-3, "{name}: a crater {rim} out of level");
+            }
+
+            // The marks of the view of the plates, over everything else.
+            let plates = MapMesh::new(map, View::Plates, true);
+            let ground = Surface::new(&plates.ground.unrolled());
+            let [lit, out] = assert_marks(graph, &plates.layers, &ground, &name);
+            active += lit;
+            extinct += out;
+            hidden += graph.volcanoes.len() - lit - out;
+            // Another view of the same globe: its colours alone bring the same marks.
+            let colors = MapColors::new(map, View::Plates, true);
+            let raw = |vertices: &[VertexColor]| -> Vec<_> {
+                vertices.iter().map(|v| (v.position, v.color)).collect()
+            };
+            assert!(
+                raw(&colors.layers) == raw(&plates.layers),
+                "{name}: colours"
+            );
+            // The other views keep their rivers, and no mark.
+            for view in [View::Biomes, View::Elevation] {
+                let layers = MapMesh::new(map, view, true).layers;
+                assert!(!layers.is_empty(), "{name}: no river in {view:?}");
+                let marked = layers.iter().any(|v| marks.contains(&v.color));
+                assert!(!marked, "{name}: a mark in {view:?}");
+            }
+        }
+        println!("{craters} craters, {active} active and {extinct} extinct marks, {hidden} sunk");
+        assert!(craters >= 20, "{craters} craters on 21 planets");
+        assert!(
+            active >= 20 && extinct >= 20,
+            "{active} and {extinct} marks"
+        );
+        assert!(hidden > 0, "every volcano is out of the water");
+    }
+
+    /// The marks do not depend on where the plates raise their volcanoes: at both poles,
+    /// by the sea or over the water, each volcano of a graph gets its own.
+    #[test]
+    fn the_volcanoes_show_on_the_globe_wherever_they_are() {
+        let map = &PLANETS[0];
+        let mut graph = map.graph().clone();
+        assert!(graph.volcanoes.is_empty(), "the noise raises no volcano");
+        // The land nearest to each end of the three axes, both poles included.
+        let ends = [Vec3::x(), Vec3::y(), Vec3::z()].into_iter();
+        let ends = ends.flat_map(|axis| [axis, -axis]);
+        let nearest = |end: Vec3, water: bool| {
+            let regions = graph.regions.iter().enumerate();
+            let regions = regions.filter(|(_, region)| region.water == water);
+            let closest = regions.max_by(|a, b| a.1.site.dot(&end).total_cmp(&b.1.site.dot(&end)));
+            closest.expect("a planet of land and water").0
+        };
+        let mut regions: Vec<usize> = ends.map(|end| nearest(end, false)).collect();
+        // Then some of the water, away from them, which shows no volcano.
+        let between = [(1., 1., 1.), (-1., 1., -1.), (1., -1., -1.)];
+        let between = between.map(|(x, y, z)| Vec3::new(x, y, z));
+        regions.extend(between.map(|end| nearest(end, true)));
+        let volcanoes = regions.iter().enumerate().map(|(i, &region)| Volcano {
+            region,
+            radius: 1.6,
+            height: 3.,
+            active: i % 2 == 0,
+            hotspot: (i % 3 == 0).then_some(0),
+        });
+        graph.volcanoes = volcanoes.collect();
+        let sites: Vec<Vec3> = regions.iter().map(|&id| graph.regions[id].site).collect();
+        for (i, site) in sites.iter().enumerate() {
+            let apart = sites[..i].iter().all(|other| (other - site).norm() > 2.5);
+            assert!(apart, "two of the volcanoes of the test overlap");
+        }
+        let poles = sites[4..6].iter().map(|site| site.z.abs() / PLANET_RADIUS);
+        assert!(
+            poles.clone().all(|z| z > 0.9),
+            "{:?}",
+            poles.collect::<Vec<_>>()
+        );
+
+        let globe = Globe::new(EdgeLines::new(map).on(&graph), map.settings().sea_level);
+        let ground = Surface::new(&globe.ground(|_| [0.5; 3]).unrolled());
+        let layers = globe.layers(View::Plates, map.cell_side());
+        let counts = assert_marks(&graph, &layers, &ground, "volcanoes all around");
+        assert_eq!(counts, [3, 3]);
+        // The rivers of the other views run alone.
+        let marks = [true, false].map(volcano_color);
+        for view in [View::Biomes, View::Elevation] {
+            let layers = globe.layers(view, map.cell_side());
+            assert!(layers.iter().all(|v| !marks.contains(&v.color)), "{view:?}");
+        }
     }
 
     /// A planet in relief by noise, with many rivers.

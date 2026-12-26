@@ -407,9 +407,10 @@ mod tests {
     use super::*;
     use crate::biomes::Biome;
     use crate::graph::Region;
-    use crate::map::{assign_plate_relief, ReliefSource, TESTED_SIZES};
+    use crate::map::{assign_plate_relief, MapShape, ReliefSource, TESTED_SIZES};
     use crate::plates::tests::{check_all, small};
     use crate::rivers::assign_rivers;
+    use crate::sphere::PLANET_RADIUS;
     use crate::tectonics::to_height;
     use crate::water::assign_water;
 
@@ -1036,5 +1037,221 @@ mod tests {
             10 * rock < coast,
             "{rock} cells of {coast} are cliffs of rock"
         );
+    }
+
+    /// Planets of the seeds 1 to 20 at size 64, raised by their plates and generated once
+    /// for all the tests: with every volcano of their boundaries, then with the settings of
+    /// the application and every hotspot there is room for.
+    static PLANETS: LazyLock<[Vec<SeededMap>; 2]> = LazyLock::new(|| {
+        [(1., 0), (0.5, *HOTSPOT_COUNTS.end())].map(|(volcano_share, hotspot_count)| {
+            let settings = |seed| MapSettings {
+                shape: MapShape::Planet,
+                hotspot_count,
+                ..volcanic(seed, volcano_share)
+            };
+            let cases: Vec<_> = (1..=20).map(settings).collect();
+            check_all(&cases, |settings, graph| (*settings, graph.clone()))
+        })
+    });
+
+    /// Distance between two points of a planet along its surface, in map units.
+    fn arc(from: Vec3, to: Vec3) -> f32 {
+        let cos = from.normalize().dot(&to.normalize());
+        PLANET_RADIUS * cos.clamp(-1., 1.).acos()
+    }
+
+    /// Kind of the nearest boundary of the plate of a region of a planet, and its distance
+    /// along the surface.
+    fn nearest_boundary_on_planet(graph: &MapGraph, region: usize) -> (BoundaryKind, f32) {
+        let region = &graph.regions[region];
+        let sides = graph.plate_edges().filter_map(|edge| {
+            let sides = edge.regions.iter().map(|&id| &graph.regions[id]);
+            let side = sides.into_iter().find(|r| r.plate == region.plate)?;
+            let [from, to] = edge.corners.map(|id| graph.corners[id].pos);
+            Some((
+                side.boundary.unwrap().kind,
+                arc((from + to) / 2., region.site),
+            ))
+        });
+        sides.min_by(|a, b| a.1.total_cmp(&b.1)).unwrap()
+    }
+
+    #[test]
+    fn volcanoes_follow_the_boundaries_of_a_planet() {
+        let found = check_maps(&PLANETS[0], |settings, graph| {
+            assert_eq!(settings.shape, MapShape::Planet);
+            assert!(graph.regions.iter().all(|r| r.in_map), "{settings:?}");
+            let mut kinds = vec![];
+            for (i, volcano) in graph.volcanoes.iter().enumerate() {
+                let case = format!("{settings:?}: {volcano:?}");
+                assert_eq!(volcano.hotspot, None, "{case}");
+                let region = &graph.regions[volcano.region];
+                assert!((1.3..=2.3).contains(&volcano.radius), "{case}");
+                // The same rules as on a flat map, measured along the surface.
+                let (kind, distance) = nearest_boundary_on_planet(graph, volcano.region);
+                assert!(distance <= 3., "{case}: {distance} away");
+                let crust = match kind {
+                    Cordillera | Rift => true,
+                    Arc => false,
+                    _ => panic!("{case}: along a {kind:?}"),
+                };
+                assert_eq!(region.continental, crust, "{case}: along a {kind:?}");
+                for other in &graph.volcanoes[..i] {
+                    let gap = arc(graph.regions[other.region].site, region.site);
+                    assert!(gap >= 2.5, "{case}: {gap} away from {other:?}");
+                }
+                kinds.push(kind);
+            }
+            // A higher share only adds volcanoes: the same ones stay, to the last field, in
+            // the same order.
+            let shares = [0., 0.25, 0.5, 0.75];
+            let fewer = shares.map(|volcano_share| {
+                let settings = MapSettings {
+                    volcano_share,
+                    ..*settings
+                };
+                volcanoes_with(graph, settings)
+            });
+            for pair in [&fewer[..], std::slice::from_ref(&graph.volcanoes)]
+                .concat()
+                .windows(2)
+            {
+                let kept = pair[1].iter().filter(|v| pair[0].contains(v));
+                assert!(kept.eq(&pair[0]), "{settings:?}");
+            }
+            let sites = graph.volcanoes.iter();
+            let sites: Vec<_> = sites.map(|v| graph.regions[v.region].site).collect();
+            (kinds, [fewer[0].len(), fewer[2].len()], sites)
+        });
+        let kinds: Vec<_> = found.iter().flat_map(|(kinds, _, _)| kinds).collect();
+        for kind in [Cordillera, Arc, Rift] {
+            let count = kinds.iter().filter(|&&&k| k == kind).count();
+            assert!(count >= 20, "{count} along a {kind:?}");
+        }
+        let all = kinds.len();
+        let [none, half] = [0, 1].map(|i| found.iter().map(|(_, c, _)| c[i]).sum::<usize>());
+        assert_eq!(none, 0);
+        assert!(all > 100, "{all} volcanoes");
+        let share = half as f32 / all as f32;
+        assert!((0.4..=0.6).contains(&share), "{share} at 50 %");
+
+        // All around the planet, as its boundaries are: no side nor pole is left out, none
+        // is crowded. On a sphere, half of the places are over half its radius along any axis.
+        let sites: Vec<_> = found.iter().flat_map(|(_, _, sites)| sites).collect();
+        for axis in 0..3 {
+            let far = sites.iter().filter(|s| s[axis].abs() > PLANET_RADIUS / 2.);
+            let share = far.count() as f32 / sites.len() as f32;
+            assert!((0.35..=0.65).contains(&share), "axis {axis}: {share} far");
+        }
+        for octant in 0..8 {
+            let inside = sites
+                .iter()
+                .filter(|site| (0..3).all(|axis| (site[axis] > 0.) == (octant >> axis & 1 == 1)));
+            let share = inside.count() as f32 / sites.len() as f32;
+            assert!(share >= 0.06, "octant {octant}: {share} of the volcanoes");
+        }
+    }
+
+    /// Axis a plate of a planet turns around, as a unit `Vec3`, from its velocities alone:
+    /// `None` for a plate that does not move.
+    fn axis_of(plate: &Plate) -> Option<Vec3> {
+        // The velocity at a point is the cross product of the spin and the point.
+        let [x, y] = [Vec3::x(), Vec3::y()].map(|point| plate.velocity_at(point));
+        vec3(y.z, -x.z, x.y).try_normalize(f32::EPSILON)
+    }
+
+    #[test]
+    fn hotspots_leave_chains_on_a_planet() {
+        let maps = &PLANETS[1];
+        for epochs in [1, 3, 5] {
+            let turned = check_maps(maps, |generated, graph| {
+                assert_eq!(generated.shape, MapShape::Planet);
+                let settings = MapSettings {
+                    epochs,
+                    ..*generated
+                };
+                // Movements of the plates, back in time.
+                let past = past_plates(&graph.plates, settings.seed, epochs as usize - 1);
+                let past = past.into_iter().rev();
+                let history: Vec<_> = [graph.plates.clone()].into_iter().chain(past).collect();
+                let generated_volcanoes = &graph.volcanoes;
+                let mut graph = graph.clone();
+                assign_volcanoes(&mut graph, &settings);
+                if epochs == generated.epochs {
+                    // The planet is generated with these very chains.
+                    assert!(&graph.volcanoes == generated_volcanoes, "{settings:?}");
+                }
+                let site = |volcano: &Volcano| graph.regions[volcano.region].site;
+                let chains = chains(&graph);
+                let mut counts = [chains.len(), 0];
+                for (rank, chain) in chains.iter().enumerate() {
+                    let case = format!("{settings:?}: {chain:?}");
+                    assert!((4..=8).contains(&chain.len()), "{case}");
+                    let head = site(&chain[0]);
+                    for other in &chains[..rank] {
+                        let gap = arc(site(&other[0]), head);
+                        assert!(gap > 8., "{case}: {gap} away from another hotspot");
+                    }
+                    let start = &graph.regions[chain[0].region];
+                    let (plate, crust) = (start.plate, start.continental);
+                    for (i, volcano) in chain.iter().enumerate() {
+                        let region = &graph.regions[volcano.region];
+                        assert_eq!(region.plate, plate, "{case}");
+                        assert_eq!(region.continental, crust, "{case}");
+                        // The youngest one, over the hotspot, is the only active one.
+                        assert_eq!(volcano.active, i == 0, "{case}");
+                        // Never back over itself, nor over any other volcano.
+                        let boundaries = graph.volcanoes.iter();
+                        let boundaries = boundaries.filter(|v| v.hotspot.is_none());
+                        let others = chains[..rank].concat();
+                        let others: Vec<_> = others.iter().chain(boundaries).collect();
+                        let older = &chain[..i.saturating_sub(1)];
+                        for other in others.into_iter().chain(older) {
+                            let gap = arc(site(other), region.site);
+                            assert!(gap >= 2.5, "{case}: {gap} away from {other:?}");
+                        }
+                    }
+                    // Each step follows the plate where it is, during the same epoch as the
+                    // previous one or the one before: those that two epochs explain count
+                    // for both.
+                    let mut epochs_left = vec![0];
+                    for pair in chain.windows(2) {
+                        let [from, to] = [0, 1].map(|i| site(&pair[i]));
+                        assert!(arc(to, head) > arc(from, head), "{case}");
+                        // The centers of the cells are not exactly on the way.
+                        let step = to - from;
+                        let length = arc(from, to);
+                        assert!((2.2..4.6).contains(&length), "{case}: {length}");
+                        let follows = |&epoch: &usize| {
+                            history.get(epoch).is_some_and(|plates| {
+                                let movement = plates[plate].velocity_at(from);
+                                step.normalize().dot(&movement.normalize()) > 0.85
+                            })
+                        };
+                        // The first volcano was born during the present epoch.
+                        if pair[0] != chain[0] {
+                            let next = epochs_left.clone();
+                            epochs_left.extend(next.iter().map(|epoch| epoch + 1));
+                        }
+                        epochs_left.retain(follows);
+                        assert!(!epochs_left.is_empty(), "{case}: {pair:?}");
+                    }
+                    counts[1] += usize::from(!epochs_left.contains(&0));
+                    // A plate that never changed its movement turns around a single axis: its
+                    // chain is an arc of a circle around it, not a straight line.
+                    if epochs == 1 {
+                        let axis = axis_of(&graph.plates[plate]).expect("a still plate");
+                        for volcano in chain {
+                            let drift = (site(volcano) - head).dot(&axis);
+                            assert!(drift.abs() < 1.7, "{case}: {drift} off its circle");
+                        }
+                    }
+                }
+                counts
+            });
+            let [chains, turned] = [0, 1].map(|i| turned.iter().map(|c| c[i]).sum::<usize>());
+            assert!(chains >= 40, "{epochs} epochs: {chains} chains");
+            assert_eq!(turned > 0, epochs > 1, "{epochs} epochs: {turned} turn");
+        }
     }
 }

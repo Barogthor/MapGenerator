@@ -1113,8 +1113,19 @@ mod tests {
         }
         let erosion = height(&planet, "170 %").expect("the erosion is not told");
         assert!((erosion - rows[3]).abs() < 4., "170 % is on another row");
-        // Neither volcano nor hotspot on a planet yet, nor anything of a flat map.
-        let flat_only = ["Volcanoes:", "Hotspots:", "Distance:", "Reshaping:"];
+        // The plates raise volcanoes on a planet too: their rows follow, in their order.
+        let tectonic_only = ["Volcanoes:", "Hotspots:"];
+        let volcanoes = tectonic_only.map(|label| {
+            height(&planet, label).unwrap_or_else(|| panic!("planet with plates: no {label}"))
+        });
+        assert!(
+            rows[3] < volcanoes[0] && volcanoes[0] < volcanoes[1] && volcanoes[1] < sea,
+            "{rows:?}, {volcanoes:?}, {sea}"
+        );
+        let share = height(&planet, "50 %").expect("the share of volcanoes is not told");
+        assert!((share - volcanoes[0]).abs() < 4., "50 % is on another row");
+        // Nothing of what only a flat map uses.
+        let flat_only = ["Distance:", "Reshaping:"];
         for label in flat_only.into_iter().chain(["Wind:", "Display:"]) {
             assert_eq!(height(&planet, label), None, "planet with plates: {label}");
         }
@@ -1124,13 +1135,13 @@ mod tests {
             assert!(height(&planet, label).is_some(), "no legend for {kind:?}");
         }
 
-        // No volcano to tell either, until a planet has some: a flat map keeps them.
+        // So does the legend of the volcanoes, on a planet as on a flat map.
         let flat_shown = shapes_of(State {
             shown: MapShape::Flat,
             ..state
         });
         for label in [true, false].map(volcano_label) {
-            assert_eq!(height(&planet, label), None, "planet: {label}");
+            assert!(height(&planet, label).is_some(), "planet: no {label}");
             assert!(height(&flat_shown, label).is_some(), "flat: no {label}");
         }
 
@@ -1141,7 +1152,8 @@ mod tests {
         assert!(!noise.regenerate, "the planet is generated again");
         let shapes = shapes_of(State { ..noise });
         assert!(height(&shapes, "Relief:").is_some(), "noise: no Relief:");
-        for label in ROWS[1..].iter().copied().chain(flat_only) {
+        let hidden = ROWS[1..].iter().copied().chain(tectonic_only);
+        for label in hidden.chain(flat_only) {
             assert_eq!(height(&shapes, label), None, "planet from noise: {label}");
         }
         let back = click(noise, "Tectonic");
