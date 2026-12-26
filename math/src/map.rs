@@ -460,6 +460,7 @@ pub fn bezier3(p0: f32, p1: f32, p2: f32, t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sphere::planet_graph;
 
     fn generate(seed: u64, reshape_fn: ReshapingFn) -> MapGraph {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
@@ -905,6 +906,59 @@ mod tests {
                 map.graph().corners.iter().any(|c| c.river_flow > 0),
                 "size {size}"
             );
+        }
+    }
+
+    /// AC-7 of the planets: sites, triangulations and graph, timed in the same pass as those
+    /// of the flat map since the times of this machine vary from one pass to the next.
+    #[test]
+    #[ignore = "a timing: run it alone, with --release"]
+    fn a_planet_graph_takes_at_most_twice_the_flat_one() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let median = |times: &mut Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            (times[times.len() / 2 - 1] + times[times.len() / 2]) / 2.
+        };
+        for size in [128, 512] {
+            let (mut flat_times, mut planet_times) = (vec![], vec![]);
+            for seed in 1..=20 {
+                let flat = MapSettings {
+                    seed,
+                    size,
+                    ..MapSettings::default()
+                };
+                let planet = MapSettings {
+                    shape: MapShape::Planet,
+                    ..flat
+                };
+                let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+                let mut time_flat = || {
+                    let start = Instant::now();
+                    let graph = black_box(flat_graph(&boundary, &flat));
+                    flat_times.push(start.elapsed().as_secs_f64() * 1000.);
+                    assert!(graph.regions.len() >= (size * size) as usize);
+                };
+                let mut time_planet = || {
+                    let start = Instant::now();
+                    let graph = black_box(planet_graph(&planet));
+                    planet_times.push(start.elapsed().as_secs_f64() * 1000.);
+                    assert!(graph.regions.len() as f32 > 0.97 * (size * size) as f32);
+                };
+                // Each one first in turn: neither always runs on a warm cache.
+                if seed % 2 == 0 {
+                    time_flat();
+                    time_planet();
+                } else {
+                    time_planet();
+                    time_flat();
+                }
+            }
+            let (flat, planet) = (median(&mut flat_times), median(&mut planet_times));
+            let ratio = planet / flat;
+            println!("size {size}: flat {flat:.1} ms, planet {planet:.1} ms, ratio {ratio:.2}");
+            assert!(ratio <= 2., "size {size}: a planet takes {ratio} times a flat map");
         }
     }
 }

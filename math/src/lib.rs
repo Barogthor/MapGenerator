@@ -11,6 +11,7 @@ pub mod graph;
 pub mod map;
 pub mod plates;
 pub mod rivers;
+pub mod sphere;
 pub mod tectonics;
 pub mod volcanoes;
 pub mod water;
