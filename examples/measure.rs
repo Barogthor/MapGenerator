@@ -164,7 +164,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
         MapShape::Planet => &[true],
     };
     for &in_relief in displays {
-        for view in View::ALL {
+        for view in View::offered(shape) {
             let start = Instant::now();
             let mesh = MapMesh::new(&map, view, in_relief);
             let built = start.elapsed();

@@ -87,8 +87,9 @@ impl Built {
     /// is, but the `shown: &Arc<Map>` drawn again is not once the `State` asks for
     /// another view or display than the one it was built for.
     pub fn is_wanted(&self, state: &State, shown: &Arc<Map>) -> bool {
+        let shape = shown.settings().shape;
         !Arc::ptr_eq(&self.map, shown)
-            || (self.view, self.in_relief) == (state.view, state.in_relief)
+            || (self.view, self.in_relief) == (state.view.on(shape), state.in_relief)
     }
 }
 
@@ -485,6 +486,13 @@ mod tests {
         assert!(built.is_wanted(&asked, &planet));
         assert_eq!(asked.view, View::Temperature, "the planet is still shown");
         assert!(Job::next(&mut asked, &built.map, (built.view, built.in_relief)).is_none());
+        // Even when another view was on display meanwhile: its biomes are wanted, not drawn
+        // over and over.
+        let flat = built.map.clone();
+        let job = Job::next(&mut asked, &flat, (View::Elevation, false)).unwrap();
+        assert!(job.view == View::Biomes && job.colors_only);
+        let built = run(&mut worker, job);
+        assert!(built.is_wanted(&asked, &flat), "the biomes are drawn again");
         // While a planet asked for from this view keeps it.
         asked.settings.shape = MapShape::Planet;
         asked.regenerate = true;
