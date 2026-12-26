@@ -589,7 +589,8 @@ pub(crate) mod tests {
     use crate::view::{boundary_color, volcano_color, View};
     use crate::VertexColor;
 
-    /// A planet as the app generates it: raised by its plates, then worn by the water.
+    /// A planet raised by its plates, then worn by the water, without any volcano: their
+    /// marks, which cover the plates, have their own tests on `volcanic_planet`.
     fn plate_planet(seed: u64, size: u32) -> Map {
         let settings = MapSettings {
             seed,
@@ -597,8 +598,6 @@ pub(crate) mod tests {
             shape: MapShape::Planet,
             relief: ReliefSource::Tectonic,
             erosion: 1.,
-            volcano_share: 0.5,
-            hotspot_count: 3,
             wind: 0.7,
             ..MapSettings::default()
         };
@@ -850,8 +849,16 @@ pub(crate) mod tests {
     fn shown_at(layers: &[VertexColor], place: Vec3) -> Option<[f32; 3]> {
         let covering = layers.chunks(3).filter(|triangle| {
             let [a, b, c] = [0, 1, 2].map(|i| position(&triangle[i]));
-            // The place is often the corner of several pieces.
-            let inside = |from: Vec3, to: Vec3| from.cross(&to).dot(&place) >= -1e-2;
+            // The cuts leave splinters without any area, which show nothing.
+            if (b - a).cross(&(c - a)).norm() < 1e-6 {
+                return false;
+            }
+            // The place is often the corner of several pieces: within a thousandth of a
+            // map unit of each side.
+            let inside = |from: Vec3, to: Vec3| {
+                let side = from.cross(&to);
+                side.dot(&place) >= -1e-3 * side.norm() * place.norm() / PLANET_RADIUS
+            };
             a.dot(&place) > 0. && inside(a, b) && inside(b, c) && inside(c, a)
         });
         covering.last().map(|triangle| triangle[0].color)
@@ -943,8 +950,15 @@ pub(crate) mod tests {
     /// A planet as the app generates it, with every volcano of its boundaries.
     fn volcanic_planet(seed: u64, size: u32) -> Map {
         let settings = MapSettings {
+            seed,
+            size,
+            shape: MapShape::Planet,
+            relief: ReliefSource::Tectonic,
+            erosion: 1.,
             volcano_share: 1.,
-            ..*plate_planet(seed, size).settings()
+            hotspot_count: 3,
+            wind: 0.7,
+            ..MapSettings::default()
         };
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
         new_map(boundary, settings)

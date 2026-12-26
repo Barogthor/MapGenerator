@@ -1081,6 +1081,7 @@ mod tests {
         let found = check_maps(&PLANETS[0], |settings, graph| {
             assert_eq!(settings.shape, MapShape::Planet);
             assert!(graph.regions.iter().all(|r| r.in_map), "{settings:?}");
+            assert!(!graph.volcanoes.is_empty(), "{settings:?}: no volcano");
             let mut kinds = vec![];
             for (i, volcano) in graph.volcanoes.iter().enumerate() {
                 let case = format!("{settings:?}: {volcano:?}");
@@ -1142,6 +1143,14 @@ mod tests {
             let far = sites.iter().filter(|s| s[axis].abs() > PLANET_RADIUS / 2.);
             let share = far.count() as f32 / sites.len() as f32;
             assert!((0.35..=0.65).contains(&share), "axis {axis}: {share} far");
+            // And a tenth around both of its ends, the poles as the others: places drawn at
+            // even angles would crowd there.
+            let ends = sites.iter().filter(|s| s[axis].abs() > 0.9 * PLANET_RADIUS);
+            let share = ends.count() as f32 / sites.len() as f32;
+            assert!(
+                (0.05..=0.15).contains(&share),
+                "axis {axis}: {share} at its ends"
+            );
         }
         for octant in 0..8 {
             let inside = sites
@@ -1198,7 +1207,8 @@ mod tests {
                         let region = &graph.regions[volcano.region];
                         assert_eq!(region.plate, plate, "{case}");
                         assert_eq!(region.continental, crust, "{case}");
-                        // The youngest one, over the hotspot, is the only active one.
+                        // The youngest one is the only active one: the plate carries the
+                        // others away from the hotspot, as the steps below tell.
                         assert_eq!(volcano.active, i == 0, "{case}");
                         // Never back over itself, nor over any other volcano.
                         let boundaries = graph.volcanoes.iter();
@@ -1224,7 +1234,8 @@ mod tests {
                         assert!((2.2..4.6).contains(&length), "{case}: {length}");
                         let follows = |&epoch: &usize| {
                             history.get(epoch).is_some_and(|plates| {
-                                let movement = plates[plate].velocity_at(from);
+                                // Half the way along the step, which turns with the plate.
+                                let movement = plates[plate].velocity_at((from + to) / 2.);
                                 step.normalize().dot(&movement.normalize()) > 0.85
                             })
                         };
