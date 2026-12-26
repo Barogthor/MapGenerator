@@ -44,6 +44,13 @@ pub(crate) const BOUNDARY_WIDTH: f32 = 0.3;
 /// Width of a strip along them, in map units: the same at every size of the map.
 pub(crate) const STRIP_WIDTH: f32 = 0.6;
 
+/// Radius of the mark of a volcano, in map units, without and with its outline.
+pub(crate) const MARK_RADIUS: f32 = 0.65;
+pub(crate) const OUTLINED_MARK_RADIUS: f32 = 0.95;
+
+/// Number of sides of the disc of a mark.
+pub(crate) const MARK_SIDES: u16 = 12;
+
 /// Vertices shared by the shapes drawn from them: every shape lists its own by their
 /// index, a `u32` as the largest maps hold more than `u16::MAX` vertices.
 #[derive(Clone, Debug, Default)]
@@ -362,10 +369,6 @@ pub fn boundary_strips(graph: &MapGraph) -> Vec<VertexColor> {
 /// as counterclockwise triangles, in the color given by `volcano_color` over a white one.
 /// Unlike any other shape, a disc still looks the same once laid on a cone.
 pub fn volcano_marks(graph: &MapGraph) -> Vec<VertexColor> {
-    /// Radius of a mark, in map units, without and with its outline.
-    const RADIUS: f32 = 0.65;
-    const OUTLINED_RADIUS: f32 = 0.95;
-
     let volcanoes = graph.volcanoes.iter();
     let shown = volcanoes.map(|volcano| (volcano, &graph.regions[volcano.region]));
     let shown = shown.filter(|(_, region)| !region.water);
@@ -374,11 +377,11 @@ pub fn volcano_marks(graph: &MapGraph) -> Vec<VertexColor> {
         [
             disc(
                 region.site.xy(),
-                OUTLINED_RADIUS,
+                OUTLINED_MARK_RADIUS,
                 OUTLINE_Z,
                 PresetColors::WHITE.into(),
             ),
-            disc(region.site.xy(), RADIUS, MARK_Z, color),
+            disc(region.site.xy(), MARK_RADIUS, MARK_Z, color),
         ]
     });
     marks.flatten().collect()
@@ -386,13 +389,11 @@ pub fn volcano_marks(graph: &MapGraph) -> Vec<VertexColor> {
 
 /// Fills a disc, as a `Vec<VertexColor>` of counterclockwise triangles around its center.
 fn disc(center: Vec2, radius: f32, z: f32, color: [f32; 3]) -> Vec<VertexColor> {
-    const SIDES: u16 = 12;
-
     let rim = |i: u16| {
-        let (sin, cos) = (TAU * f32::from(i) / f32::from(SIDES)).sin_cos();
+        let (sin, cos) = (TAU * f32::from(i) / f32::from(MARK_SIDES)).sin_cos();
         center + radius * Vec2::new(cos, sin)
     };
-    let triangles = (0..SIDES).flat_map(|i| [center, rim(i), rim((i + 1) % SIDES)]);
+    let triangles = (0..MARK_SIDES).flat_map(|i| [center, rim(i), rim((i + 1) % MARK_SIDES)]);
     triangles
         .map(|pos| VertexColor::new(pos.x, pos.y, z, color))
         .collect()

@@ -55,10 +55,38 @@ impl Plate {
                 let arm = point - self.center;
                 self.velocity + self.rotation * vec3(-arm.y, arm.x, 0.)
             }
+            MapShape::Planet => self.spin().cross(&point),
+        }
+    }
+
+    /// Axis the plate of a planet turns around, as a `Vec3` as long as its angular velocity.
+    fn spin(&self) -> Vec3 {
+        let drift = self.center.cross(&self.velocity) / self.center.norm_squared();
+        drift + self.rotation * self.center.normalize()
+    }
+
+    /// Where the plate carries a `point: Vec3` once it has moved by `length: f32` map units,
+    /// as a `Vec3`: straight ahead on a flat map, along the circle the point turns on around
+    /// the axis of the plate on a planet. A point that does not move stays.
+    pub(crate) fn carried(&self, point: Vec3, length: f32) -> Vec3 {
+        match self.shape {
+            MapShape::Flat => {
+                let movement = self.velocity_at(point);
+                point + length * movement.try_normalize(f32::EPSILON).unwrap_or_default()
+            }
             MapShape::Planet => {
-                let drift = self.center.cross(&self.velocity) / self.center.norm_squared();
-                let spin = drift + self.rotation * self.center.normalize();
-                spin.cross(&point)
+                let Some(axis) = self.spin().try_normalize(f32::EPSILON) else {
+                    return point;
+                };
+                // As long as the point is far from the axis.
+                let around = axis.cross(&point);
+                let radius = around.norm();
+                if radius <= f32::EPSILON {
+                    return point;
+                }
+                let (sin, cos) = (length / radius).sin_cos();
+                let along = axis * axis.dot(&point);
+                along + (point - along) * cos + around * sin
             }
         }
     }
@@ -234,8 +262,9 @@ fn sampling_grid() -> MapGraph {
 }
 
 /// Point of a planet, as a `Vec3`, from its height `z: f32` in `[-1, 1]` and its longitude
-/// `angle: f32` in radians.
-fn on_planet(z: f32, angle: f32) -> Vec3 {
+/// `angle: f32` in radians. Its rings between two heights all have the same area: a height
+/// and a longitude drawn evenly give a point drawn evenly on the planet.
+pub(crate) fn on_planet(z: f32, angle: f32) -> Vec3 {
     let (sin, cos) = angle.sin_cos();
     let radius = (1. - z * z).sqrt();
     PLANET_RADIUS * vec3(radius * cos, radius * sin, z)

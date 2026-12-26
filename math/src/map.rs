@@ -56,7 +56,7 @@ pub enum MapShape {
     #[default]
     Flat,
     /// A sphere of radius `PLANET_RADIUS`, without any border: neither distance nor
-    /// reshaping shapes its noise, no wind blows on it and it has no volcano yet.
+    /// reshaping shapes its noise, and no wind blows on it.
     Planet,
 }
 
@@ -101,7 +101,7 @@ pub struct MapSettings {
     pub erosion: f32,
     /// Share of the places where the plates may raise a volcano that hold one, in
     /// `VOLCANO_SHARES`; a higher share only adds volcanoes. Only used by
-    /// `ReliefSource::Tectonic`, and not on a planet yet, like `hotspot_count`.
+    /// `ReliefSource::Tectonic`.
     pub volcano_share: f32,
     /// Number of hotspots, each leaving a chain of volcanoes on the plate passing over it,
     /// in `HOTSPOT_COUNTS`; fewer when there is no room, and one more keeps the others. Only
@@ -181,7 +181,7 @@ impl Map {
 
 /// Generates a `Map` from its `MapSettings`. The `Boundary` must stay within
 /// `MAP_HALF_EXTENT` of the origin, the only area surrounded by ghost cells; a planet
-/// ignores it. A planet has neither volcano nor hotspot yet, whatever its settings.
+/// ignores it.
 pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     debug_assert!(
         [boundary.top_left(), boundary.bottom_right()]
@@ -225,9 +225,7 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     assign_boundaries(&mut graph);
     match settings.relief {
         ReliefSource::Tectonic => {
-            if settings.shape == MapShape::Flat {
-                assign_volcanoes(&mut graph, &settings);
-            }
+            assign_volcanoes(&mut graph, &settings);
             assign_plate_relief(&mut graph, &settings);
         }
         ReliefSource::Noise => {

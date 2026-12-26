@@ -2,6 +2,7 @@
 //! rifts, and in chains behind the hotspots the plates pass over.
 
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 use std::ops::{Range, RangeInclusive};
 
 use nalgebra_glm::{vec3, Vec3};
@@ -9,8 +10,8 @@ use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use crate::boundaries::BoundaryKind::{self, *};
 use crate::graph::MapGraph;
-use crate::map::{average_elevation, MapSettings, MAP_HALF_EXTENT};
-use crate::plates::{past_plates, Plate};
+use crate::map::{average_elevation, MapSettings, MapShape, MAP_HALF_EXTENT};
+use crate::plates::{on_planet, past_plates, Plate};
 use crate::tectonics::to_elevation;
 
 /// Shares of the possible volcanoes offered to the user, see `MapSettings::volcano_share`.
@@ -45,10 +46,27 @@ const HOTSPOT_SEED_MASK: u64 = 0x4075_9075;
 /// Places drawn all over the map, at most: enough to fill it.
 const DRAWS: usize = 6000;
 
-/// Farthest from the center of the map a volcano is, along each axis: none along a boundary
-/// reaches the border, where the ocean closes the map. The hotspots leave larger ones.
+/// Farthest from the center of a flat map a volcano is, along each axis: none along a
+/// boundary reaches the border, where the ocean closes the map. The hotspots leave larger
+/// ones. A planet has no border: its volcanoes rise anywhere.
 const REACH: f32 = MAP_HALF_EXTENT - 4.;
 const HOTSPOT_REACH: f32 = MAP_HALF_EXTENT - 5.;
+
+/// Draws a place evenly all over a map of a given `MapShape`, as a `Vec3`: within
+/// `reach: f32` of the center of a flat map along each axis, anywhere on a planet.
+fn draw_place(shape: MapShape, reach: f32, rng: &mut StdRng) -> Vec3 {
+    match shape {
+        MapShape::Flat => vec3(
+            rng.random_range(-reach..reach),
+            rng.random_range(-reach..reach),
+            0.,
+        ),
+        MapShape::Planet => {
+            let z: f32 = rng.random_range(-1.0..1.0);
+            on_planet(z, rng.random_range(0.0..TAU))
+        }
+    }
+}
 
 /// Sets the volcanoes of a `MapGraph` whose boundaries are assigned.
 pub(crate) fn assign_volcanoes(graph: &mut MapGraph, settings: &MapSettings) {
@@ -59,7 +77,7 @@ pub(crate) fn assign_volcanoes(graph: &mut MapGraph, settings: &MapSettings) {
     let regions = graph.regions.iter().enumerate();
     let regions = regions.filter(|(_, r)| r.in_map);
     let regions = Tiles::new(regions.map(|(id, r)| (r.site, id)));
-    let possible = boundary_volcanoes(graph, &regions, settings.seed);
+    let possible = boundary_volcanoes(graph, &regions, settings);
     // The chains keep away from every place, so that they do not depend on the share.
     let places = possible.iter().map(|(v, _)| graph.regions[v.region].site);
     let chains = hotspot_volcanoes(graph, &regions, settings, places.collect());
@@ -72,8 +90,12 @@ pub(crate) fn assign_volcanoes(graph: &mut MapGraph, settings: &MapSettings) {
 
 /// Possible volcanoes along the boundaries of the plates, each with a chance in `[0, 1)`:
 /// places drawn all over the map, kept where the plates may raise a volcano far enough from
-/// the previous ones. `seed: u64` is that of the map.
-fn boundary_volcanoes(graph: &MapGraph, regions: &Tiles<usize>, seed: u64) -> Vec<(Volcano, f32)> {
+/// the previous ones.
+fn boundary_volcanoes(
+    graph: &MapGraph,
+    regions: &Tiles<usize>,
+    settings: &MapSettings,
+) -> Vec<(Volcano, f32)> {
     /// Lowest intensity of a boundary with volcanoes.
     const MIN_INTENSITY: f32 = 0.15;
 
@@ -82,15 +104,11 @@ fn boundary_volcanoes(graph: &MapGraph, regions: &Tiles<usize>, seed: u64) -> Ve
         ((from + to) / 2., edge.regions)
     }));
 
-    let mut rng = StdRng::seed_from_u64(seed ^ SEED_MASK);
+    let mut rng = StdRng::seed_from_u64(settings.seed ^ SEED_MASK);
     let mut places: Vec<Vec3> = vec![];
     let mut volcanoes = vec![];
     for _ in 0..DRAWS {
-        let place = vec3(
-            rng.random_range(-REACH..REACH),
-            rng.random_range(-REACH..REACH),
-            0.,
-        );
+        let place = draw_place(settings.shape, REACH, &mut rng);
         // Drawn even for nothing: a place never changes the next ones.
         let [chance, width, rise]: [f32; 3] = rng.random();
         let Some((_, id)) = regions.nearest(place, |_| true) else {
@@ -168,11 +186,7 @@ fn hotspot_volcanoes(
         if heads.len() == settings.hotspot_count {
             break;
         }
-        let place = vec3(
-            rng.random_range(-HOTSPOT_REACH..HOTSPOT_REACH),
-            rng.random_range(-HOTSPOT_REACH..HOTSPOT_REACH),
-            0.,
-        );
+        let place = draw_place(settings.shape, HOTSPOT_REACH, &mut rng);
         let near = |other: &Vec3, distance: f32| (other - place).norm() < distance;
         if heads.iter().any(|head| near(head, FROM_HOTSPOTS))
             || fronts.iter().any(|front| near(front, FROM_BOUNDARIES))
@@ -213,6 +227,7 @@ const LONGEST_CHAIN: usize = 8;
 /// the ids of their regions. The older ones went away with their plate: from the hotspot,
 /// they follow its movements `history: &[&[Plate]]`, the present one first. The chain ends
 /// with the plate or its crust, and before coming back or reaching the `others: &[Vec3]`.
+/// On a planet, each plate turns around its axis: the chain bends along its circles.
 fn chain_from(
     head: Vec3,
     graph: &MapGraph,
@@ -241,7 +256,8 @@ fn chain_from(
         let back = chain
             .last()
             .is_some_and(|(last, _)| (pos - head).norm() < (last - head).norm() + STEP / 3.);
-        if pos.amax() > HOTSPOT_REACH
+        let beyond = graph.shape() == MapShape::Flat && pos.amax() > HOTSPOT_REACH;
+        if beyond
             || region.plate != first.plate
             || shore.is_some_and(|(distance, _)| distance < FROM_SHORE)
             || back
@@ -255,8 +271,7 @@ fn chain_from(
         // The epochs share the moves of the longest chain: one fewer than its volcanoes.
         let epoch = age * history.len() / (LONGEST_CHAIN - 1);
         let epoch = epoch.min(history.len() - 1);
-        let movement = history[epoch][region.plate].velocity_at(pos);
-        pos += STEP * movement.try_normalize(f32::EPSILON).unwrap_or_default();
+        pos = history[epoch][region.plate].carried(pos, STEP);
     }
     chain
 }
@@ -307,11 +322,11 @@ impl Family {
     }
 }
 
-/// Values by the square tile their position lies in.
-struct Tiles<T>(HashMap<[i32; 2], Vec<(Vec3, T)>>);
+/// Values by the cube their position lies in: those of a flat map are all at the same height.
+struct Tiles<T>(HashMap<[i32; 3], Vec<(Vec3, T)>>);
 
 impl<T: Copy> Tiles<T> {
-    /// Side of a tile, in map units: over any distance looked for.
+    /// Side of a cube, in map units: over any distance looked for.
     const SIDE: f32 = 3.;
 
     fn new(values: impl Iterator<Item = (Vec3, T)>) -> Self {
@@ -322,15 +337,16 @@ impl<T: Copy> Tiles<T> {
         Self(tiles)
     }
 
-    fn key(pos: Vec3) -> [i32; 2] {
-        [pos.x, pos.y].map(|v| (v / Self::SIDE).floor() as i32)
+    fn key(pos: Vec3) -> [i32; 3] {
+        [pos.x, pos.y, pos.z].map(|v| (v / Self::SIDE).floor() as i32)
     }
 
     /// Nearest value satisfying a predicate, after its distance to a `point: Vec3`. May be
     /// missed when farther than `SIDE`.
     fn nearest(&self, point: Vec3, keep: impl Fn(&T) -> bool) -> Option<(f32, T)> {
-        let [x, y] = Self::key(point);
+        let [x, y, z] = Self::key(point);
         let keys = (x - 1..=x + 1).flat_map(|x| (y - 1..=y + 1).map(move |y| [x, y]));
+        let keys = keys.flat_map(|[x, y]| (z - 1..=z + 1).map(move |z| [x, y, z]));
         let around = keys.filter_map(|key| self.0.get(&key)).flatten();
         let around = around.filter(|(_, value)| keep(value));
         let around = around.map(|&(pos, value)| ((pos - point).norm(), value));
@@ -1127,6 +1143,7 @@ mod tests {
         let kinds: Vec<_> = found.iter().flat_map(|(kinds, _, _)| kinds).collect();
         for kind in [Cordillera, Arc, Rift] {
             let count = kinds.iter().filter(|&&&k| k == kind).count();
+            println!("{count} volcanoes along a {kind:?}");
             assert!(count >= 20, "{count} along a {kind:?}");
         }
         let all = kinds.len();
@@ -1134,6 +1151,7 @@ mod tests {
         assert_eq!(none, 0);
         assert!(all > 100, "{all} volcanoes");
         let share = half as f32 / all as f32;
+        println!("{all} volcanoes on 20 planets, {share} of them at 50 %");
         assert!((0.4..=0.6).contains(&share), "{share} at 50 %");
 
         // All around the planet, as its boundaries are: no side nor pole is left out, none
@@ -1142,11 +1160,13 @@ mod tests {
         for axis in 0..3 {
             let far = sites.iter().filter(|s| s[axis].abs() > PLANET_RADIUS / 2.);
             let share = far.count() as f32 / sites.len() as f32;
+            println!("axis {axis}: {share} over half the radius");
             assert!((0.35..=0.65).contains(&share), "axis {axis}: {share} far");
             // And a tenth around both of its ends, the poles as the others: places drawn at
             // even angles would crowd there.
             let ends = sites.iter().filter(|s| s[axis].abs() > 0.9 * PLANET_RADIUS);
             let share = ends.count() as f32 / sites.len() as f32;
+            println!("axis {axis}: {share} at its ends");
             assert!(
                 (0.05..=0.15).contains(&share),
                 "axis {axis}: {share} at its ends"
@@ -1157,6 +1177,7 @@ mod tests {
                 .iter()
                 .filter(|site| (0..3).all(|axis| (site[axis] > 0.) == (octant >> axis & 1 == 1)));
             let share = inside.count() as f32 / sites.len() as f32;
+            println!("octant {octant}: {share}");
             assert!(share >= 0.06, "octant {octant}: {share} of the volcanoes");
         }
     }
@@ -1261,6 +1282,7 @@ mod tests {
                 counts
             });
             let [chains, turned] = [0, 1].map(|i| turned.iter().map(|c| c[i]).sum::<usize>());
+            println!("{epochs} epochs: {chains} chains on 20 planets, {turned} of them turn");
             assert!(chains >= 40, "{epochs} epochs: {chains} chains");
             assert_eq!(turned > 0, epochs > 1, "{epochs} epochs: {turned} turn");
         }

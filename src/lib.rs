@@ -206,8 +206,7 @@ fn percentage_slider(share: &mut f32, range: RangeInclusive<f32>) -> egui::Slide
         .custom_parser(parse_percentage)
 }
 
-/// Settings only used by `ReliefSource::Tectonic`. A planet has neither volcano nor hotspot
-/// yet.
+/// Settings only used by `ReliefSource::Tectonic`.
 fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Iterations"));
     ui.add(egui::Slider::new(
@@ -221,9 +220,6 @@ fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Erosion"));
     ui.add(percentage_slider(&mut state.settings.erosion, EROSIONS));
     ui.end_row();
-    if state.settings.shape == MapShape::Planet {
-        return;
-    }
     ui.add(label("Volcanoes"));
     ui.add(percentage_slider(
         &mut state.settings.volcano_share,
@@ -530,10 +526,7 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
                     View::Biomes => show_biome_legend(ui),
                     View::Plates => {
                         show_boundary_legend(ui);
-                        // A planet has no volcano yet.
-                        if state.shown == MapShape::Flat {
-                            show_volcano_legend(ui);
-                        }
+                        show_volcano_legend(ui);
                     }
                     View::Elevation => (),
                 }

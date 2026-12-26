@@ -1,9 +1,10 @@
-//! The planet as a globe: its ground, outlines, sites, rivers and plates on a sphere,
-//! independent of any window.
+//! The planet as a globe: its ground, outlines, sites, rivers, plates and volcanoes on a
+//! sphere, independent of any window.
 //!
 //! The sea is at `PLANET_RADIUS` from the center, whatever its level.
 
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 use std::iter::once;
 
 use math::biomes::FRESH_WATER_COLOR;
@@ -15,10 +16,11 @@ use math::map::Map;
 use crate::edges::EdgeLines;
 use crate::mesh::{
     edge_corners, outlined_edges, river_width, FanMesh, IndexedMesh, MapColors, MapMesh,
-    ARROW_HALF_WIDTH, ARROW_LENGTH, BOUNDARY_WIDTH, STRIP_WIDTH,
+    ARROW_HALF_WIDTH, ARROW_LENGTH, BOUNDARY_WIDTH, MARK_RADIUS, MARK_SIDES, OUTLINED_MARK_RADIUS,
+    STRIP_WIDTH,
 };
 use crate::relief::{clip, height_above_sea, lit_from, LIGHT, MAX_HEIGHT};
-use crate::view::{boundary_color, View};
+use crate::view::{boundary_color, volcano_color, View};
 use crate::VertexColor;
 
 /// A triangle of what the plates show, before it is laid on the ground: its three points
@@ -115,12 +117,18 @@ impl Slope {
 /// Direction the light comes from at a `place: Vec3` of the planet, as a `Vec3`: the same
 /// everywhere for who stands there, the north being towards the z axis.
 fn light_at(place: Vec3) -> Vec3 {
+    let [east, north, up] = compass_at(place);
+    east * LIGHT[0] + north * LIGHT[1] + up * LIGHT[2]
+}
+
+/// The east, the north and the sky at a `place: Vec3` of the planet, as unit `Vec3`: the
+/// north is towards the z axis.
+fn compass_at(place: Vec3) -> [Vec3; 3] {
     let up = place.normalize();
     // Right at a pole, any direction is the east.
     let east = Vec3::z().cross(&up).try_normalize(1e-6);
     let east = east.unwrap_or_else(Vec3::x);
-    let north = up.cross(&east);
-    east * LIGHT[0] + north * LIGHT[1] + up * LIGHT[2]
+    [east, up.cross(&east), up]
 }
 
 /// Height of the land above the sea on a globe, as a `f32` in map units, from its
@@ -290,9 +298,9 @@ impl<'a> Globe<'a> {
     }
 
     /// Triangles of what runs over the regions in a `View`, as a `Vec<VertexColor>`: the
-    /// boundaries and the movements of the plates, or the rivers. As on a flat map, only
-    /// the rivers follow the irregular edges: the plates are an information over the
-    /// planet, along straight edges, each painted over the one before.
+    /// boundaries, the movements and the volcanoes of the plates, or the rivers. As on a
+    /// flat map, only the rivers follow the irregular edges: the plates are an information
+    /// over the planet, along straight edges, each painted over the one before.
     fn layers(&self, view: View, cell_side: f32) -> Vec<VertexColor> {
         match view {
             View::Plates => {
@@ -300,6 +308,7 @@ impl<'a> Globe<'a> {
                     self.boundary_strips(),
                     self.plate_boundaries(),
                     self.plate_arrows(),
+                    self.volcano_marks(),
                 ];
                 self.drape(&shapes.concat())
             }
@@ -385,6 +394,34 @@ impl<'a> Globe<'a> {
             facet(points, PresetColors::WHITE.into())
         });
         arrows.collect()
+    }
+
+    /// Marks the volcanoes standing out of the water like `volcano_marks`: two discs each,
+    /// as `Facet`s around its site in the plane touching the planet there, in the color
+    /// given by `volcano_color` over a white one.
+    fn volcano_marks(&self) -> Vec<Facet> {
+        let graph = self.graph;
+        let volcanoes = graph.volcanoes.iter();
+        let shown = volcanoes.map(|volcano| (volcano, &graph.regions[volcano.region]));
+        let shown = shown.filter(|(_, region)| !region.water);
+        let mut marks = vec![];
+        for (volcano, region) in shown {
+            let [east, north, _] = compass_at(region.site);
+            let discs = [
+                (OUTLINED_MARK_RADIUS, PresetColors::WHITE.into()),
+                (MARK_RADIUS, volcano_color(volcano.active)),
+            ];
+            for (radius, color) in discs {
+                let rim = |i: u16| {
+                    let (sin, cos) = (TAU * f32::from(i) / f32::from(MARK_SIDES)).sin_cos();
+                    region.site + radius * (east * cos + north * sin)
+                };
+                let sides =
+                    (0..MARK_SIDES).map(|i| [region.site, rim(i), rim((i + 1) % MARK_SIDES)]);
+                marks.extend(sides.map(|points| facet(points, color)));
+            }
+        }
+        marks
     }
 
     /// Lays every `Facet` on the ground, seen from the center of the planet: cuts it along
@@ -849,17 +886,22 @@ pub(crate) mod tests {
     fn shown_at(layers: &[VertexColor], place: Vec3) -> Option<[f32; 3]> {
         let covering = layers.chunks(3).filter(|triangle| {
             let [a, b, c] = [0, 1, 2].map(|i| position(&triangle[i]));
-            // The cuts leave splinters without any area, which show nothing.
-            if (b - a).cross(&(c - a)).norm() < 1e-6 {
+            let normal = (b - a).cross(&(c - a));
+            let area = normal.norm_squared();
+            // The cuts leave splinters without any area, which show nothing, and so do the
+            // pieces seen edge-on.
+            let facing = normal.dot(&place);
+            if area < 1e-12 || facing < 1e-3 * area.sqrt() * place.norm() {
                 return false;
             }
-            // The place is often the corner of several pieces: within a thousandth of a
-            // map unit of each side.
-            let inside = |from: Vec3, to: Vec3| {
-                let side = from.cross(&to);
-                side.dot(&place) >= -1e-3 * side.norm() * place.norm() / PLANET_RADIUS
-            };
-            a.dot(&place) > 0. && inside(a, b) && inside(b, c) && inside(c, a)
+            // Where the place is seen on the triangle, then its share of each side: a
+            // splinter only covers what lies on it, however thin.
+            let seen = place * (a.dot(&normal) / facing);
+            let share = |from: Vec3, to: Vec3| (to - from).cross(&(seen - from)).dot(&normal);
+            // The place is often the corner of several pieces.
+            [share(a, b), share(b, c), share(c, a)]
+                .iter()
+                .all(|share| share / area >= -1e-3)
         });
         covering.last().map(|triangle| triangle[0].color)
     }
