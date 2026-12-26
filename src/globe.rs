@@ -1,13 +1,14 @@
-//! The planet as a globe: its ground, outlines, sites and rivers on a sphere, independent
-//! of any window.
+//! The planet as a globe: its ground, outlines, sites, rivers and plates on a sphere,
+//! independent of any window.
 //!
 //! The sea is at `PLANET_RADIUS` from the center, whatever its level.
 
+use std::collections::HashMap;
 use std::iter::once;
 
 use math::biomes::FRESH_WATER_COLOR;
 use math::color::PresetColors;
-use math::glm::Vec3;
+use math::glm::{Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::Map;
 
@@ -15,9 +16,23 @@ use crate::edges::EdgeLines;
 use crate::mesh::{
     edge_corners, outlined_edges, river_width, FanMesh, IndexedMesh, MapColors, MapMesh,
 };
-use crate::relief::{height_above_sea, lit_from, LIGHT};
-use crate::view::View;
+use crate::relief::{clip, height_above_sea, lit_from, LIGHT};
+use crate::view::{boundary_color, View};
 use crate::VertexColor;
+
+/// A triangle of what the plates show, before it is laid on the ground: its three points
+/// near the sphere, counterclockwise seen from the sky, and its color.
+type Shape = ([Vec3; 3], [f32; 3]);
+
+/// Turns three points counterclockwise seen from the sky, as a `Shape` of a given color:
+/// the other side is never drawn.
+fn shape(points: [Vec3; 3], color: [f32; 3]) -> Shape {
+    let [a, b, c] = points;
+    match (b - a).cross(&(c - a)).dot(&(a + b + c)) < 0. {
+        true => ([a, c, b], color),
+        false => (points, color),
+    }
+}
 
 /// Builds what is drawn for a planet in a given `View`: a `MapMesh` whose layers, sites and
 /// outlines lie exactly on the ground, along the same irregular edges.
@@ -261,12 +276,187 @@ impl<'a> Globe<'a> {
     }
 
     /// Triangles of what runs over the regions in a `View`, as a `Vec<VertexColor>`: the
-    /// rivers. The plates do not cover a planet yet: their view has nothing more to show.
+    /// boundaries and the movements of the plates, or the rivers. As on a flat map, only
+    /// the rivers follow the irregular edges: the plates are an information over the
+    /// planet, along straight edges, each painted over the one before.
     fn layers(&self, view: View, cell_side: f32) -> Vec<VertexColor> {
         match view {
-            View::Plates => vec![],
+            View::Plates => {
+                let shapes = [
+                    self.boundary_strips(),
+                    self.plate_boundaries(),
+                    self.plate_arrows(),
+                ];
+                self.drape(&shapes.concat())
+            }
             View::Biomes | View::Elevation => self.rivers(cell_side),
         }
+    }
+
+    /// Colors both sides of the boundaries between the plates like `boundary_strips`: two
+    /// `Shape` per side of an edge, in the color of the `BoundaryKind` of its cell.
+    fn boundary_strips(&self) -> Vec<Shape> {
+        /// Width of a strip, in map units: the same at every size of the planet.
+        const WIDTH: f32 = 0.6;
+
+        let graph = self.graph;
+        let ends_of = |ends: [usize; 2]| ends.map(|id| graph.corners[id].pos);
+        // Both sides of every edge: the cell, and the ends with the cell on their left,
+        // seen from the sky.
+        let sides = graph.plate_edges().flat_map(|edge| {
+            edge.regions.map(|id| {
+                let (region, [from, to]) = (&graph.regions[id], ends_of(edge.corners));
+                let towards = (from + to).cross(&(to - from)).dot(&(region.site - from));
+                let [from, to] = edge.corners;
+                (region, if towards < 0. { [to, from] } else { [from, to] })
+            })
+        });
+        let sides: Vec<_> = sides.collect();
+
+        // Normal of the boundary of a plate at each corner, towards the plate: two strips
+        // in a row share it, which leaves neither gap nor overlap between them.
+        let mut normals: HashMap<(usize, usize), Vec3> = HashMap::new();
+        for (region, ends) in &sides {
+            let [from, to] = ends_of(*ends);
+            for corner in ends {
+                *normals.entry((region.plate, *corner)).or_default() +=
+                    (from + to).normalize().cross(&(to - from));
+            }
+        }
+
+        let mut shapes = Vec::with_capacity(2 * sides.len());
+        for (region, ends) in sides {
+            let Some(boundary) = region.boundary else {
+                continue;
+            };
+            let [from, to] = ends_of(ends);
+            let [inner_from, inner_to] = ends.map(|id| {
+                // Only what touches the planet at the corner counts.
+                let (corner, normal) = (graph.corners[id].pos, normals[&(region.plate, id)]);
+                let up = corner.normalize();
+                let normal = (normal - up * normal.dot(&up)).try_normalize(f32::EPSILON);
+                corner + WIDTH * normal.unwrap_or_default()
+            });
+            let color = boundary_color(boundary.kind);
+            // Small cells zigzag within the strip, and may turn a triangle over.
+            shapes.push(shape([from, to, inner_to], color));
+            shapes.push(shape([from, inner_to, inner_from], color));
+        }
+        shapes
+    }
+
+    /// Draws the boundaries between the plates like `plate_boundaries`: two `Shape` per
+    /// edge between two cells of different plates, straight from a corner to the other.
+    fn plate_boundaries(&self) -> Vec<Shape> {
+        /// Width of the lines, in map units.
+        const WIDTH: f32 = 0.3;
+
+        let color = PresetColors::BLACK.into();
+        let edges = self.graph.plate_edges().filter_map(|edge| {
+            let [from, to] = edge.corners.map(|id| self.graph.corners[id].pos);
+            let along = (to - from).try_normalize(f32::EPSILON)? * (WIDTH / 2.);
+            let side = (from + to).normalize().cross(&along);
+            // Overlapping the next line fills the gap where they turn.
+            let (from, to) = (from - along, to + along);
+            let [a, b, c, d] = [from - side, to - side, to + side, from + side];
+            Some([shape([a, b, c], color), shape([a, c, d], color)])
+        });
+        edges.flatten().collect()
+    }
+
+    /// Draws the movement of the plates like `plate_arrows`: one `Shape` per moving plate,
+    /// from its center, whose length follows its speed, in the plane touching the planet
+    /// there.
+    fn plate_arrows(&self) -> Vec<Shape> {
+        /// Length of the fastest arrow, in map units.
+        const LENGTH: f32 = 6.;
+        /// Half the width of the base of an arrow, relative to its length.
+        const HALF_WIDTH: f32 = 0.15;
+
+        let plates = self.graph.plates.iter();
+        let moving = plates.filter(|plate| plate.velocity != Vec3::zeros());
+        let arrows = moving.map(|plate| {
+            let along = plate.velocity * LENGTH;
+            let side = plate.center.normalize().cross(&along) * HALF_WIDTH;
+            let points = [-side, along, side].map(|offset| plate.center + offset);
+            shape(points, PresetColors::WHITE.into())
+        });
+        arrows.collect()
+    }
+
+    /// Lays every `Shape` on the ground, seen from the center of the planet: cuts it along
+    /// the triangles of the ground, so that no part of it runs under or over them. Returns
+    /// the pieces in the order of their shapes, as a `Vec<VertexColor>` of triangles turned
+    /// outwards.
+    fn drape(&self, shapes: &[Shape]) -> Vec<VertexColor> {
+        // Where a point is seen from the center, at the distance of the sea.
+        let seen = |point: Vec3| point.normalize();
+        // Regions by the cube their site is seen in, as wide as the largest region; with
+        // where the site is seen, and how far around it the region reaches.
+        let reaches = (0..self.sites.len()).map(|id| {
+            let site = seen(self.sites[id]);
+            let outline = self.outline(id).iter();
+            let reach = outline.map(|&point| (seen(point) - site).norm());
+            (site, reach.fold(0., f32::max))
+        });
+        let reaches: Vec<(Vec3, f32)> = reaches.collect();
+        let width = reaches.iter().map(|reach| reach.1);
+        let width = width.fold(f32::EPSILON, f32::max);
+        let cube = |point: Vec3| [point.x, point.y, point.z].map(|v| (v / width).floor() as i32);
+        let mut cubes: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+        for (id, (site, _)) in reaches.iter().enumerate() {
+            cubes.entry(cube(*site)).or_default().push(id);
+        }
+
+        let mut vertices = vec![];
+        // Kept from one piece to the next: there are too many to allocate each.
+        let (mut piece, mut spare) = (vec![], vec![]);
+        for &(points, color) in shapes {
+            let corners = points.map(seen);
+            let middle = (corners[0] + corners[1] + corners[2]) / 3.;
+            let around = corners.iter().map(|corner| (corner - middle).norm());
+            let around = around.fold(0., f32::max);
+            let (low, high) = (
+                middle.add_scalar(-around - width),
+                middle.add_scalar(around + width),
+            );
+            let (low, high) = (cube(low), cube(high));
+            let keys = (low[0]..=high[0]).flat_map(|x| {
+                (low[1]..=high[1]).flat_map(move |y| (low[2]..=high[2]).map(move |z| [x, y, z]))
+            });
+            for &region in keys.filter_map(|key| cubes.get(&key)).flatten() {
+                let (site, reach) = reaches[region];
+                if (site - middle).norm() > reach + around {
+                    continue;
+                }
+                let outline = self.outline(region);
+                for (i, &from) in outline.iter().enumerate() {
+                    let ground = [self.sites[region], from, outline[(i + 1) % outline.len()]];
+                    let Some(plane) = Tangent::over(ground) else {
+                        continue;
+                    };
+                    // Nothing of what lies on the other side of the planet.
+                    if !points.iter().all(|&point| plane.faces(point)) {
+                        continue;
+                    }
+                    piece.clear();
+                    piece.extend(points.map(|point| plane.sees(point)));
+                    clip(
+                        &mut piece,
+                        &mut spare,
+                        ground.map(|point| plane.sees(point)),
+                    );
+                    // A convex piece is a fan of triangles around its first point.
+                    for i in 2..piece.len() {
+                        vertices.extend([0, i - 1, i].map(|i| {
+                            let point = plane.ground_at(piece[i]);
+                            VertexColor::new(point.x, point.y, point.z, color)
+                        }));
+                    }
+                }
+            }
+        }
+        vertices
     }
 
     /// Draws the rivers on the ground: a `Vec<VertexColor>` of triangles turned outwards,
@@ -321,6 +511,51 @@ impl<'a> Globe<'a> {
         let (before, after) = (at(count - 1), at(self.segments + 1));
         triangles.extend([first, reach(first, site), reach(first, before)]);
         triangles.extend([last, reach(last, after), reach(last, site)]);
+    }
+}
+
+/// The plane touching the planet over a triangle of the ground: seen from the center of
+/// the planet, straight lines stay straight on it.
+struct Tangent {
+    up: Vec3,
+    east: Vec3,
+    north: Vec3,
+    /// Normal of the triangle, and how far along it the triangle is from the center.
+    normal: Vec3,
+    height: f32,
+}
+
+impl Tangent {
+    /// Plane over a triangle turned outwards: `None` when the triangle is seen edge-on
+    /// from the center, or has no area.
+    fn over([a, b, c]: [Vec3; 3]) -> Option<Self> {
+        let normal = (b - a).cross(&(c - a));
+        let up = (a + b + c).normalize();
+        let east = (b - a - up * (b - a).dot(&up)).try_normalize(f32::EPSILON)?;
+        (normal.dot(&up) > f32::EPSILON).then(|| Self {
+            up,
+            east,
+            north: up.cross(&east),
+            normal,
+            height: a.dot(&normal),
+        })
+    }
+
+    /// Whether a `point: Vec3` is on the side of the planet of the plane.
+    fn faces(&self, point: Vec3) -> bool {
+        point.dot(&self.up) > f32::EPSILON
+    }
+
+    /// Where a `point: Vec3` it `faces` is seen on the plane, as a `Vec2`.
+    fn sees(&self, point: Vec3) -> Vec2 {
+        let point = point / point.dot(&self.up);
+        Vec2::new(point.dot(&self.east), point.dot(&self.north))
+    }
+
+    /// Point of the triangle seen at a `point: Vec2` of the plane, as a `Vec3`.
+    fn ground_at(&self, point: Vec2) -> Vec3 {
+        let towards = self.up + self.east * point.x + self.north * point.y;
+        towards * (self.height / towards.dot(&self.normal))
     }
 }
 

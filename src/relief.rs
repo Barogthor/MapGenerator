@@ -324,7 +324,7 @@ fn direction(normal: Vec3) -> Vec3 {
 /// Cuts a convex `shape: &mut Vec<Vec2>` to its part inside a counterclockwise triangle, as
 /// the points of a convex shape: none when they do not overlap. The content of
 /// `spare: &mut Vec<Vec2>` is lost.
-fn clip(shape: &mut Vec<Vec2>, spare: &mut Vec<Vec2>, triangle: [Vec2; 3]) {
+pub(crate) fn clip(shape: &mut Vec<Vec2>, spare: &mut Vec<Vec2>, triangle: [Vec2; 3]) {
     for i in 0..3 {
         let from = triangle[i];
         let along = triangle[(i + 1) % 3] - from;
