@@ -113,7 +113,7 @@ fn triangulate(sites: &[DVec3]) -> Vec<Triangle> {
     let plane: DelaunayTriangulation<Point2<f64>> =
         DelaunayTriangulation::bulk_load_stable(projected).expect("the sites are finite");
     // Two sites at the same place would be merged, and shift the ids of the next ones.
-    debug_assert_eq!(plane.num_vertices(), others.len(), "two sites overlap");
+    assert_eq!(plane.num_vertices(), others.len(), "two sites overlap");
 
     let mut triangles = Vec::with_capacity(2 * sites.len() - 4);
     let inner = plane.inner_faces();
@@ -201,6 +201,16 @@ mod tests {
     fn the_planet_has_the_area_of_the_flat_map() {
         let area = 4. * std::f32::consts::PI * PLANET_RADIUS.powi(2);
         assert!((area / 4096. - 1.).abs() < 1e-3, "{area}");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the plates do not cover a planet yet")]
+    fn the_plates_are_refused_on_a_planet() {
+        generate(MapSettings {
+            relief: crate::map::ReliefSource::Tectonic,
+            ..settings(1, 64)
+        });
     }
 
     #[test]

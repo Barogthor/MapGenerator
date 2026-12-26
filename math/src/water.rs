@@ -49,13 +49,12 @@ fn flood_ocean(graph: &mut MapGraph) {
     }
 }
 
-/// Flags as ocean every body of water of a closed `MapGraph` holding at least
-/// `OCEAN_SHARE` of its regions; the smaller ones are lakes.
+/// Flags as ocean every body of water of a closed `MapGraph` holding at least one of its
+/// regions in `CELLS_PER_OCEAN`; the smaller ones are lakes.
 fn find_oceans(graph: &mut MapGraph) {
-    /// Smallest share of the cells of a planet that a body of water needs to be an ocean.
-    const OCEAN_SHARE: f32 = 0.01;
+    /// An ocean holds at least one cell of the planet in this many: a hundredth of them.
+    const CELLS_PER_OCEAN: usize = 100;
 
-    let smallest_ocean = OCEAN_SHARE * graph.regions.len() as f32;
     for region in &mut graph.regions {
         region.ocean = false;
     }
@@ -78,7 +77,7 @@ fn find_oceans(graph: &mut MapGraph) {
             }
             next += 1;
         }
-        if body.len() as f32 >= smallest_ocean {
+        if CELLS_PER_OCEAN * body.len() >= graph.regions.len() {
             body.iter().for_each(|&i| graph.regions[i].ocean = true);
         }
     }
@@ -312,6 +311,40 @@ mod tests {
         assign_water(&mut graph, 0.5);
         assert_eq!(flags(&graph, |r| r.ocean), [false, true, false]);
         assert_eq!(flags(&graph, |r| r.coast), [true, false, true]);
+    }
+
+    #[test]
+    fn on_a_closed_graph_an_ocean_holds_a_hundredth_of_the_cells() {
+        const SEA: [f32; 3] = [0.1; 3];
+        const LAND: [f32; 3] = [0.9; 3];
+        // No ghost cell, as on a planet: 200 cells, so that an ocean needs 2 of them.
+        let mut cells = vec![(true, LAND); 200];
+        for sea in [10, 11, 50, 100, 101, 102] {
+            cells[sea].1 = SEA;
+        }
+        let mut graph = row(&cells);
+        assign_water(&mut graph, 0.5);
+        let flagged = |flag: fn(&Region) -> bool| {
+            let regions = graph.regions.iter().enumerate();
+            let flagged = regions.filter(|(_, region)| flag(region));
+            flagged.map(|(i, _)| i).collect::<Vec<_>>()
+        };
+        assert_eq!(flagged(|r| r.water), [10, 11, 50, 100, 101, 102]);
+        assert_eq!(flagged(|r| r.ocean), [10, 11, 100, 101, 102]);
+        assert_eq!(flagged(|r| r.coast), [9, 12, 99, 103]);
+
+        // One more cell, and two of them are not a hundredth anymore.
+        cells.push((true, LAND));
+        let mut graph = row(&cells);
+        assign_water(&mut graph, 0.5);
+        let oceans = graph.regions.iter().filter(|r| r.ocean).count();
+        assert_eq!(oceans, 3);
+        // A new sea level replaces the previous flags.
+        assign_water(&mut graph, 0.);
+        assert!(graph
+            .regions
+            .iter()
+            .all(|r| !r.water && !r.ocean && !r.coast));
     }
 
     #[test]

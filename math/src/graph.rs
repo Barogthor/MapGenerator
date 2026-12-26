@@ -184,6 +184,11 @@ impl MapGraph {
                 let found = ring[i..].iter().position(follows);
                 ring.swap(i, i + found.expect("the cells of a planet are closed"));
             }
+            debug_assert_eq!(
+                ring.first().map(|&first| next(first)),
+                ring.last().map(|&end| last(end)),
+                "the cells of a planet are closed"
+            );
             for (i, &(id, place)) in ring.iter().enumerate() {
                 // Across the side from the site to its neighbor lies the previous triangle.
                 let (previous, _) = ring[(i + ring.len() - 1) % ring.len()];
