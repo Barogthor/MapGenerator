@@ -5,7 +5,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 
-use math::map::{Map, MapSettings};
+use math::map::{Map, MapSettings, MapShape};
 
 use crate::mesh::{MapColors, MapMesh};
 use crate::view::View;
@@ -41,15 +41,17 @@ pub struct Job {
 impl Job {
     /// Returns the `Job` the interface asks for, if any: another map when
     /// `State::regenerate`, taken here, from `State::next_settings`, or the `shown: &Arc<Map>` in the view and the
-    /// display of the `State` when they differ from the `drawn: (View, bool)` ones.
+    /// display of the `State` when they differ from the `drawn: (View, bool)` ones. A planet
+    /// is a globe in every display.
     pub fn next(state: &mut State, shown: &Arc<Map>, drawn: (View, bool)) -> Option<Self> {
-        if !state.regenerate && (state.view, state.in_relief) == drawn {
+        let same_display = shown.settings().shape == MapShape::Planet || state.in_relief == drawn.1;
+        if !state.regenerate && state.view == drawn.0 && same_display {
             return None;
         }
         let settings = std::mem::take(&mut state.regenerate).then(|| state.next_settings());
         Some(Self {
             map: shown.clone(),
-            colors_only: settings.is_none() && state.in_relief == drawn.1,
+            colors_only: settings.is_none() && same_display,
             settings,
             view: state.view,
             in_relief: state.in_relief,
@@ -324,7 +326,7 @@ mod tests {
 
     #[test]
     fn another_view_of_the_globe_only_sends_its_colours() {
-        use math::map::{MapShape, ReliefSource};
+        use math::map::ReliefSource;
         use math::sphere::PLANET_RADIUS;
 
         let raw = |vertices: &[crate::VertexColor]| -> Vec<_> {
@@ -407,6 +409,18 @@ mod tests {
             colored += changed.filter(|(new, old)| new.color != old.color).count();
         }
         assert!(colored > 1000, "the views have the same colors");
+
+        // The display chosen while the planet was generated changes nothing of a globe.
+        let mut asked = state(View::Biomes, true);
+        asked.settings = *planet.settings();
+        let job = Job::next(&mut asked, &planet, (View::Biomes, false));
+        assert!(job.is_none(), "the globe is built again for a display");
+        asked.view = View::Elevation;
+        let job = Job::next(&mut asked, &planet, (View::Biomes, false)).unwrap();
+        assert!(job.settings.is_none() && job.colors_only);
+        let built = run(&mut worker, job);
+        assert!(matches!(built.drawing, Drawing::Colors(_)));
+        assert!(built.is_wanted(&asked, &planet));
     }
 
     #[test]

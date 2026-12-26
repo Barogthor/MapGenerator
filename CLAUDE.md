@@ -83,12 +83,13 @@ It should inspire itself with architecture coming from game engines to optimize 
 
 **Rendering System (main crate):**
 - `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points), gathered in `MapPipelines`; the ground and the outlines are indexed (`u32`), the layers are not
-- `edges.rs` - `EdgeLines`: irregular line of each cell edge, from the seed and its two corners (4 segments up to 128, 2 up to 256, straight beyond); the ground, outlines and rivers follow it, in 2D and in 3D, while the plate boundaries and their strips stay straight
+- `edges.rs` - `EdgeLines`: irregular line of each cell edge, from the seed and its two corners (4 segments up to 128, 2 up to 256, straight beyond); the ground, outlines and rivers follow it, in 2D, in 3D and on the globe (broken in the plane tangent at the middle of the edge, then put back on the sphere), while the plate boundaries and their strips stay straight
 - `mesh.rs` - Conversion of the graph into vertices (window-independent), gathered in a `MapMesh`: the cells share their vertices through an `IndexedMesh`, and each outline edge is drawn once
 - `background.rs` - `Worker`: generates the map and builds its `MapMesh` on a thread, one `Job` at a time; the window only sends the result to the graphics card, and another view of the same display only sends its `MapColors`
+- `globe.rs` - The `MapMesh` of a planet, always a globe: the land raised along the radius (3 units at most), the water left on the sphere, light baked in the frame of each place (a flat ground keeps its color everywhere), rivers lying on the triangles of the ground, no frame and no plate layers yet
 - `relief.rs` - The `MapMesh` in relief (3D): one height per site and corner, light baked in the vertex colors, both mixed between two corners along the irregular edges, rivers and plate layers cut along the triangles of the ground
 - `view.rs` - Colors of the regions in each view (biomes, elevation or plates) and of the boundaries, names of the legends
-- `camera.rs` - Framing of the whole map, zoom and movements: `MapCamera` from above (2D), `OrbitCamera` around the relief (3D)
+- `camera.rs` - Framing of the whole map, zoom and movements: `MapCamera` from above (2D), `OrbitCamera` around the relief (3D), `PlanetCamera` turning around a globe in every direction, from the whole planet down to its surface
 - Uses Glium for OpenGL abstraction with custom shaders in `/resources/shaders/`
 - `tick.rs` - Frame timing and render loop management
 
@@ -118,8 +119,8 @@ Custom GLSL shaders handle three render passes, shared by both displays (in 3D t
 
 ### State Management
 The `State` struct in `lib.rs` manages:
-- `MapSettings`: seed, size in cells per side (64 to 512; the tests stop at 192), source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, share and direction of the wind, number of plates, share of continent, iterations, epochs, erosion, share of volcanoes and number of hotspots (plates only)
-- Displayed view and display (2D or 3D), switched without generating the map again
+- `MapSettings`: seed, shape (flat or planet, applied by Generate; a planet is always generated from noise), size in cells per side (64 to 512; the tests stop at 192), source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, share and direction of the wind, number of plates, share of continent, iterations, epochs, erosion, share of volcanoes and number of hotspots (plates only)
+- Displayed view and display (2D or 3D), switched without generating the map again; `shown` is the shape of the map on display: a planet has no Display row, no compass, and its settings hide the relief and the wind
 - `Work` of the worker, shown next to the Generate button, disabled while a map is generated
 - UI state and camera parameters; a compass over the map, turning with the 3D camera, with the arrow of the wind
 - Outlines of the cells hidden while the cells are smaller than a few pixels
