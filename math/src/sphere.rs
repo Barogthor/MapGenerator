@@ -112,6 +112,8 @@ fn triangulate(sites: &[DVec3]) -> Vec<Triangle> {
     let projected = others.iter().map(project).collect();
     let plane: DelaunayTriangulation<Point2<f64>> =
         DelaunayTriangulation::bulk_load_stable(projected).expect("the sites are finite");
+    // Two sites at the same place would be merged, and shift the ids of the next ones.
+    debug_assert_eq!(plane.num_vertices(), others.len(), "two sites overlap");
 
     let mut triangles = Vec::with_capacity(2 * sites.len() - 4);
     let inner = plane.inner_faces();
@@ -352,6 +354,7 @@ mod tests {
     fn the_pentagons_hide_among_the_cells() {
         for size in [64, 128] {
             let (pentagons, worst) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let measures = std::sync::Mutex::new(vec![]);
             for_each_planet(size, |seed, graph| {
                 let seed = format!("seed {seed}, size {size}");
                 let cells = graph.regions.len() as f32;
@@ -374,6 +377,7 @@ mod tests {
                 assert!(spread <= 0.32, "{seed}: areas spread by {spread}");
 
                 let cell = (4096. / cells).sqrt();
+                let mut closest = f32::MAX;
                 for (i, region) in graph.regions.iter().enumerate() {
                     for &j in &region.neighbors {
                         let gap = (region.site - graph.regions[j].site).norm() / cell;
@@ -381,8 +385,11 @@ mod tests {
                             gap >= 0.15,
                             "{seed}: sites {i} and {j} are {gap} cell apart"
                         );
+                        closest = closest.min(gap);
                     }
                 }
+                let measure = [hexagons, share(4..=8), spread, closest];
+                measures.lock().unwrap().push(measure);
 
                 // The first sites are the vertices of the icosahedron, see `planet_graph`:
                 // each one is still by 5 of the others, and opposite to another.
@@ -403,6 +410,14 @@ mod tests {
             // Over the planets of a size together: a single one may keep half of its own.
             let (pentagons, worst) = (pentagons.into_inner(), worst.into_inner());
             println!("size {size}: {pentagons} of 240 kept 5 neighbors, {worst} of 12 at worst");
+            let measures = measures.into_inner().unwrap();
+            let names = ["hexagons", "4 to 8 sides", "area spread", "closest sites"];
+            for (k, name) in names.into_iter().enumerate() {
+                let values = measures.iter().map(|measure| measure[k]);
+                let low = values.clone().fold(f32::MAX, f32::min);
+                let high = values.fold(f32::MIN, f32::max);
+                println!("size {size}: {name} from {low:.3} to {high:.3}");
+            }
             assert!(
                 pentagons < 120,
                 "size {size}: {pentagons} vertices of the icosahedron kept 5 neighbors"

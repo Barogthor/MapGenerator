@@ -68,7 +68,8 @@ It should inspire itself with architecture coming from game engines to optimize 
 **Map Generation Pipeline (math crate):**
 - `map.rs` - Core map generation with configurable distance/reshaping functions
 - `delaunay.rs` - Wrapper around Spade library for Delaunay triangulation  
-- `graph.rs` - `MapGraph`: Voronoi regions, corners and their adjacency, built from the triangulation
+- `graph.rs` - `MapGraph`: Voronoi regions, corners and their adjacency, built from the triangulation, or from the triangles of a sphere
+- `sphere.rs` - Cells of a planet (`MapShape::Planet`): sites of a subdivided icosahedron, moved at random then relaxed, triangulated through a stereographic projection; a closed graph without ghost cells, of radius 18.05 (the area of the flat map), with a noise relief only, no wind, and oceans found by their size
 - `plates.rs` - Tectonic plates, their crust and movements
 - `boundaries.rs` - What happens where two plates meet: kind and intensity of every boundary cell
 - `tectonics.rs` - Relief of the plates: crust growing over iterations and epochs (push, wear, 70 km cap), then elevation
