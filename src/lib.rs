@@ -796,6 +796,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_ice_shows_on_the_globe_and_in_the_legend() {
+        let shapes = shapes(View::Biomes);
+        let row = height(&shapes, "Ice").expect("no legend for the ice");
+        let color = swatch_color(Biome::Ice.color().into());
+        let swatch = shapes.iter().any(|shape| match shape {
+            Shape::Rect(rect) => rect.fill == color && (rect.rect.center().y - row).abs() < 4.,
+            _ => false,
+        });
+        assert!(swatch, "no color for the ice");
+        assert_eq!(Biome::ALL.len(), 18, "a biome is missing from the legend");
+    }
+
     /// Clicks on a text of the real interface, then returns the new `State`.
     fn click(mut state: State, label: &str) -> State {
         let context = Context::default();

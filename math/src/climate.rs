@@ -17,7 +17,8 @@ pub const TILTS: RangeInclusive<f32> = 0.0..=90.0;
 pub const FREEZING: f32 = 0.64;
 
 // Even the most extreme climates stay between 0 and 1 without being cut, for an elevation up
-// to 1 and any sea level: warming the planet or climbing always changes the temperature.
+// to 1 and any sea level: warming the planet or climbing always changes the temperature. The
+// clamp of `temperature` is only a guard, which these climates never reach.
 
 /// Temperature without any sun nor global temperature, at sea level.
 const COLDEST: f32 = 0.32;
@@ -66,10 +67,11 @@ pub(crate) fn assign_temperature(graph: &mut MapGraph, settings: &MapSettings) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::biomes::assign_biomes;
     use crate::graph::Region;
-    use crate::map::{new_map, MapShape, ReliefSource};
+    use crate::map::{new_map, region_color, MapShape, ReliefSource};
     use crate::Boundary;
     use nalgebra_glm::Vec2;
     use std::sync::LazyLock;
@@ -94,7 +96,7 @@ mod tests {
     }
 
     /// Planets of seeds 1 to 20 as the app generates them, once for all the tests.
-    static PLANETS: LazyLock<Vec<(MapSettings, MapGraph)>> = LazyLock::new(|| {
+    pub(crate) static PLANETS: LazyLock<Vec<(MapSettings, MapGraph)>> = LazyLock::new(|| {
         std::thread::scope(|scope| {
             let planets: Vec<_> = (1..=20)
                 .map(|seed| scope.spawn(move || (settings(seed), generate(settings(seed)))))
@@ -103,10 +105,15 @@ mod tests {
         })
     });
 
-    /// The same planet under another climate: only the temperature is assigned again.
-    fn under(graph: &MapGraph, settings: MapSettings) -> MapGraph {
+    /// The same planet under another climate: only the temperature is assigned again, then
+    /// the biomes and their colors.
+    pub(crate) fn under(graph: &MapGraph, settings: MapSettings) -> MapGraph {
         let mut graph = graph.clone();
         assign_temperature(&mut graph, &settings);
+        assign_biomes(&mut graph, settings.shape);
+        for region in &mut graph.regions {
+            region.color = region_color(region, settings.sea_level).into();
+        }
         graph
     }
 
@@ -116,12 +123,12 @@ mod tests {
     }
 
     /// Latitude of a region in degrees, both hemispheres together.
-    fn latitude(region: &Region) -> f32 {
+    pub(crate) fn latitude(region: &Region) -> f32 {
         sin_latitude(region).abs().asin().to_degrees()
     }
 
     /// Height above the sea level of the app: the ocean has none, whatever its depth.
-    fn height(region: &Region) -> f32 {
+    pub(crate) fn height(region: &Region) -> f32 {
         if region.ocean {
             0.
         } else {

@@ -251,7 +251,7 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         assign_temperature(&mut graph, &settings);
     }
     assign_moisture(&mut graph, &settings);
-    assign_biomes(&mut graph);
+    assign_biomes(&mut graph, settings.shape);
     for region in &mut graph.regions {
         region.color = region_color(region, settings.sea_level).into();
     }
@@ -415,7 +415,7 @@ pub(crate) fn average_elevation(graph: &mut MapGraph) {
 
 /// Color of a region: that of its biome, the ocean darkening with its depth
 /// below the sea level.
-fn region_color(region: &Region, sea_level: f32) -> RGB {
+pub(crate) fn region_color(region: &Region, sea_level: f32) -> RGB {
     let RGB { r, g, b } = region.biome.color();
     if region.biome != Biome::Ocean {
         return RGB { r, g, b };

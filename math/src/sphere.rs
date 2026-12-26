@@ -151,6 +151,7 @@ fn relax(sites: &[DVec3], triangles: &[Triangle]) -> Vec<DVec3> {
 mod tests {
     use super::*;
     use crate::biomes::Biome;
+    use crate::climate::FREEZING;
     use crate::graph::{MapGraph, Region};
     use crate::map::{fractal_noise, new_map, MapSettings, MapShape, MAP_HALF_EXTENT};
     use crate::Boundary;
@@ -570,10 +571,15 @@ mod tests {
             );
             let by_the_sea = region.neighbors.iter().any(|&j| graph.regions[j].ocean);
             assert_eq!(region.coast, !region.water && by_the_sea, "{context}");
+            let frozen = region.temperature < FREEZING;
             let biome = match (region.water, region.ocean) {
+                (true, _) if frozen => region.biome == Biome::Ice,
                 (true, true) => region.biome == Biome::Ocean,
                 (true, false) => region.biome == Biome::Lake,
-                (false, false) => !matches!(region.biome, Biome::Ocean | Biome::Lake | Biome::Lava),
+                (false, false) => !matches!(
+                    region.biome,
+                    Biome::Ocean | Biome::Lake | Biome::Ice | Biome::Lava
+                ),
                 (false, true) => panic!("{context}: dry ocean"),
             };
             assert!(biome, "{context}: {region:?}");

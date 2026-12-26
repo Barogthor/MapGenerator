@@ -129,6 +129,7 @@ pub fn biome_label(biome: Biome) -> &'static str {
     match biome {
         Biome::Ocean => "Ocean",
         Biome::Lake => "Lake, river",
+        Biome::Ice => "Ice",
         Biome::Beach => "Beach",
         Biome::Snow => "Snow",
         Biome::Tundra => "Tundra",
