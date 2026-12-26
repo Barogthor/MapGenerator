@@ -1,8 +1,11 @@
 use background::Work;
-use egui::{Color32, Context, Grid, Layout, Rect, SidePanel, TopBottomPanel, Ui, Widget};
+use egui::{
+    Color32, Context, Grid, Layout, Rect, ScrollArea, SidePanel, TopBottomPanel, Ui, Widget,
+};
 use glium::draw_parameters::PolygonOffset;
 use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
+use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
 use math::color::PresetColors;
 use math::erosion::EROSIONS;
@@ -13,7 +16,7 @@ use math::volcanoes::{HOTSPOT_COUNTS, VOLCANO_SHARES};
 use math::wind::{WINDS, WIND_ANGLES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
-use view::{boundary_color, boundary_label, volcano_color, volcano_label, View};
+use view::{biome_label, boundary_color, boundary_label, volcano_color, volcano_label, View};
 
 pub mod background;
 pub mod camera;
@@ -415,13 +418,33 @@ fn show_boundary_legend(ui: &mut Ui) {
     ui.separator();
     ui.label("Boundaries");
     for kind in BoundaryKind::ALL {
-        ui.horizontal(|ui| {
-            let (swatch, _) = ui.allocate_exact_size(egui::vec2(16., 10.), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(swatch, 0., swatch_color(boundary_color(kind)));
-            ui.label(boundary_label(kind));
-        });
+        show_legend_row(ui, boundary_color(kind), boundary_label(kind));
     }
+}
+
+/// Tells what the colors of the cells stand for in the view of the biomes.
+fn show_biome_legend(ui: &mut Ui) {
+    ui.separator();
+    ui.label("Biomes");
+    // Down the first column, then down the second one: a single one leaves the window.
+    let rows = Biome::ALL.len().div_ceil(2);
+    Grid::new("biomes").num_columns(2).show(ui, |ui| {
+        for row in 0..rows {
+            for biome in Biome::ALL.iter().skip(row).step_by(rows) {
+                show_legend_row(ui, biome.color().into(), biome_label(*biome));
+            }
+            ui.end_row();
+        }
+    });
+}
+
+/// Shows a `color: [f32; 3]` of the map, then its `label: &str`.
+fn show_legend_row(ui: &mut Ui, color: [f32; 3], label: &str) {
+    ui.horizontal(|ui| {
+        let (swatch, _) = ui.allocate_exact_size(egui::vec2(16., 10.), egui::Sense::hover());
+        ui.painter().rect_filled(swatch, 0., swatch_color(color));
+        ui.label(label);
+    });
 }
 
 /// Tells the marks of the volcanoes apart.
@@ -469,17 +492,24 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
     SidePanel::left("my_side_panel")
         .min_width(150.)
         .show(egui, |ui| {
-            Grid::new("my_grid")
-                .num_columns(2)
-                .spacing([40.0, 4.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    show_widgets(ui, state);
-                });
-            if state.view == View::Plates {
-                show_boundary_legend(ui);
-                show_volcano_legend(ui);
-            }
+            // The legends leave the smallest windows.
+            ScrollArea::vertical().show(ui, |ui| {
+                Grid::new("my_grid")
+                    .num_columns(2)
+                    .spacing([40.0, 4.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        show_widgets(ui, state);
+                    });
+                match state.view {
+                    View::Biomes => show_biome_legend(ui),
+                    View::Plates => {
+                        show_boundary_legend(ui);
+                        show_volcano_legend(ui);
+                    }
+                    View::Elevation => (),
+                }
+            });
         });
     egui.available_rect()
 }
@@ -653,6 +683,30 @@ mod tests {
             assert!(swatch, "no color for {kind:?}");
             for other in [&biomes, &elevation] {
                 assert!(height(other, "Generate").is_some());
+                assert_eq!(height(other, label), None);
+            }
+        }
+    }
+
+    #[test]
+    fn the_biomes_view_has_a_legend() {
+        let [biomes, plates, elevation] = [View::Biomes, View::Plates, View::Elevation].map(shapes);
+        for biome in Biome::ALL {
+            let label = biome_label(biome);
+            let row = height(&biomes, label);
+            let row = row.unwrap_or_else(|| panic!("no legend for {biome:?}"));
+            assert!(
+                (0.0..680.).contains(&row),
+                "{biome:?} at {row}: out of the window"
+            );
+            // Its color, on the same row.
+            let color = swatch_color(biome.color().into());
+            let swatch = biomes.iter().any(|shape| match shape {
+                Shape::Rect(rect) => rect.fill == color && (rect.rect.center().y - row).abs() < 4.,
+                _ => false,
+            });
+            assert!(swatch, "no color for {biome:?}");
+            for other in [&plates, &elevation] {
                 assert_eq!(height(other, label), None);
             }
         }

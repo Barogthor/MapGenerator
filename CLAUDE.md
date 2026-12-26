@@ -72,10 +72,10 @@ It should inspire itself with architecture coming from game engines to optimize 
 - `plates.rs` - Tectonic plates, their crust and movements
 - `boundaries.rs` - What happens where two plates meet: kind and intensity of every boundary cell
 - `tectonics.rs` - Relief of the plates: crust growing over iterations and epochs (push, wear, 70 km cap), then elevation
-- `erosion.rs` - Valleys carved by the water in the relief of the plates: ten passes over the area drained by each corner; the outline of land and water never changes
+- `erosion.rs` - Valleys carved by the water in the relief of the plates: ten passes over the area drained by each corner, then the steepest slopes collapse and the lone peaks are cut; the outline of land and water never changes
 - `volcanoes.rs` - Volcanoes along the subductions and the rifts, and in chains behind the hotspots: the extinct ones rise before the erosion, the active ones after it, with a flat crater of lava away from the water
 - `water.rs` - Ocean, lakes and coasts, from the sea level
-- `rivers.rs` - `Drainage`: way of the water down to the ocean, shared with the erosion; rivers flowing from the highlands
+- `rivers.rs` - `Drainage`: way of the water down to the ocean, shared with the erosion; rivers flowing from the highlands, never straight into the ocean
 - `wind.rs` - Rain of the prevailing wind: the air fills up over the water and empties over the land, faster up the slopes, leaving the land behind a relief dry
 - `biomes.rs` - Moisture from the fresh water and the rain of the wind, then biomes and their colors
 - `color.rs` - Color types and presets
@@ -86,7 +86,7 @@ It should inspire itself with architecture coming from game engines to optimize 
 - `mesh.rs` - Conversion of the graph into vertices (window-independent), gathered in a `MapMesh`: the cells share their vertices through an `IndexedMesh`, and each outline edge is drawn once
 - `background.rs` - `Worker`: generates the map and builds its `MapMesh` on a thread, one `Job` at a time; the window only sends the result to the graphics card, and another view of the same display only sends its `MapColors`
 - `relief.rs` - The `MapMesh` in relief (3D): one height per site and corner, light baked in the vertex colors, both mixed between two corners along the irregular edges, rivers and plate layers cut along the triangles of the ground
-- `view.rs` - Colors of the regions in each view (biomes, elevation or plates) and of the boundaries
+- `view.rs` - Colors of the regions in each view (biomes, elevation or plates) and of the boundaries, names of the legends
 - `camera.rs` - Framing of the whole map, zoom and movements: `MapCamera` from above (2D), `OrbitCamera` around the relief (3D)
 - Uses Glium for OpenGL abstraction with custom shaders in `/resources/shaders/`
 - `tick.rs` - Frame timing and render loop management

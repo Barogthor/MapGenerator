@@ -9,15 +9,17 @@ use crate::graph::MapGraph;
 
 /// Sets the `downhill` and `river_flow` of every corner of a `MapGraph` whose
 /// elevation and water are assigned. `seed: u64` draws the sources of the
-/// `count: usize` rivers; a higher count only adds rivers to the previous ones.
+/// `count: usize` rivers; a higher count only adds rivers to the previous ones. None starts
+/// close to the ocean, see `long_ways`.
 pub fn assign_rivers(graph: &mut MapGraph, seed: u64, count: usize) {
     let elevations: Vec<_> = graph.corners.iter().map(|c| c.elevation).collect();
-    let downhill = Drainage::new(graph, &elevations).downhill;
-    for (corner, downhill) in graph.corners.iter_mut().zip(downhill) {
+    let drainage = Drainage::new(graph, &elevations);
+    let lengths = drainage.lengths(graph);
+    for (corner, downhill) in graph.corners.iter_mut().zip(drainage.downhill) {
         corner.downhill = downhill;
         corner.river_flow = 0;
     }
-    let mut sources = highlands(graph);
+    let mut sources = long_ways(highlands(graph), &lengths);
     sources.shuffle(&mut StdRng::seed_from_u64(seed));
     for source in sources.into_iter().take(count) {
         let mut next = Some(source);
@@ -73,6 +75,32 @@ impl Drainage {
         }
         Self { downhill, order }
     }
+
+    /// Length of the way of the water from every corner of the `MapGraph` down to the
+    /// ocean, in map units: a `f32` each.
+    fn lengths(&self, graph: &MapGraph) -> Vec<f32> {
+        let mut lengths = vec![0.; self.downhill.len()];
+        for &c in &self.order {
+            if let Some(next) = self.downhill[c] {
+                let step = graph.corners[c].pos - graph.corners[next].pos;
+                lengths[c] = lengths[next] + step.norm();
+            }
+        }
+        lengths
+    }
+}
+
+/// Keeps the `sources: Vec<usize>` far enough from the ocean along the way of the water,
+/// given the `lengths: &[f32]` of these ways.
+fn long_ways(mut sources: Vec<usize>, lengths: &[f32]) -> Vec<usize> {
+    /// Length of the shortest river, in map units: an eighth of the side of the map.
+    const SHORTEST: f32 = 8.;
+
+    // On small islands, the longest rivers there can be.
+    let longest = sources.iter().map(|&c| lengths[c]).fold(0., f32::max);
+    let shortest = SHORTEST.min(longest / 2.);
+    sources.retain(|&c| lengths[c] >= shortest);
+    sources
 }
 
 /// Ids of the corners where a river may start: the highest third of the dry
@@ -92,9 +120,9 @@ fn highlands(graph: &MapGraph) -> Vec<usize> {
 
 /// A corner reached by the flood; the lowest is the greatest, as `BinaryHeap`
 /// pops the greatest first.
-struct Reached {
-    elevation: f32,
-    corner: usize,
+pub(crate) struct Reached {
+    pub(crate) elevation: f32,
+    pub(crate) corner: usize,
 }
 
 impl Ord for Reached {
@@ -434,6 +462,34 @@ mod tests {
                 assert!(dry(c), "seed {seed}: wet source");
                 let elevation = graph.corners[c].elevation;
                 assert!(elevation >= lowest, "seed {seed}: source at {elevation}");
+            }
+        }
+    }
+
+    #[test]
+    fn rivers_do_not_run_straight_into_the_sea() {
+        for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
+            for seed in SEEDS {
+                let graph = graph(MapSettings {
+                    relief,
+                    ..seeded(seed)
+                });
+                let length = |source: usize| {
+                    let (mut at, mut length) = (source, 0.);
+                    while let Some(next) = graph.corners[at].downhill {
+                        length += (graph.corners[at].pos - graph.corners[next].pos).norm();
+                        at = next;
+                    }
+                    length
+                };
+                let longest = highlands(&graph).into_iter().map(length).fold(0., f32::max);
+                let springs = springs(&graph);
+                let sources = (0..springs.len()).filter(|&c| springs[c] > 0);
+                let shortest = sources.map(length).fold(f32::MAX, f32::min);
+                assert!(
+                    shortest >= 7.99_f32.min(0.49 * longest),
+                    "{relief:?}, seed {seed}: {shortest} long, up to {longest}"
+                );
             }
         }
     }

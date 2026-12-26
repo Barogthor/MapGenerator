@@ -1,5 +1,6 @@
 //! Erosion pass: the rivers carve valleys into the relief of the plates.
 
+use std::collections::BinaryHeap;
 use std::ops::RangeInclusive;
 
 use bracket_noise::prelude::FastNoise;
@@ -7,11 +8,17 @@ use nalgebra_glm::Vec2;
 
 use crate::graph::MapGraph;
 use crate::map::{average_elevation, fractal_noise, MapSettings, MAP_HALF_EXTENT};
-use crate::rivers::Drainage;
+use crate::rivers::{Drainage, Reached};
 use crate::tectonics::{to_elevation, to_height};
 
 /// Strengths of the erosion offered to the user, see `MapSettings::erosion`.
 pub const EROSIONS: RangeInclusive<f32> = 0.0..=2.0;
+
+/// Steepest slope the erosion leaves, in km per map unit.
+const STEEPEST: f32 = 3.3;
+
+/// Steepest slope around a corner higher than all those next to it, in km per map unit.
+const SHARPEST: f32 = 0.4;
 
 /// Derives the seed of the roughness from that of the map.
 const SEED_MASK: u64 = 0xE20D_ED00;
@@ -53,6 +60,9 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
         let strength = settings.erosion / PASSES as f32;
         carve(graph, &mut heights, strength, settings.cell_side());
     }
+    // Like the roughness, hardly there when the erosion is light.
+    collapse(graph, &mut heights, STEEPEST / rough);
+    cut_peaks(graph, &mut heights, SHARPEST / rough);
     for (corner, height) in graph.corners.iter_mut().zip(heights) {
         if is_land(corner.elevation) {
             corner.elevation = to_elevation(sea + height).max(settings.sea_level);
@@ -114,6 +124,81 @@ fn carve(graph: &MapGraph, heights: &mut [f32], strength: f32, cell_side: f32) {
             // The coast opens where the water comes from.
             heights[next] = heights[next].min(heights[c].max(0.));
         }
+    }
+}
+
+/// Height at which a corner is drawn in relief, as a `f32`: its `height: f32` above the sea,
+/// or 0 by the water and on the rim of the map.
+fn drawn_height(graph: &MapGraph, corner: usize, height: f32) -> f32 {
+    if graph.touches(corner, |r| r.water || !r.in_map) {
+        0.
+    } else {
+        height
+    }
+}
+
+/// Brings down the rocks of the slopes over the `steepest: f32`, in km per map unit, like
+/// screes: the foot of a slope stays, its top is lowered. `heights: &mut [f32]` are those of
+/// the corners above the sea, in km. As drawn in relief, no corner becomes a pit.
+fn collapse(graph: &MapGraph, heights: &mut [f32], steepest: f32) {
+    let reached = |(corner, &height): (usize, &f32)| Reached {
+        elevation: drawn_height(graph, corner, height),
+        corner,
+    };
+    // From the lowest corner up: once out of the queue, a corner is never lowered again.
+    let mut queue: BinaryHeap<_> = heights.iter().enumerate().map(reached).collect();
+    while let Some(Reached { elevation, corner }) = queue.pop() {
+        if elevation > drawn_height(graph, corner, heights[corner]) {
+            continue;
+        }
+        for &next in &graph.corners[corner].adjacent {
+            let length = (graph.corners[corner].pos - graph.corners[next].pos).norm();
+            let highest = elevation + steepest * length;
+            if heights[next] > highest {
+                heights[next] = highest;
+                queue.push(reached((next, &highest)));
+            }
+        }
+    }
+}
+
+/// Cuts the peaks that the active volcanoes of a `MapGraph` raise after the erosion, as much
+/// as `erode` does: the craters stay flat. Its elevation and water are assigned; no land
+/// becomes water.
+pub(crate) fn cut_volcanic_peaks(graph: &mut MapGraph, settings: &MapSettings) {
+    if settings.erosion <= 0. || !graph.volcanoes.iter().any(|v| v.active) {
+        return;
+    }
+    let sea = to_height(settings.sea_level);
+    let corners = graph.corners.iter();
+    let before: Vec<_> = corners.map(|c| to_height(c.elevation) - sea).collect();
+    let mut heights = before.clone();
+    cut_peaks(graph, &mut heights, SHARPEST / settings.erosion.min(1.));
+    for volcano in graph.volcanoes.iter().filter(|v| v.active) {
+        for &c in &graph.regions[volcano.region].corners {
+            heights[c] = before[c];
+        }
+    }
+    for ((corner, before), height) in graph.corners.iter_mut().zip(before).zip(heights) {
+        // The elevations of the other corners do not even change by a rounding.
+        if height < before {
+            corner.elevation = to_elevation(sea + height).max(settings.sea_level);
+        }
+    }
+    average_elevation(graph);
+}
+
+/// Lowers the corners standing alone over all those next to them, down to a slope of
+/// `sharpest: f32`, in km per map unit. `heights: &mut [f32]` are those of the corners above
+/// the sea, in km.
+fn cut_peaks(graph: &MapGraph, heights: &mut [f32], sharpest: f32) {
+    for (c, corner) in graph.corners.iter().enumerate() {
+        let around = corner.adjacent.iter().map(|&next| {
+            let length = (corner.pos - graph.corners[next].pos).norm();
+            drawn_height(graph, next, heights[next]) + sharpest * length
+        });
+        // Still over them all: a cut peak never makes another one.
+        heights[c] = heights[c].min(around.fold(f32::MIN, f32::max).max(0.));
     }
 }
 
@@ -314,6 +399,77 @@ mod tests {
         }
         let rift = along(Some(Rift));
         assert!(rift <= inside - 0.03, "rift: {rift}, {inside} inside");
+    }
+
+    #[test]
+    fn erosion_leaves_neither_cliffs_nor_peaks() {
+        // In km per map unit: not the constants, so that they are not loosened unseen.
+        const CLIFF: f32 = 3.3;
+        const PEAK: f32 = 0.4;
+
+        let volcanic = |settings| MapSettings {
+            volcano_share: 0.5,
+            hotspot_count: 3,
+            ..settings
+        };
+        let mut cases = vec![];
+        for seed in 1..=5 {
+            let strong = eroded(seed, 1.);
+            cases.extend([eroded(seed, 0.4), strong, volcanic(strong)]);
+        }
+        // There, the land reaches the rim of the map.
+        cases.push(MapSettings {
+            sea_level: 0.3,
+            ..eroded(1, 1.)
+        });
+        cases.extend(TESTED_SIZES.map(|size| MapSettings {
+            size,
+            ..volcanic(eroded(3, 1.))
+        }));
+        let slopes = check_all(&cases, |settings, graph| {
+            let sea = to_height(settings.sea_level);
+            // As drawn in relief: flat by the water.
+            let height = |c: usize| match graph.touches(c, |r| r.water || !r.in_map) {
+                true => 0.,
+                false => to_height(graph.corners[c].elevation) - sea,
+            };
+            let active: Vec<_> = graph.volcanoes.iter().filter(|v| v.active).collect();
+            let mut climbs = 0;
+            for (c, corner) in graph.corners.iter().enumerate() {
+                if height(c) <= 0. {
+                    continue;
+                }
+                let around: Vec<_> = corner
+                    .adjacent
+                    .iter()
+                    .map(|&next| {
+                        let length = (corner.pos - graph.corners[next].pos).norm();
+                        (height(c) - height(next), length / settings.erosion)
+                    })
+                    .collect();
+                let case = format!("{settings:?}, {:?}", corner.pos);
+                // The active volcanoes rise after the erosion: they keep their slopes.
+                let on_volcano = active
+                    .iter()
+                    .any(|v| (corner.pos - graph.regions[v.region].site).norm() < 1.5 * v.radius);
+                for &(climb, length) in &around {
+                    // Up to the rounding of the elevations.
+                    let gentle = climb <= CLIFF * length + 1e-4;
+                    assert!(on_volcano || gentle, "{case}: {climb}/{length}");
+                    climbs += usize::from(climb > 0.5 * CLIFF * length);
+                }
+                // Nor do their craters change.
+                let in_crater = active
+                    .iter()
+                    .any(|v| graph.regions[v.region].corners.contains(&c));
+                let alone = |&(climb, length): &(f32, f32)| climb > PEAK * length + 1e-4;
+                assert!(in_crater || !around.iter().all(alone), "{case}: a peak");
+            }
+            climbs
+        });
+        // There still are mountains.
+        let slopes: usize = slopes.into_iter().sum();
+        assert!(slopes > 3000, "{slopes} steep slopes only");
     }
 
     #[test]
