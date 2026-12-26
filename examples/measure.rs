@@ -86,6 +86,7 @@ fn main() {
         Some(other) => panic!("{other}: neither flat, planet nor both"),
     };
     let passes: usize = arguments.next().map_or(3, |s| s.parse().unwrap());
+    assert!(passes > 0, "at least one pass");
     let settings = |shape| MapSettings {
         size,
         shape,
