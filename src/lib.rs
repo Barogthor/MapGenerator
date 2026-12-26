@@ -537,7 +537,10 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
                     View::Biomes => show_biome_legend(ui),
                     View::Plates => {
                         show_boundary_legend(ui);
-                        show_volcano_legend(ui);
+                        // A planet has no volcano yet.
+                        if state.shown == MapShape::Flat {
+                            show_volcano_legend(ui);
+                        }
                     }
                     View::Elevation => (),
                 }
@@ -1127,6 +1130,16 @@ mod tests {
         for kind in BoundaryKind::ALL {
             let label = boundary_label(kind);
             assert!(height(&planet, label).is_some(), "no legend for {kind:?}");
+        }
+
+        // No volcano to tell either, until a planet has some: a flat map keeps them.
+        let flat_shown = shapes_of(State {
+            shown: MapShape::Flat,
+            ..state
+        });
+        for label in [true, false].map(volcano_label) {
+            assert_eq!(height(&planet, label), None, "planet: {label}");
+            assert!(height(&flat_shown, label).is_some(), "flat: no {label}");
         }
 
         // The noise still raises a planet, without the settings of the plates.
