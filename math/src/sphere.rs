@@ -1,6 +1,150 @@
 //! Cells of a planet: sites of a subdivided icosahedron, moved at random then relaxed, and
 //! their Delaunay triangles on the sphere.
 
+use nalgebra_glm::DVec3;
+use rand::{rngs::StdRng, RngExt, SeedableRng};
+use spade::{DelaunayTriangulation, Point2, Triangulation};
+
+use crate::graph::MapGraph;
+use crate::map::MapSettings;
+
+/// Radius of a planet, in map units: its area is that of the flat map, so that a cell
+/// keeps its size and the constants in map units their meaning.
+pub const PLANET_RADIUS: f32 = 18.05;
+
+/// Farthest a site moves from its place on the icosahedron, along each tangent axis, in
+/// cells: enough to hide the grid and its 12 pentagons.
+const JITTER: f64 = 0.7;
+
+/// Ids of three sites, counterclockwise seen from outside the sphere.
+pub(crate) type Triangle = [usize; 3];
+
+/// Builds the `MapGraph` of a planet from the seed and the size of its `MapSettings`: a
+/// closed graph of about `size * size` cells, without any ghost. Its first 12 sites are
+/// the vertices of the icosahedron, and the last one the pole of the projection.
+pub(crate) fn planet_graph(settings: &MapSettings) -> MapGraph {
+    let mut sites = icosphere(subdivisions(settings.size));
+    jitter(&mut sites, settings.seed);
+    let sites = relax(&sites, &triangulate(&sites));
+    MapGraph::from_sphere(&sites, &triangulate(&sites), PLANET_RADIUS)
+}
+
+/// Number of times the edges of the icosahedron are cut for a `size: u32`, as a `usize`:
+/// the one giving the closest number of cells to the `size * size` of the flat map.
+fn subdivisions(size: u32) -> usize {
+    (f64::from(size) / 10f64.sqrt()).round() as usize
+}
+
+/// Sites of a Goldberg polyhedron, on the unit sphere: the 12 vertices of the icosahedron,
+/// then the points cutting each of its 30 edges in `n: usize`, then those inside each of
+/// its 20 faces. `10 * n * n + 2` sites, always in the same order.
+fn icosphere(n: usize) -> Vec<DVec3> {
+    let phi = (1. + 5f64.sqrt()) / 2.;
+    let mut vertices = vec![];
+    for a in [-1., 1.] {
+        for b in [-phi, phi] {
+            vertices.extend([
+                DVec3::new(0., a, b),
+                DVec3::new(a, b, 0.),
+                DVec3::new(b, 0., a),
+            ]);
+        }
+    }
+    // The edges of this icosahedron are 2 long, any other pair of vertices is farther.
+    let linked = |a: usize, b: usize| (vertices[a] - vertices[b]).norm_squared() < 4.5;
+    let at = |weights: &[(usize, usize)]| {
+        let point: DVec3 = weights.iter().map(|&(v, w)| vertices[v] * w as f64).sum();
+        point.normalize()
+    };
+    let mut sites: Vec<_> = vertices.iter().map(DVec3::normalize).collect();
+    sites.reserve_exact(10 * n * n + 2 - sites.len());
+    for a in 0..12 {
+        for b in (a + 1..12).filter(|&b| linked(a, b)) {
+            sites.extend((1..n).map(|i| at(&[(a, i), (b, n - i)])));
+        }
+    }
+    for a in 0..12 {
+        for b in (a + 1..12).filter(|&b| linked(a, b)) {
+            for c in (b + 1..12).filter(|&c| linked(a, c) && linked(b, c)) {
+                for i in 1..n {
+                    sites.extend((1..n - i).map(|j| at(&[(a, i), (b, j), (c, n - i - j)])));
+                }
+            }
+        }
+    }
+    sites
+}
+
+/// Two unit vectors tangent to the unit sphere at `point: DVec3`, at a right angle.
+fn tangents(point: DVec3) -> [DVec3; 2] {
+    let helper = if point.x.abs() < 0.9 {
+        DVec3::x()
+    } else {
+        DVec3::y()
+    };
+    let u = point.cross(&helper).normalize();
+    [u, point.cross(&u)]
+}
+
+/// Moves every site at random on the sphere, by `JITTER` cell at most along each tangent.
+fn jitter(sites: &mut [DVec3], seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let cell = (4. * std::f64::consts::PI / sites.len() as f64).sqrt();
+    for site in sites {
+        let [u, v] = tangents(*site);
+        let du = JITTER * cell * (rng.random::<f64>() - rng.random::<f64>());
+        let dv = JITTER * cell * (rng.random::<f64>() - rng.random::<f64>());
+        *site = (*site + u * du + v * dv).normalize();
+    }
+}
+
+/// Delaunay triangles of `sites: &[DVec3]` on the unit sphere. Seen from the last site,
+/// the others are projected on a plane, where a circle of the sphere stays a circle: their
+/// triangles in the plane are those of the sphere, and the edges of their convex hull are
+/// the ones facing the last site.
+fn triangulate(sites: &[DVec3]) -> Vec<Triangle> {
+    let (&pole, others) = sites.split_last().expect("a planet has sites");
+    let [u, v] = tangents(pole);
+    let project = |site: &DVec3| {
+        let scale = 1. / (1. - site.dot(&pole));
+        Point2::new(site.dot(&u) * scale, site.dot(&v) * scale)
+    };
+    let projected = others.iter().map(project).collect();
+    let plane: DelaunayTriangulation<Point2<f64>> =
+        DelaunayTriangulation::bulk_load_stable(projected).expect("the sites are finite");
+
+    let mut triangles = Vec::with_capacity(2 * sites.len() - 4);
+    let inner = plane.inner_faces();
+    triangles.extend(inner.map(|face| face.vertices().map(|vertex| vertex.index())));
+    let hull = plane.convex_hull();
+    triangles.extend(hull.map(|edge| [edge.from().index(), edge.to().index(), others.len()]));
+    // The projection mirrors the sphere: every triangle is turned to face outwards.
+    for triangle in &mut triangles {
+        let [a, b, c] = triangle.map(|site| sites[site]);
+        if (b - a).cross(&(c - a)).dot(&(a + b + c)) < 0. {
+            triangle.swap(1, 2);
+        }
+    }
+    triangles
+}
+
+/// Center of the circle through the three sites of a `Triangle`, on the unit sphere.
+pub(crate) fn circumcenter(sites: &[DVec3], triangle: Triangle) -> DVec3 {
+    let [a, b, c] = triangle.map(|site| sites[site]);
+    (b - a).cross(&(c - a)).normalize()
+}
+
+/// One pass of Lloyd, as on the flat map: every site moves to the mean of the corners of
+/// its cell, back on the sphere.
+fn relax(sites: &[DVec3], triangles: &[Triangle]) -> Vec<DVec3> {
+    let mut sums = vec![DVec3::zeros(); sites.len()];
+    for &triangle in triangles {
+        let corner = circumcenter(sites, triangle);
+        triangle.iter().for_each(|&site| sums[site] += corner);
+    }
+    sums.iter().map(DVec3::normalize).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,7 +377,10 @@ mod tests {
                 for (i, region) in graph.regions.iter().enumerate() {
                     for &j in &region.neighbors {
                         let gap = (region.site - graph.regions[j].site).norm() / cell;
-                        assert!(gap >= 0.15, "{seed}: sites {i} and {j} are {gap} cell apart");
+                        assert!(
+                            gap >= 0.15,
+                            "{seed}: sites {i} and {j} are {gap} cell apart"
+                        );
                     }
                 }
 
@@ -241,7 +388,9 @@ mod tests {
                 // each one is still by 5 of the others, and opposite to another.
                 let vertices = &graph.regions[..12];
                 for vertex in vertices {
-                    let gaps = vertices.iter().map(|other| (other.site - vertex.site).norm());
+                    let gaps = vertices
+                        .iter()
+                        .map(|other| (other.site - vertex.site).norm());
                     let near = gaps.clone().filter(|gap| (10. ..25.).contains(gap)).count();
                     let opposite = gaps.filter(|&gap| gap > 33.).count();
                     assert_eq!((near, opposite), (5, 1), "{seed}: {:?}", vertex.site);
@@ -405,7 +554,9 @@ mod tests {
                 graph.regions.iter().filter(|r| r.water).count()
             });
             assert_eq!((water[0], water[4]), (0, 4_002), "seed {seed}");
-            assert!(water.is_sorted_by(|a, b| a < b), "seed {seed}: {water:?}");
+            // The noise does not reach every level: a quarter of the way may still be dry.
+            assert!(water.is_sorted(), "seed {seed}: {water:?}");
+            assert!(0 < water[2] && water[2] < 4_002, "seed {seed}: {water:?}");
         });
     }
 

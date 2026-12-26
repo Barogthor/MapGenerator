@@ -12,6 +12,7 @@ use crate::{
     graph::{MapGraph, Region},
     plates::{assign_plates, PLATE_COUNTS},
     rivers::assign_rivers,
+    sphere::planet_graph,
     tectonics::{assign_tectonic_elevation, to_height, EPOCHS, ITERATIONS},
     volcanoes::{assign_volcanoes, raise_volcanoes, HOTSPOT_COUNTS, VOLCANO_SHARES},
     water::assign_water,
@@ -48,12 +49,24 @@ pub enum ReliefSource {
     Noise,
 }
 
+/// What the cells of the map lie on, chosen by the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MapShape {
+    /// A square in the plane, surrounded by the ocean.
+    #[default]
+    Flat,
+    /// A sphere of radius `PLANET_RADIUS`, without any border: its relief only comes from
+    /// the noise for now, without distance nor reshaping, and no wind blows on it.
+    Planet,
+}
+
 /// Every parameter of a generation, set by the user.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapSettings {
     pub seed: u64,
     /// Number of cells along each side of the map, whose area never changes. Even.
     pub size: u32,
+    pub shape: MapShape,
     pub relief: ReliefSource,
     /// Only used by `ReliefSource::Noise`, like `reshape_fn`.
     pub distance_fn: DistanceFn,
@@ -104,6 +117,7 @@ impl Default for MapSettings {
         Self {
             seed: 12345,
             size: MAP_SIZES[0],
+            shape: MapShape::Flat,
             relief: ReliefSource::Noise,
             distance_fn: DistanceFn::Diagonal,
             reshape_fn: ReshapingFn::Linear,
@@ -154,7 +168,8 @@ impl Map {
 }
 
 /// Generates a `Map` from its `MapSettings`. The `Boundary` must stay within
-/// `MAP_HALF_EXTENT` of the origin, the only area surrounded by ghost cells.
+/// `MAP_HALF_EXTENT` of the origin, the only area surrounded by ghost cells; a planet
+/// ignores it. On a planet, the relief must be `ReliefSource::Noise`.
 pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     debug_assert!(
         [boundary.top_left(), boundary.bottom_right()]
@@ -190,21 +205,25 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         WINDS.contains(&settings.wind) && WIND_ANGLES.contains(&settings.wind_angle),
         "the wind is out of range"
     );
-    let cell_side = settings.cell_side();
-    let points = generate_random_points(&settings);
-    let triangulation = init_triangulation_points(points).unwrap();
-    let relaxed_sites = relax_sites(triangulation, cell_side);
-    let triangulation = init_triangulation_points(relaxed_sites).unwrap();
-    let mut graph = MapGraph::from_triangulation(&triangulation, &boundary);
-
-    assign_plates(&mut graph, &settings);
-    assign_boundaries(&mut graph);
+    let on_planet = settings.shape == MapShape::Planet;
+    debug_assert!(
+        !on_planet || settings.relief == ReliefSource::Noise,
+        "the plates do not cover a planet yet"
+    );
+    let mut graph = if on_planet {
+        planet_graph(&settings)
+    } else {
+        let mut graph = flat_graph(&boundary, &settings);
+        assign_plates(&mut graph, &settings);
+        assign_boundaries(&mut graph);
+        graph
+    };
     match settings.relief {
-        ReliefSource::Tectonic => {
+        ReliefSource::Tectonic if !on_planet => {
             assign_volcanoes(&mut graph, &settings);
             assign_plate_relief(&mut graph, &settings);
         }
-        ReliefSource::Noise => {
+        _ => {
             assign_elevation(&mut graph, &settings);
             assign_water(&mut graph, settings.sea_level);
         }
@@ -221,6 +240,17 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         graph,
         settings,
     }
+}
+
+/// Builds the `MapGraph` of a flat map from the seed and the size of its `MapSettings`:
+/// sites, both triangulations around the relaxation, then the graph, as `planet_graph`
+/// does for a planet.
+fn flat_graph(boundary: &Boundary, settings: &MapSettings) -> MapGraph {
+    let points = generate_random_points(settings);
+    let triangulation = init_triangulation_points(points).unwrap();
+    let relaxed_sites = relax_sites(triangulation, settings.cell_side());
+    let triangulation = init_triangulation_points(relaxed_sites).unwrap();
+    MapGraph::from_triangulation(&triangulation, boundary)
 }
 
 /// Sets the elevation and the water of a `MapGraph` whose boundaries and volcanoes are
@@ -335,11 +365,17 @@ pub(crate) fn fractal_noise(seed: u64) -> FastNoise {
     noise
 }
 
-/// Sets the elevation of every corner from the noise, then of every region.
+/// Sets the elevation of every corner from the noise, then of every region. On a planet,
+/// the noise is read in space and nothing reshapes it: there is no center to be far from.
 pub(crate) fn assign_elevation(graph: &mut MapGraph, settings: &MapSettings) {
     let noise = fractal_noise(settings.seed);
     for corner in &mut graph.corners {
         let pos = corner.pos / MAP_HALF_EXTENT;
+        if settings.shape == MapShape::Planet {
+            let noise = (1. + noise.get_noise3d(pos.x, pos.y, pos.z)) / 2.;
+            corner.elevation = noise.clamp(0., 1.);
+            continue;
+        }
         let noise = (1. + noise.get_noise(pos.x, pos.y)) / 2.;
         // Ghost corners lie beyond the map, where the distance may exceed 1.
         let closeness = (1. - settings.distance_fn.apply(pos.x, pos.y)).clamp(0., 1.);
@@ -460,7 +496,6 @@ pub fn bezier3(p0: f32, p1: f32, p2: f32, t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sphere::planet_graph;
 
     fn generate(seed: u64, reshape_fn: ReshapingFn) -> MapGraph {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
@@ -958,7 +993,10 @@ mod tests {
             let (flat, planet) = (median(&mut flat_times), median(&mut planet_times));
             let ratio = planet / flat;
             println!("size {size}: flat {flat:.1} ms, planet {planet:.1} ms, ratio {ratio:.2}");
-            assert!(ratio <= 2., "size {size}: a planet takes {ratio} times a flat map");
+            assert!(
+                ratio <= 2.,
+                "size {size}: a planet takes {ratio} times a flat map"
+            );
         }
     }
 }

@@ -6,14 +6,20 @@ use crate::graph::MapGraph;
 
 /// Flags the `water`, `ocean` and `coast` regions of a `MapGraph` whose corners
 /// have an elevation. `sea_level: f32` is the elevation under which a corner is
-/// below water.
+/// below water. Around a flat map, the ocean is the water reached from the ghost cells; on
+/// a planet, which has none, it is every large body of water, see `find_oceans`.
 pub fn assign_water(graph: &mut MapGraph, sea_level: f32) {
     for region in &mut graph.regions {
         let corners = region.corners.iter();
         let below = corners.filter(|&&c| graph.corners[c].elevation < sea_level);
         region.water = 2 * below.count() > region.corners.len();
     }
-    flood_ocean(graph);
+    // A planet has no ghost cell to flood the ocean from.
+    if graph.regions.iter().all(|region| region.in_map) {
+        find_oceans(graph);
+    } else {
+        flood_ocean(graph);
+    }
     for i in 0..graph.regions.len() {
         let region = &graph.regions[i];
         let by_the_sea = region.neighbors.iter().any(|&j| graph.regions[j].ocean);
@@ -39,6 +45,41 @@ fn flood_ocean(graph: &mut MapGraph) {
                 neighbor.ocean = true;
                 queue.push_back(j);
             }
+        }
+    }
+}
+
+/// Flags as ocean every body of water of a closed `MapGraph` holding at least
+/// `OCEAN_SHARE` of its regions; the smaller ones are lakes.
+fn find_oceans(graph: &mut MapGraph) {
+    /// Smallest share of the cells of a planet that a body of water needs to be an ocean.
+    const OCEAN_SHARE: f32 = 0.01;
+
+    let smallest_ocean = OCEAN_SHARE * graph.regions.len() as f32;
+    for region in &mut graph.regions {
+        region.ocean = false;
+    }
+    let mut seen = vec![false; graph.regions.len()];
+    let mut body = vec![];
+    for start in 0..graph.regions.len() {
+        if seen[start] || !graph.regions[start].water {
+            continue;
+        }
+        seen[start] = true;
+        body.clear();
+        body.push(start);
+        let mut next = 0;
+        while next < body.len() {
+            for &j in &graph.regions[body[next]].neighbors {
+                if graph.regions[j].water && !seen[j] {
+                    seen[j] = true;
+                    body.push(j);
+                }
+            }
+            next += 1;
+        }
+        if body.len() as f32 >= smallest_ocean {
+            body.iter().for_each(|&i| graph.regions[i].ocean = true);
         }
     }
 }
