@@ -53,10 +53,13 @@ struct Slope {
 
 impl Slope {
     /// Slope of a triangle of the ground, the larger the more it counts: `raised` is the
-    /// triangle, `level` the same one at the sea level.
+    /// triangle, `level` the same one at the sea level. An empty triangle has no slope.
     fn of(raised: [Vec3; 3], level: [Vec3; 3]) -> Self {
         let normal = |[a, b, c]: [Vec3; 3]| (b - a).cross(&(c - a));
-        let (normal, up) = (normal(raised), normal(level).normalize());
+        let Some(up) = normal(level).try_normalize(f32::MIN_POSITIVE) else {
+            return Self::default();
+        };
+        let normal = normal(raised);
         let height = normal.dot(&up);
         Self {
             along: normal - up * height,
@@ -483,6 +486,20 @@ pub(crate) mod tests {
             }
         }
         lines
+    }
+
+    #[test]
+    fn an_edge_without_length_leaves_the_light_of_its_cells() {
+        // Two corners of a cell may share their place: the triangle between them is empty.
+        let (site, corner) = (Vec3::new(0., 0., 18.05), Vec3::new(1., 0., 18.));
+        let level = [site, corner, corner];
+        let mut slope = super::Slope::of(level.map(|point| point * 1.1), level);
+        assert_eq!((slope.along, slope.up), (Vec3::zeros(), 0.));
+        // The other triangles of the cell still light its site.
+        let level = [site, corner, Vec3::new(0., 1., 18.)];
+        slope.add(super::Slope::of(level, level));
+        let normal = slope.direction().normal_at(site);
+        assert!((normal - Vec3::z()).norm() < 1e-6, "{normal:?}");
     }
 
     #[test]
