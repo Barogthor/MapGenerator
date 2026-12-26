@@ -131,7 +131,7 @@ const ELEVATION_ZONES: [f32; 3] = [0.49, 0.82, 0.94];
 
 /// Temperatures under which the land of a planet leaves each zone but the coldest: at sea
 /// level with the default settings, those of latitudes of about 32°, 47° and 65°. The land
-/// freezes with the water.
+/// freezes with the water. In decreasing order.
 const TEMPERATURE_ZONES: [f32; 3] = [0.75, 0.7, FREEZING];
 
 /// Share of the moisture left one map unit away from the fresh water.
@@ -1156,6 +1156,28 @@ mod tests {
         }
         let least = shares.iter().copied().fold(1., f32::min);
         println!("AC-9: at least {least:.3} of the polar ocean is frozen");
+    }
+
+    #[test]
+    fn cold_water_freezes_under_the_freezing_point_of_a_planet() {
+        let waters = |shape| {
+            let waters = [FREEZING, FREEZING - 1e-4]
+                .into_iter()
+                .flat_map(|temperature| {
+                    [true, false].map(|ocean| Region {
+                        temperature,
+                        ..region(true, true, ocean)
+                    })
+                });
+            let mut graph = MapGraph {
+                regions: waters.collect(),
+                ..MapGraph::default()
+            };
+            assign_biomes(&mut graph, shape);
+            graph.regions.iter().map(|r| r.biome).collect::<Vec<_>>()
+        };
+        assert_eq!(waters(MapShape::Planet), [Ocean, Lake, Ice, Ice]);
+        assert_eq!(waters(MapShape::Flat), [Ocean, Lake, Ocean, Lake]);
     }
 
     #[test]
