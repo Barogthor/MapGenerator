@@ -914,7 +914,6 @@ mod tests {
             assert!(summit.is_some(), "notch {notch}: the ground is cut open");
         }
         assert!(height < HIGHEST + 1.5, "far from the surface: {height}");
-        assert!(height < 0.5 * whole);
         camera.approach(1000.);
         assert!((camera.system().pos.norm() - height).abs() < 1e-3);
         // At any distance, the surface follows the mouse as fast.

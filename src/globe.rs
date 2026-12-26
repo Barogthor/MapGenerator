@@ -119,8 +119,8 @@ pub(crate) mod tests {
             Self(cubes)
         }
 
-        /// Distance from a point to the closest triangle it lies over or under: `f32::MAX`
-        /// away from all of them.
+        /// Height of a point over the closest triangle it lies over or under, negative
+        /// under it: `f32::MAX` away from all of them.
         fn gap(&self, point: Vec3) -> f32 {
             let triangles = self.0.get(&Self::cube(point)).into_iter().flatten();
             let gaps = triangles.filter_map(|&[a, b, c]| {
@@ -130,9 +130,12 @@ pub(crate) mod tests {
                 let share = |from: Vec3, to: Vec3| (to - from).cross(&(point - from)).dot(&normal);
                 let shares = [share(b, c), share(c, a), share(a, b)].map(|s| s / area);
                 let inside = shares.iter().all(|&share| share >= -1e-2);
-                inside.then(|| (point - a).dot(&normal).abs() / area.sqrt())
+                inside.then(|| (point - a).dot(&normal) / area.sqrt())
             });
-            gaps.fold(f32::MAX, f32::min)
+            gaps.fold(f32::MAX, |closest, gap| match gap.abs() < closest.abs() {
+                true => gap,
+                false => closest,
+            })
         }
 
         /// Checks that a shape lies on the triangles: its points, the middle of its sides,
@@ -143,7 +146,8 @@ pub(crate) mod tests {
             let sides = points.iter().zip(next).map(|(a, b)| (a + b) / 2.);
             for point in points.iter().copied().chain(sides).chain([middle]) {
                 let gap = self.gap(point);
-                assert!(gap < 0.02, "{what} {gap} off the ground at {point:?}");
+                // Neither over the ground, nor under it where nothing shows.
+                assert!(gap.abs() < 2e-3, "{what} {gap} off the ground at {point:?}");
             }
         }
     }
@@ -195,6 +199,23 @@ pub(crate) mod tests {
                     );
                     raised += (radius > PLANET_RADIUS + 0.5) as usize;
                 }
+            }
+
+            // The corners are as high as their elevation tells, and in the water as soon as
+            // one of their cells is.
+            for (ends, line) in edge_lines(map, &shown.ground) {
+                let corner = &graph.corners[ends[0]];
+                let mut touches = corner.touches.iter().map(|&r| &graph.regions[r]);
+                let above = (corner.elevation - sea_level) / (1. - sea_level);
+                let expected = match touches.any(|region| region.water) {
+                    true => PLANET_RADIUS,
+                    false => PLANET_RADIUS + MAX_HEIGHT * above.clamp(0., 1.),
+                };
+                let radius = line[0].norm();
+                assert!(
+                    (radius - expected).abs() < 1e-3,
+                    "{name}: corner at {radius}, not {expected}"
+                );
             }
 
             // Every triangle is turned outwards, and each of its sides is that of another
@@ -271,15 +292,33 @@ pub(crate) mod tests {
             }
             let rivers = Surface::new(&mesh.layers);
             let corners = graph.corners.iter().enumerate();
+            let mut banks: HashMap<[i32; 3], Vec<Vec3>> = HashMap::new();
             for (id, corner) in corners.filter(|(_, corner)| corner.river_flow > 0) {
                 let Some(next) = corner.downhill else {
                     continue;
                 };
                 for &point in &lines[&[id, next]] {
                     let gap = rivers.gap(point);
-                    assert!(gap < 0.02, "{name}: no river at {point:?} ({gap})");
+                    assert!(gap.abs() < 2e-3, "{name}: no river at {point:?} ({gap})");
+                    banks.entry(Surface::cube(point)).or_default().push(point);
                     flowing += 1;
                 }
+            }
+            // No water away from them: a river is never wider than a cell.
+            let reach = map.cell_side();
+            for vertex in &mesh.layers {
+                let place = position(vertex);
+                let [x, y, z] = Surface::cube(place);
+                let cubes = (-4..=4).flat_map(|i| (-4..=4).map(move |j| (i, j)));
+                let cubes = cubes.flat_map(|(i, j)| (-4..=4).map(move |k| [x + i, y + j, z + k]));
+                let near = cubes.filter_map(|cube| banks.get(&cube)).flatten();
+                let closest = near
+                    .map(|point| (point - place).norm())
+                    .fold(f32::MAX, f32::min);
+                assert!(
+                    closest <= reach,
+                    "{name}: water {closest} away from a river"
+                );
             }
             for view in [View::Biomes, View::Elevation] {
                 let colors = MapColors::new(map, view, true);
@@ -393,7 +432,7 @@ pub(crate) mod tests {
             for (id, next) in flows.filter_map(|(id, c)| Some((id, c.downhill?))) {
                 let middle = lines[&[id, next]][segments / 2];
                 assert!(
-                    rivers.gap(middle) < 0.02,
+                    rivers.gap(middle).abs() < 2e-3,
                     "{name}: river off its edge at {middle:?}"
                 );
                 middles += 1;

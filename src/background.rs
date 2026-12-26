@@ -390,6 +390,10 @@ mod tests {
             let expected = MapMesh::new(&planet, view, false);
             assert_eq!(raw(&colors.ground), raw(&expected.ground.vertices));
             assert_eq!(raw(&colors.layers), raw(&expected.layers));
+            // There is no flat planet: the display asked for changes nothing.
+            let other = MapColors::new(&planet, view, true);
+            assert_eq!(raw(&other.ground), raw(&colors.ground), "{view:?}");
+            assert_eq!(raw(&other.layers), raw(&colors.layers), "{view:?}");
             // The vertices which stay on the graphics card are those of the globe.
             assert_eq!(expected.ground.indices, globe.ground.indices, "{view:?}");
             let places = |mesh: &MapMesh| -> Vec<_> {

@@ -976,18 +976,38 @@ mod tests {
             "another setting has changed"
         );
         assert!(state.in_relief, "the display has changed");
-        let planet = shapes_of(State { ..state });
+        assert_eq!(
+            state.shown,
+            MapShape::Flat,
+            "the map on display has changed"
+        );
+        // The settings of the generation follow at once; the display is that of the flat
+        // map still shown.
+        let asked = shapes_of(State { ..state });
+        for label in &FLAT_ONLY[3..] {
+            assert_eq!(height(&asked, label), None, "planet asked for: {label}");
+        }
+        for label in &FLAT_ONLY[..3] {
+            assert!(
+                height(&asked, label).is_some(),
+                "flat map shown: no {label}"
+            );
+        }
+        // Once the planet is on display, nothing is left of what only a flat map uses.
+        let on_display = |state: &State, shown| State { shown, ..*state };
+        let planet = shapes_of(on_display(&state, MapShape::Planet));
         for label in FLAT_ONLY {
             assert_eq!(height(&planet, label), None, "planet: {label}");
         }
-        // What a planet does use stays, at the same place or above.
+        // What a planet does use stays, higher up.
         for label in ["Shape:", "Flat", "Planet", "View:", "Size:", "Sea level:"] {
             assert!(height(&planet, label).is_some(), "planet: no {label}");
         }
-        assert!(height(&planet, "Rivers:") < height(&flat, "Rivers:"));
+        let rivers = [&planet, &flat].map(|shapes| height(shapes, "Rivers:").expect("no Rivers:"));
+        assert!(rivers[0] < rivers[1], "{rivers:?}");
 
         // The plates do not cover a planet yet: only the noise raises it.
-        let mut tectonic = State { ..state };
+        let mut tectonic = on_display(&state, MapShape::Planet);
         tectonic.settings.relief = ReliefSource::Tectonic;
         let shapes = shapes_of(State { ..tectonic });
         for label in ["Relief:", "Tectonic", "Iterations:", "Erosion:"] {
@@ -998,16 +1018,24 @@ mod tests {
         }
         let tectonic = click(tectonic, "Flat");
         assert_eq!(tectonic.settings.relief, ReliefSource::Tectonic);
-        let shapes = shapes_of(tectonic);
+        let shapes = shapes_of(on_display(&tectonic, MapShape::Flat));
         for label in ["Relief:", "Tectonic", "Iterations:", "Wind:", "Display:"] {
             assert!(height(&shapes, label).is_some(), "back to flat: no {label}");
         }
 
-        // Back to a flat map, the rows return with their values.
-        let state = click(state, "Flat");
+        // Back to a flat map, the rows return with their values: those of the generation
+        // at once, the display with the map.
+        let state = click(on_display(&state, MapShape::Planet), "Flat");
         assert_eq!(state.settings, before);
         assert!(state.in_relief && !state.regenerate);
-        let back = shapes_of(State { ..state });
+        let asked = shapes_of(State { ..state });
+        assert_eq!(
+            height(&asked, "Display:"),
+            None,
+            "the planet is still shown"
+        );
+        assert!(on_row(&asked, "Wind:", "37 %") && on_row(&asked, "Wind to:", "135°"));
+        let back = shapes_of(on_display(&state, MapShape::Flat));
         for label in FLAT_ONLY {
             assert_eq!(height(&back, label), height(&flat, label), "{label}");
         }
