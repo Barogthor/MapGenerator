@@ -209,13 +209,14 @@ fn near_fronts(
     /// Distance to the center of a tile, in map units, beyond which no boundary matters:
     /// reach of the widest profile, `SMOOTHING`, largest `BEND` and half a tile.
     const RANGE: f32 = 20.;
+    /// The same on a planet, whose tiles and bends have one more axis.
+    const PLANET_RANGE: f32 = 22.;
 
     let fronts: Vec<_> = fronts(graph, boundaries).collect();
     // Cubes on a planet: the tiles of a flat map all lie at the same height.
-    let depth = match graph.shape() {
-        MapShape::Flat => |_: f32| None,
-        MapShape::Planet => |z: f32| Some((z / TILE).floor() as i32),
-    };
+    let on_planet = graph.shape() == MapShape::Planet;
+    let depth = |z: f32| on_planet.then(|| (z / TILE).floor() as i32);
+    let range = if on_planet { PLANET_RANGE } else { RANGE };
     let mut tiles: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (id, region) in graph.regions.iter().enumerate() {
         let [x, y] = [region.site.x, region.site.y].map(|v| (v / TILE).floor() as i32);
@@ -225,7 +226,7 @@ fn near_fronts(
     let compute_tile = |(&(x, y, z), ids): (&(i32, i32, Option<i32>), &Vec<usize>)| {
         let z = z.map_or(0., |z| z as f32 + 0.5);
         let center = TILE * vec3(x as f32 + 0.5, y as f32 + 0.5, z);
-        let is_near = |front: &&Front| (front.middle - center).norm() < RANGE;
+        let is_near = |front: &&Front| (front.middle - center).norm() < range;
         let nearby: Vec<_> = fronts.iter().filter(is_near).copied().collect();
         let result = |&id: &usize| (id, compute(id, &graph.regions[id], &nearby));
         ids.iter().map(result).collect::<Vec<_>>()
@@ -376,6 +377,25 @@ impl ReliefNoise {
         }
     }
 
+    /// Move of the ranges at a `site: Vec3`, as a `Vec3` in map units.
+    fn bend_at(&self, site: Vec3) -> Vec3 {
+        /// Largest move along each axis, in map units.
+        const BEND: f32 = 3.;
+
+        let pos = site / MAP_HALF_EXTENT;
+        let [x, y] = self.bend.each_ref().map(|n| self.read(n, pos));
+        let z = self.bend_height.as_ref().map_or(0., |n| self.read(n, pos));
+        let bend = BEND * vec3(x, y, z);
+        match self.shape {
+            MapShape::Flat => bend,
+            // Along the surface: away from it, no boundary would be near any more.
+            MapShape::Planet => {
+                let up = site.normalize();
+                bend - up * bend.dot(&up)
+            }
+        }
+    }
+
     /// Reads one of its noises at a `pos: Vec3`, as a `f32`.
     fn read(&self, noise: &FastNoise, pos: Vec3) -> f32 {
         self.shape.noise(noise, pos)
@@ -389,8 +409,6 @@ fn region_growth(region: &Region, fronts: &[Front], noise: &ReliefNoise) -> f32 
     const ARC_GROWTH: f32 = 3.;
     /// Thickness lost in a rift at an intensity of 1 by a normal crust, in km.
     const RIFT_THINNING: f32 = 1.25;
-    /// Largest move of the ranges along each axis, in map units.
-    const BEND: f32 = 3.;
 
     let site = region.site;
     let pos = site / MAP_HALF_EXTENT;
@@ -403,12 +421,7 @@ fn region_growth(region: &Region, fronts: &[Front], noise: &ReliefNoise) -> f32 
         };
         return ARC_GROWTH * islands * from_frame * ARC.strength(site, region.plate, fronts);
     }
-    let [x, y] = noise.bend.each_ref().map(|n| noise.read(n, pos));
-    let z = noise
-        .bend_height
-        .as_ref()
-        .map_or(0., |n| noise.read(n, pos));
-    let bend = BEND * vec3(x, y, z);
+    let bend = noise.bend_at(site);
     // The boundaries are rather straight: the ranges would look like walls.
     let mountain = |profile: Profile| profile.strength(site + bend, region.plate, fronts);
     let variation = (0.8 + 1.2 * noise.read(&noise.growth, pos)).max(0.);
@@ -674,6 +687,21 @@ mod tests {
                     });
         }
         graph
+    }
+
+    #[test]
+    fn the_ranges_of_a_planet_bend_along_its_surface() {
+        let graph = generate(planet(1));
+        let noise = ReliefNoise::on(MapShape::Planet, 1);
+        let mut longest = 0f32;
+        for region in &graph.regions {
+            let bend = noise.bend_at(region.site);
+            // Any move towards the sky takes the ranges away from every boundary.
+            let rising = bend.dot(&region.site.normalize());
+            assert!(rising.abs() < 1e-4, "{rising} at {:?}", region.site);
+            longest = longest.max(bend.norm());
+        }
+        assert!(longest > 1., "nothing bends: {longest}");
     }
 
     #[test]

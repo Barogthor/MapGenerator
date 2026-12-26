@@ -217,14 +217,20 @@ mod tests {
         let differ = differ.filter(|(a, b)| a.elevation != b.elevation).count();
         assert!(differ > 7_900, "{differ} corners raised by the plates");
         assert_complete(&raised, "plates");
-        // Volcanoes and hotspots wait for their own story: their settings leave no trace.
+        // Volcanoes and hotspots wait for their own story, and no wind blows on a planet:
+        // their settings leave no trace.
         let volcanic = generate(MapSettings {
             volcano_share: 1.,
             hotspot_count: 3,
+            wind: 0.7,
+            wind_angle: 135.,
             ..tectonic
         });
         assert!(volcanic.volcanoes.is_empty(), "{:?}", volcanic.volcanoes);
-        assert!(volcanic == raised, "the volcanoes changed the planet");
+        assert!(
+            volcanic == raised,
+            "the volcanoes or the wind changed the planet"
+        );
     }
 
     #[test]
