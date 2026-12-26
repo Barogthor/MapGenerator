@@ -4,7 +4,8 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use egui::Rect;
-use math::glm::{vec3, Vec2};
+use math::glm::{rotate_vec3, vec3, Vec2, Vec3};
+use math::sphere::PLANET_RADIUS;
 use math::{Boundary, CameraSystem, Ortho, Perspective, RawMat4, Transform, TransformBuilder};
 
 use crate::relief::MAX_HEIGHT;
@@ -307,6 +308,139 @@ impl OrbitCamera {
     }
 }
 
+/// Perspective camera turning around a planet, always looking at its center: any point
+/// comes in front of it, the poles as well.
+pub struct PlanetCamera {
+    /// Direction from the center of the planet to the eye, of length 1.
+    towards_eye: Vec3,
+    /// Top of the view, of length 1, across the gaze.
+    up: Vec3,
+    /// From the center of the planet to the eye.
+    distance: f32,
+    /// Distance the whole planet is seen from.
+    whole: f32,
+    projection: Perspective,
+    /// Middle of the area left free for the planet, from -1 to 1 across the screen.
+    focus: Vec2,
+    /// `true` once the user has made a gesture: the framing is now theirs.
+    moved: bool,
+}
+
+impl Default for PlanetCamera {
+    /// Over the equator, the north up.
+    fn default() -> Self {
+        Self {
+            towards_eye: vec3(0., -1., 0.),
+            up: vec3(0., 0., 1.),
+            distance: Self::CLOSEST,
+            whole: Self::CLOSEST,
+            projection: Perspective {
+                near: 0.2,
+                ..Perspective::default()
+            },
+            focus: Vec2::zeros(),
+            moved: false,
+        }
+    }
+}
+
+impl PlanetCamera {
+    /// Radius of a planet whose relief would be the highest everywhere.
+    const HIGHEST: f32 = PLANET_RADIUS + MAX_HEIGHT;
+    /// Closest distance to the center: over the highest summit.
+    const CLOSEST: f32 = Self::HIGHEST + 0.5;
+    /// Farthest distance, relative to that the whole planet is seen from.
+    const FARTHEST: f32 = 1.5;
+
+    /// Shows the whole planet in the `free: Rect` area of the `screen: Rect`, until the
+    /// user makes a gesture. To call at each frame: the window and the panels may change.
+    pub fn follow(&mut self, free: Rect, screen: Rect) {
+        if !free.is_positive() {
+            return;
+        }
+        let focus = 2. * (free.center() - screen.center()) / screen.size();
+        self.focus = Vec2::new(focus.x, -focus.y);
+        self.projection.aspect = screen.aspect_ratio();
+        // The planet is round: the tightest side of the free area decides.
+        let free_share = free.size() / screen.size();
+        let tightest = free_share.y.min(free_share.x * self.projection.aspect);
+        let slope = (self.projection.fov / 2.).tan() * tightest;
+        // Sine of the angle the planet is seen under, from its center to its rim.
+        let rim = slope / (1. + slope * slope).sqrt();
+        self.whole = Self::HIGHEST * (1. + FRAME_MARGIN) / rim;
+        if !self.moved {
+            self.distance = self.whole;
+        }
+        self.settle();
+    }
+
+    /// Brings the camera back within its bounds: over the relief, the planet in sight.
+    fn settle(&mut self) {
+        let farthest = (Self::FARTHEST * self.whole).max(Self::CLOSEST);
+        self.distance = self.distance.clamp(Self::CLOSEST, farthest);
+    }
+
+    /// Height of the eye over the sea.
+    fn height(&self) -> f32 {
+        self.distance - PLANET_RADIUS
+    }
+
+    /// Returns the length on the screen of a map unit of the sea right under the camera,
+    /// as a `f32` in the unit of the `screen_height: f32`.
+    pub fn pixels_per_unit(&self, screen_height: f32) -> f32 {
+        screen_height / (2. * self.height() * (self.projection.fov / 2.).tan())
+    }
+
+    /// Turns the planet by `offset: Vec2`, as dragging it does: its surface in front of the
+    /// camera goes to the right, and down the screen. In radians when the whole planet is
+    /// in sight, and less from closer: the surface follows the mouse as fast at any distance.
+    pub fn turn(&mut self, offset: Vec2) {
+        self.moved = true;
+        let whole = (self.whole - PLANET_RADIUS).max(f32::EPSILON);
+        let offset = offset * (self.height() / whole).min(1.);
+        let right = self.up.cross(&self.towards_eye);
+        // The eye goes the other way: to the left, and up.
+        let turn = -(self.up * offset.x + right * offset.y);
+        let Some(axis) = turn.try_normalize(f32::EPSILON) else {
+            return;
+        };
+        let towards_eye = rotate_vec3(&self.towards_eye, turn.norm(), &axis).normalize();
+        let up = rotate_vec3(&self.up, turn.norm(), &axis);
+        // Keeps the top of the view across the gaze, turn after turn.
+        self.up = (up - towards_eye * up.dot(&towards_eye)).normalize();
+        self.towards_eye = towards_eye;
+    }
+
+    /// Goes closer to the surface when `step: f32` is positive, farther when negative: at
+    /// each unit, about 2.7 times closer to the sea. Never under the highest summit.
+    pub fn approach(&mut self, step: f32) {
+        self.moved = true;
+        self.distance = PLANET_RADIUS + self.height() * (-step).exp();
+        self.settle();
+    }
+
+    fn system(&self) -> CameraSystem {
+        CameraSystem {
+            pos: self.towards_eye * self.distance,
+            front: -self.towards_eye,
+            up: self.up,
+        }
+    }
+
+    /// Returns the view and projection matrix, as a `RawMat4`.
+    pub fn view_projection(&self) -> RawMat4 {
+        // Slides the image to the free area, without changing the perspective.
+        let mut slide = Transform::new();
+        slide.translate(self.focus.x, self.focus.y, 0.);
+        let projection = Perspective {
+            // Every point of the planet, the far side as well.
+            far: self.distance + Self::HIGHEST + 1.,
+            ..self.projection
+        };
+        (slide.get() * projection.get() * self.system().view()).into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,9 +451,8 @@ mod tests {
     use crate::view::View;
     use crate::{outlines_fit, show_window, State};
     use egui::{pos2, vec2, Context, RawInput};
-    use math::glm::{vec4, Mat4, Vec3};
+    use math::glm::{vec4, Mat4};
     use math::map::{new_map, Map, MapSettings, ReliefSource, TESTED_SIZES};
-    use math::sphere::PLANET_RADIUS;
 
     /// Windows in points: the default one, a smaller one, and the default one
     /// on a screen scaled to 150 %.
@@ -917,7 +1050,7 @@ mod tests {
         camera.approach(1000.);
         assert!((camera.system().pos.norm() - height).abs() < 1e-3);
         // At any distance, the surface follows the mouse as fast.
-        let mut shift = |camera: &mut PlanetCamera| {
+        let shift = |camera: &mut PlanetCamera| {
             let front = camera.system().pos.normalize() * PLANET_RADIUS;
             let before = at(camera, front).unwrap();
             camera.turn(Vec2::new(0.01, 0.));

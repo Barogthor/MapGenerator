@@ -3,6 +3,324 @@
 //!
 //! The sea is at `PLANET_RADIUS` from the center, whatever its level.
 
+use std::iter::once;
+
+use math::biomes::FRESH_WATER_COLOR;
+use math::color::PresetColors;
+use math::glm::Vec3;
+use math::graph::{MapGraph, Region};
+use math::map::Map;
+
+use crate::edges::EdgeLines;
+use crate::mesh::{
+    edge_corners, outlined_edges, river_width, FanMesh, IndexedMesh, MapColors, MapMesh,
+};
+use crate::relief::{height_above_sea, lit_from, LIGHT};
+use crate::view::View;
+use crate::VertexColor;
+
+/// Builds what is drawn for a planet in a given `View`: a `MapMesh` whose layers, sites and
+/// outlines lie exactly on the ground, along the same irregular edges.
+pub fn globe_mesh(map: &Map, view: View) -> MapMesh {
+    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
+    MapMesh {
+        ground: globe.ground(|region| view.color(region, map.settings())),
+        layers: globe.layers(view, map.cell_side()),
+        sites: globe.sites(),
+        outlines: globe.outlines(),
+    }
+}
+
+/// Builds what a `View` changes in the `globe_mesh` of a planet, as a `MapColors`.
+pub fn globe_colors(map: &Map, view: View) -> MapColors {
+    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
+    let ground = globe.ground(|region| view.color(region, map.settings()));
+    MapColors {
+        ground: ground.vertices,
+        layers: globe.layers(view, map.cell_side()),
+    }
+}
+
+/// Slope of the ground at a point of the planet: its normal, without the part which only
+/// comes from the roundness of the planet.
+#[derive(Clone, Copy, Default)]
+struct Slope {
+    /// Part of the normal along the ground.
+    along: Vec3,
+    /// Part of the normal away from the center of the planet.
+    up: f32,
+}
+
+impl Slope {
+    /// Slope of a triangle of the ground, the larger the more it counts: `raised` is the
+    /// triangle, `level` the same one at the sea level.
+    fn of(raised: [Vec3; 3], level: [Vec3; 3]) -> Self {
+        let normal = |[a, b, c]: [Vec3; 3]| (b - a).cross(&(c - a));
+        let (normal, up) = (normal(raised), normal(level).normalize());
+        let height = normal.dot(&up);
+        Self {
+            along: normal - up * height,
+            up: height,
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.along += other.along;
+        self.up += other.up;
+    }
+
+    /// The same slope, as a direction: the size of the cells around does not count.
+    fn direction(self) -> Self {
+        let length = (self.along.norm_squared() + self.up * self.up).sqrt();
+        match length > f32::EPSILON {
+            true => self.mixed(Self::default(), 1. / length, 0.),
+            false => Self::default(),
+        }
+    }
+
+    /// Sum of two slopes, each with its weight.
+    fn mixed(self, other: Self, weight: f32, other_weight: f32) -> Self {
+        Self {
+            along: self.along * weight + other.along * other_weight,
+            up: self.up * weight + other.up * other_weight,
+        }
+    }
+
+    /// Normal of the ground at a `place: Vec3` of the planet: straight away from its center
+    /// on a flat ground, at the poles as anywhere else.
+    fn normal_at(self, place: Vec3) -> Vec3 {
+        self.along + place.normalize() * self.up
+    }
+}
+
+/// Direction the light comes from at a `place: Vec3` of the planet, as a `Vec3`: the same
+/// everywhere for who stands there, the north being towards the z axis.
+fn light_at(place: Vec3) -> Vec3 {
+    let up = place.normalize();
+    // Right at a pole, any direction is the east.
+    let east = Vec3::z().cross(&up).try_normalize(1e-6);
+    let east = east.unwrap_or_else(Vec3::x);
+    let north = up.cross(&east);
+    east * LIGHT[0] + north * LIGHT[1] + up * LIGHT[2]
+}
+
+/// A planet in relief: the land raised away from its center, a single height per site and
+/// per corner, from which those of the points between two corners follow.
+struct Globe<'a> {
+    edges: EdgeLines<'a>,
+    graph: &'a MapGraph,
+    /// Number of segments of every edge.
+    segments: usize,
+    sites: Vec<Vec3>,
+    corners: Vec<Vec3>,
+    /// Points around the regions, one region after the other: kept, as breaking the edges
+    /// is slow.
+    points: Vec<Vec3>,
+    /// Where the points of each region start in `points`, then where the last ones end.
+    starts: Vec<usize>,
+}
+
+impl<'a> Globe<'a> {
+    /// Raises the land of the planet of the `EdgeLines` over its `sea_level: f32`. The
+    /// water stays where the graph has it: on the sphere.
+    fn new(edges: EdgeLines<'a>, sea_level: f32) -> Self {
+        let graph = edges.graph();
+        let raised = |place: Vec3, elevation: f32| {
+            place * (1. + height_above_sea(elevation, sea_level) / place.norm())
+        };
+        let sites = graph.regions.iter().map(|region| match region.water {
+            true => region.site,
+            false => raised(region.site, region.elevation),
+        });
+        let corners = graph.corners.iter().map(|corner| {
+            let mut touches = corner.touches.iter().map(|&r| &graph.regions[r]);
+            match touches.any(|region| region.water) {
+                true => corner.pos,
+                false => raised(corner.pos, corner.elevation),
+            }
+        });
+        let count: usize = graph.regions.iter().map(|r| r.corners.len()).sum();
+        let mut globe = Self {
+            edges,
+            graph,
+            segments: edges.segments(),
+            sites: sites.collect(),
+            corners: corners.collect(),
+            points: Vec::with_capacity(edges.segments() * count),
+            starts: vec![0],
+        };
+        for region in &graph.regions {
+            for ends in edge_corners(region) {
+                globe.points.push(globe.corners[ends[0]]);
+                let between: Vec<_> = globe.between(ends).collect();
+                globe.points.extend(between);
+            }
+            globe.starts.push(globe.points.len());
+        }
+        globe
+    }
+
+    /// Points of an edge between its two corners, given by their ids: on its irregular
+    /// line, as high as the straight edge as far along it. The same seen from both cells.
+    fn between(&self, ends: [usize; 2]) -> impl Iterator<Item = Vec3> + '_ {
+        let [from, to] = ends.map(|corner| self.corners[corner].norm());
+        let points = self.edges.between_on_sphere(ends).zip(self.ratios());
+        points.map(move |(point, ratio)| {
+            let radius = from * (1. - ratio) + to * ratio;
+            point * (radius / point.norm())
+        })
+    }
+
+    /// Where the points between two corners are along their edge, from 0 to 1: a `f32` each.
+    fn ratios(&self) -> impl Iterator<Item = f32> {
+        let segments = self.segments;
+        (1..segments).map(move |i| i as f32 / segments as f32)
+    }
+
+    /// Points around a region, counterclockwise seen from outside, from its first corner.
+    fn outline(&self, region: usize) -> &[Vec3] {
+        &self.points[self.starts[region]..self.starts[region + 1]]
+    }
+
+    /// Fills every region like `region_triangles`, in relief and in the light of each
+    /// place: an `IndexedMesh` of triangles turned outwards. The water keeps the color
+    /// given by `color`.
+    fn ground(&self, color: impl Fn(&Region) -> [f32; 3]) -> IndexedMesh {
+        // Slope of the land at each site and corner, from the triangles along straight
+        // edges: those along the irregular ones would crease the ground.
+        let mut site_slopes = vec![Slope::default(); self.sites.len()];
+        let mut corner_slopes = vec![Slope::default(); self.corners.len()];
+        for (id, region) in self.graph.regions.iter().enumerate() {
+            if region.water {
+                continue;
+            }
+            for [from, to] in edge_corners(region) {
+                let raised = [self.sites[id], self.corners[from], self.corners[to]];
+                let corners = &self.graph.corners;
+                let level = [region.site, corners[from].pos, corners[to].pos];
+                let slope = Slope::of(raised, level);
+                site_slopes[id].add(slope);
+                corner_slopes[from].add(slope);
+                corner_slopes[to].add(slope);
+            }
+        }
+
+        let mut ground = FanMesh::new(self.graph, self.segments);
+        for (id, region) in self.graph.regions.iter().enumerate() {
+            let color = color(region);
+            let sides = self.outline(id).chunks(self.segments);
+            let outline = sides.zip(edge_corners(region)).flat_map(|(points, ends)| {
+                let [from, to] = ends.map(|corner| corner_slopes[corner].direction());
+                let between = self
+                    .ratios()
+                    .map(move |ratio| from.mixed(to, 1. - ratio, ratio));
+                points.iter().copied().zip(once(from).chain(between))
+            });
+            let points = once((self.sites[id], site_slopes[id])).chain(outline);
+            ground.push(points.map(|(point, slope)| {
+                let color = match region.water {
+                    true => color,
+                    false => lit_from(color, slope.normal_at(point), light_at(point)),
+                };
+                VertexColor::new(point.x, point.y, point.z, color)
+            }));
+        }
+        ground.finish()
+    }
+
+    /// Site of every region, one `VertexColor` each, on its ground.
+    fn sites(&self) -> Vec<VertexColor> {
+        let color = PresetColors::RED.into();
+        let sites = self.sites.iter();
+        sites
+            .map(|site| VertexColor::new(site.x, site.y, site.z, color))
+            .collect()
+    }
+
+    /// Outlines every region like `region_outlines`, on the ground: an `IndexedMesh` of one
+    /// line per segment, each edge once. A planet has no frame.
+    fn outlines(&self) -> IndexedMesh {
+        let vertex =
+            |point: Vec3| VertexColor::new(point.x, point.y, point.z, PresetColors::BLACK.into());
+        let mut vertices: Vec<_> = self.corners.iter().map(|&corner| vertex(corner)).collect();
+        let mut indices = vec![];
+        for ends in outlined_edges(self.graph) {
+            let mut from = ends[0] as u32;
+            for point in self.between(ends) {
+                let to = vertices.len() as u32;
+                vertices.push(vertex(point));
+                indices.extend([from, to]);
+                from = to;
+            }
+            indices.extend([from, ends[1] as u32]);
+        }
+        IndexedMesh { vertices, indices }
+    }
+
+    /// Triangles of what runs over the regions in a `View`, as a `Vec<VertexColor>`: the
+    /// rivers. The plates do not cover a planet yet: their view has nothing more to show.
+    fn layers(&self, view: View, cell_side: f32) -> Vec<VertexColor> {
+        match view {
+            View::Plates => vec![],
+            View::Biomes | View::Elevation => self.rivers(cell_side),
+        }
+    }
+
+    /// Draws the rivers on the ground: a `Vec<VertexColor>` of triangles turned outwards,
+    /// along the irregular line of every edge a river flows down. Each one lies on a
+    /// triangle of the ground, so that nothing has to be cut. `cell_side: f32` is the side
+    /// of a cell in map units.
+    fn rivers(&self, cell_side: f32) -> Vec<VertexColor> {
+        let mut vertices = vec![];
+        let corners = self.graph.corners.iter().enumerate();
+        for (id, corner) in corners.filter(|(_, corner)| corner.river_flow > 0) {
+            let Some(next) = corner.downhill else {
+                continue;
+            };
+            let half_width = river_width(corner.river_flow, cell_side) / 2.;
+            let other = &self.graph.corners[next];
+            // The bank of the river in each of the two cells along the edge.
+            let banks = corner.touches.iter().filter(|r| other.touches.contains(r));
+            for &region in banks {
+                self.bank(region, [id, next], half_width, &mut vertices);
+            }
+        }
+        let color: [f32; 3] = FRESH_WATER_COLOR.into();
+        let vertices = vertices.into_iter();
+        vertices
+            .map(|point| VertexColor::new(point.x, point.y, point.z, color))
+            .collect()
+    }
+
+    /// Adds the half of a river lying in a region, along its edge between two corners given
+    /// by their ids: `half_width: f32` wide towards its site, and rounded at both ends.
+    fn bank(&self, region: usize, ends: [usize; 2], half_width: f32, triangles: &mut Vec<Vec3>) {
+        let mut sides = edge_corners(&self.graph.regions[region]);
+        let side = sides.position(|[from, to]| [from, to] == ends || [to, from] == ends);
+        let Some(side) = side else {
+            return;
+        };
+        let (site, outline) = (self.sites[region], self.outline(region));
+        // Points of the edge around the site, then the one before and the one after it.
+        let count = outline.len();
+        let at = |i: usize| outline[(side * self.segments + i) % count];
+        // As far as the river goes from a point of its edge towards another point.
+        let reach = |from: Vec3, towards: Vec3| {
+            let way = towards - from;
+            from + way * (half_width / way.norm().max(f32::MIN_POSITIVE)).min(1.)
+        };
+        for i in 0..self.segments {
+            let (from, to) = (at(i), at(i + 1));
+            let (inner_from, inner_to) = (reach(from, site), reach(to, site));
+            triangles.extend([from, to, inner_to, from, inner_to, inner_from]);
+        }
+        let (first, last) = (at(0), at(self.segments));
+        let (before, after) = (at(count - 1), at(self.segments + 1));
+        triangles.extend([first, reach(first, site), reach(first, before)]);
+        triangles.extend([last, reach(last, after), reach(last, site)]);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashMap;
@@ -282,10 +600,11 @@ pub(crate) mod tests {
                 let points = [0, 1, 2].map(|i| position(&triangle[i]));
                 ground.assert_holds(&points, &format!("{name}: river"));
                 let [a, b, c] = points;
-                let outwards = (b - a).cross(&(c - a)).dot(&(a + b + c));
+                let outwards = (b - a).cross(&(c - a)).dot(&(a + b + c).normalize()) / 2.;
+                // As for the ground: nothing is left of a triangle between two close corners.
                 assert!(
-                    outwards >= 0.,
-                    "{name}: a river seen from inside the planet"
+                    outwards > -1e-5,
+                    "{name}: a river seen from inside the planet, {outwards} at {a:?}"
                 );
                 let color: [f32; 3] = FRESH_WATER_COLOR.into();
                 assert!(triangle.iter().all(|vertex| vertex.color == color));

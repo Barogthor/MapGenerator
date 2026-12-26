@@ -40,13 +40,13 @@ pub struct Job {
 
 impl Job {
     /// Returns the `Job` the interface asks for, if any: another map when
-    /// `State::regenerate`, taken here, or the `shown: &Arc<Map>` in the view and the
+    /// `State::regenerate`, taken here, from `State::next_settings`, or the `shown: &Arc<Map>` in the view and the
     /// display of the `State` when they differ from the `drawn: (View, bool)` ones.
     pub fn next(state: &mut State, shown: &Arc<Map>, drawn: (View, bool)) -> Option<Self> {
         if !state.regenerate && (state.view, state.in_relief) == drawn {
             return None;
         }
-        let settings = std::mem::take(&mut state.regenerate).then_some(state.settings);
+        let settings = std::mem::take(&mut state.regenerate).then(|| state.next_settings());
         Some(Self {
             map: shown.clone(),
             colors_only: settings.is_none() && state.in_relief == drawn.1,

@@ -72,11 +72,7 @@ impl<'a> Relief<'a> {
     /// water is flat, and so is the rim of the map: nothing shows below it.
     fn new(edges: EdgeLines<'a>, sea_level: f32) -> Self {
         let graph = edges.graph();
-        let height = |elevation: f32| {
-            // Avoids 0 / 0 when the sea level is the highest elevation.
-            let above = (elevation - sea_level) / (1. - sea_level).max(f32::EPSILON);
-            MAX_HEIGHT * above.clamp(0., 1.)
-        };
+        let height = |elevation: f32| height_above_sea(elevation, sea_level);
         let sites = graph.regions.iter().map(|region| {
             let height = if region.water {
                 0.
@@ -288,11 +284,26 @@ impl<'a> Relief<'a> {
     }
 }
 
+/// Height of the land above the sea, as a `f32` in map units up to `MAX_HEIGHT`, from its
+/// `elevation: f32` and the `sea_level: f32` of the map: null at the sea level and under it.
+pub(crate) fn height_above_sea(elevation: f32, sea_level: f32) -> f32 {
+    // Avoids 0 / 0 when the sea level is the highest elevation.
+    let above = (elevation - sea_level) / (1. - sea_level).max(f32::EPSILON);
+    MAX_HEIGHT * above.clamp(0., 1.)
+}
+
+/// Direction the light comes from: the north-west, to the east, the north and the sky.
+pub(crate) const LIGHT: [f32; 3] = [-0.6, 0.45, 0.65];
+
 /// Color of the land in the light, brighter on the slopes turned to it: a `[f32; 3]`.
 /// A flat ground keeps its `color: [f32; 3]`.
 fn lit(color: [f32; 3], normal: Vec3) -> [f32; 3] {
-    /// Direction the light comes from: the north-west.
-    const LIGHT: [f32; 3] = [-0.6, 0.45, 0.65];
+    lit_from(color, normal, Vec3::from(LIGHT))
+}
+
+/// Color of the land in a light coming from `light: Vec3`, whose height over the ground
+/// is `LIGHT[2]`: see `lit`.
+pub(crate) fn lit_from(color: [f32; 3], normal: Vec3, light: Vec3) -> [f32; 3] {
     /// Share of the light coming from everywhere.
     const AMBIENT: f32 = 0.35;
 
@@ -300,7 +311,7 @@ fn lit(color: [f32; 3], normal: Vec3) -> [f32; 3] {
     if normal == Vec3::zeros() {
         return color;
     }
-    let facing = normal.dot(&Vec3::from(LIGHT)).max(0.) / LIGHT[2];
+    let facing = normal.dot(&light).max(0.) / LIGHT[2];
     let light = AMBIENT + (1. - AMBIENT) * facing;
     color.map(|channel| (channel * light).min(1.))
 }

@@ -7,10 +7,11 @@ use math::biomes::FRESH_WATER_COLOR;
 use math::color::PresetColors;
 use math::glm::{Vec2, Vec3};
 use math::graph::{MapGraph, Region};
-use math::map::Map;
+use math::map::{Map, MapShape};
 use math::Boundary;
 
 use crate::edges::EdgeLines;
+use crate::globe::{globe_colors, globe_mesh};
 use crate::relief::{relief_colors, relief_mesh};
 use crate::view::{boundary_color, volcano_color, View};
 use crate::VertexColor;
@@ -71,8 +72,11 @@ pub struct MapColors {
 
 impl MapColors {
     /// Builds what a `View` changes in the `MapMesh` of a `Map`: in relief (3D) when
-    /// `in_relief: bool`, from above (2D) otherwise.
+    /// `in_relief: bool`, from above (2D) otherwise. A planet is always a globe.
     pub fn new(map: &Map, view: View, in_relief: bool) -> Self {
+        if map.settings().shape == MapShape::Planet {
+            return globe_colors(map, view);
+        }
         if in_relief {
             return relief_colors(map, view);
         }
@@ -87,8 +91,11 @@ impl MapColors {
 
 impl MapMesh {
     /// Builds what is drawn for a `Map` in a `View`: in relief (3D) when
-    /// `in_relief: bool`, from above (2D) otherwise.
+    /// `in_relief: bool`, from above (2D) otherwise. A planet is always a globe.
     pub fn new(map: &Map, view: View, in_relief: bool) -> Self {
+        if map.settings().shape == MapShape::Planet {
+            return globe_mesh(map, view);
+        }
         if in_relief {
             relief_mesh(map, view)
         } else {
@@ -436,7 +443,7 @@ fn thick_line(
 
 /// Width of a river, in map units: its section grows like its flow, until it
 /// fills a cell.
-fn river_width(flow: u32, cell_side: f32) -> f32 {
+pub(crate) fn river_width(flow: u32, cell_side: f32) -> f32 {
     (0.12 * (flow as f32).sqrt()).min(cell_side)
 }
 

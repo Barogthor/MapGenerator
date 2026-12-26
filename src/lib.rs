@@ -9,7 +9,7 @@ use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
 use math::color::PresetColors;
 use math::erosion::EROSIONS;
-use math::map::{DistanceFn, MapSettings, ReliefSource, ReshapingFn, MAP_SIZES};
+use math::map::{DistanceFn, MapSettings, MapShape, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use math::tectonics::{EPOCHS, ITERATIONS};
 use math::volcanoes::{HOTSPOT_COUNTS, VOLCANO_SHARES};
@@ -135,6 +135,8 @@ pub struct State {
     pub work: Work,
     /// Settings of the next generation.
     pub settings: MapSettings,
+    /// Shape of the map on display: a planet is always shown as a globe.
+    pub shown: MapShape,
 }
 
 impl Default for State {
@@ -159,6 +161,22 @@ impl Default for State {
                 wind: 0.7,
                 ..MapSettings::default()
             },
+            shown: MapShape::Flat,
+        }
+    }
+}
+
+impl State {
+    /// Settings the next map is generated from, as a `MapSettings`: those of the interface,
+    /// except that the noise alone raises a planet, which the plates do not cover yet.
+    pub fn next_settings(&self) -> MapSettings {
+        let relief = match self.settings.shape {
+            MapShape::Planet => ReliefSource::Noise,
+            MapShape::Flat => self.settings.relief,
+        };
+        MapSettings {
+            relief,
+            ..self.settings
         }
     }
 }
@@ -352,12 +370,24 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         }
     });
     ui.end_row();
-    ui.add(label("Display"));
+    // A planet has no other display than its globe.
+    if state.shown == MapShape::Flat {
+        ui.add(label("Display"));
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut state.in_relief, false, "2D");
+            ui.selectable_value(&mut state.in_relief, true, "3D");
+        });
+        ui.end_row();
+    }
+    ui.add(label("Shape"));
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut state.in_relief, false, "2D");
-        ui.selectable_value(&mut state.in_relief, true, "3D");
+        for shape in [MapShape::Flat, MapShape::Planet] {
+            ui.selectable_value(&mut state.settings.shape, shape, format!("{shape:?}"));
+        }
     });
     ui.end_row();
+    // What the next map has no use for is hidden, and keeps its value.
+    let flat = state.settings.shape == MapShape::Flat;
     ui.add(label("Size"));
     egui::ComboBox::from_id_salt("size")
         .selected_text(state.settings.size.to_string())
@@ -367,16 +397,19 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
             }
         });
     ui.end_row();
-    ui.add(label("Relief"));
-    ui.horizontal(|ui| {
-        for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
-            ui.selectable_value(&mut state.settings.relief, relief, format!("{relief:?}"));
+    // The noise alone raises a planet, without distance nor reshaping.
+    if flat {
+        ui.add(label("Relief"));
+        ui.horizontal(|ui| {
+            for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
+                ui.selectable_value(&mut state.settings.relief, relief, format!("{relief:?}"));
+            }
+        });
+        ui.end_row();
+        match state.settings.relief {
+            ReliefSource::Tectonic => show_growth_widgets(ui, state),
+            ReliefSource::Noise => show_noise_widgets(ui, state),
         }
-    });
-    ui.end_row();
-    match state.settings.relief {
-        ReliefSource::Tectonic => show_growth_widgets(ui, state),
-        ReliefSource::Noise => show_noise_widgets(ui, state),
     }
     ui.add(label("Sea level"));
     ui.add(egui::Slider::new(&mut state.settings.sea_level, 0.0..=1.0).step_by(0.01));
@@ -396,16 +429,19 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         CONTINENT_SHARES,
     ));
     ui.end_row();
-    ui.add(label("Wind"));
-    ui.add(percentage_slider(&mut state.settings.wind, WINDS));
-    ui.end_row();
-    ui.add(label("Wind to"));
-    ui.add(
-        egui::Slider::new(&mut state.settings.wind_angle, WIND_ANGLES)
-            .step_by(1.)
-            .suffix("°"),
-    );
-    ui.end_row();
+    // No wind blows on a planet.
+    if flat {
+        ui.add(label("Wind"));
+        ui.add(percentage_slider(&mut state.settings.wind, WINDS));
+        ui.end_row();
+        ui.add(label("Wind to"));
+        ui.add(
+            egui::Slider::new(&mut state.settings.wind_angle, WIND_ANGLES)
+                .step_by(1.)
+                .suffix("°"),
+        );
+        ui.end_row();
+    }
 }
 
 /// A color of the map, in the interface.
@@ -540,7 +576,8 @@ fn compass_direction(angle: f32, heading: f32) -> egui::Vec2 {
 /// Draws a compass in the top right corner of the `free: Rect` area left to the map, turned
 /// with the `heading: f32` of the gaze, in radians clockwise from the north: 0 from above.
 /// Its arrow follows the wind of the `drawn: &MapSettings` of the map, when it has one; a
-/// faint one shows that of the `next: &MapSettings` generation while it differs.
+/// faint one shows that of the `next: &MapSettings` generation while it differs. A planet
+/// has neither wind nor compass.
 pub fn show_compass(
     egui: &Context,
     free: Rect,
@@ -550,7 +587,8 @@ pub fn show_compass(
 ) {
     let margin = COMPASS_RADIUS + 26.;
     let center = free.right_top() + egui::vec2(-margin, margin);
-    if !free.contains(center + egui::vec2(-margin, margin)) {
+    let room = free.contains(center + egui::vec2(-margin, margin));
+    if !room || drawn.shape == MapShape::Planet {
         return;
     }
     let painter = egui.layer_painter(egui::LayerId::background());
@@ -577,10 +615,11 @@ pub fn show_compass(
         let half = (COMPASS_RADIUS - 8.) * compass_direction(settings.wind_angle, heading);
         painter.arrow(center - half, 2. * half, egui::Stroke::new(2.5_f32, color));
     };
-    if next.wind > 0. && (drawn.wind == 0. || next.wind_angle != drawn.wind_angle) {
+    let windy = |settings: &MapSettings| settings.shape == MapShape::Flat && settings.wind > 0.;
+    if windy(next) && (!windy(drawn) || next.wind_angle != drawn.wind_angle) {
         arrow(next, Color32::from_white_alpha(70));
     }
-    if drawn.wind > 0. {
+    if windy(drawn) {
         arrow(drawn, swatch_color(math::biomes::FRESH_WATER_COLOR.into()));
     }
 }
@@ -589,7 +628,6 @@ pub fn show_compass(
 mod tests {
     use super::*;
     use egui::{pos2, vec2, RawInput, Shape};
-    use math::map::MapShape;
 
     /// Shapes drawn by the real interface in a `View`.
     fn shapes(view: View) -> Vec<Shape> {
