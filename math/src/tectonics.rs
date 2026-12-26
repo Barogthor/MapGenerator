@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, ops::RangeInclusive, thread};
 
 use bracket_noise::prelude::FastNoise;
-use nalgebra_glm::Vec2;
+use nalgebra_glm::{vec3, Vec3};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use crate::boundaries::{
@@ -217,7 +217,7 @@ fn near_fronts(
         tiles.entry((x, y)).or_default().push(id);
     }
     let compute_tile = |(&(x, y), ids): (&(i32, i32), &Vec<usize>)| {
-        let center = TILE * Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+        let center = TILE * vec3(x as f32 + 0.5, y as f32 + 0.5, 0.);
         let is_near = |front: &&Front| (front.middle - center).norm() < RANGE;
         let nearby: Vec<_> = fronts.iter().filter(is_near).copied().collect();
         let result = |&id: &usize| (id, compute(id, &graph.regions[id], &nearby));
@@ -243,7 +243,7 @@ fn near_fronts(
 /// An edge between two plates.
 #[derive(Clone, Copy)]
 struct Front {
-    middle: Vec2,
+    middle: Vec3,
     /// Id of the plate and boundary of each side.
     sides: [(usize, PlateBoundary); 2],
 }
@@ -260,9 +260,9 @@ impl Front {
     }
 }
 
-/// Distance from a `point: Vec2` of a plate to the nearest front where it undergoes a
+/// Distance from a `point: Vec3` of a plate to the nearest front where it undergoes a
 /// `BoundaryKind`, in map units. Infinite without any.
-fn distance_to(kind: BoundaryKind, point: Vec2, plate: usize, fronts: &[Front]) -> f32 {
+fn distance_to(kind: BoundaryKind, point: Vec3, plate: usize, fronts: &[Front]) -> f32 {
     let concerned = fronts.iter();
     let concerned = concerned.filter(|front| front.intensity(kind, plate) > 0.);
     let squares = concerned.map(|front| (front.middle - point).norm_squared());
@@ -310,10 +310,10 @@ impl Profile {
         }
     }
 
-    /// Strength at a `point: Vec2` of a plate, in the unit of the intensities. These are
+    /// Strength at a `point: Vec3` of a plate, in the unit of the intensities. These are
     /// averaged over the boundaries around, whatever their kind: a few odd cells hardly
     /// count, and a range tapers off at its ends.
-    fn strength(&self, point: Vec2, plate: usize, fronts: &[Front]) -> f32 {
+    fn strength(&self, point: Vec3, plate: usize, fronts: &[Front]) -> f32 {
         /// How much farther than the nearest edge the others count, in map units.
         const SMOOTHING: f32 = 5.5;
 
@@ -377,7 +377,7 @@ fn region_growth(region: &Region, fronts: &[Front], noise: &ReliefNoise) -> f32 
         return ARC_GROWTH * islands * from_frame * ARC.strength(site, region.plate, fronts);
     }
     let [x, y] = noise.bend.each_ref().map(|n| n.get_noise(pos.x, pos.y));
-    let bend = BEND * Vec2::new(x, y);
+    let bend = BEND * vec3(x, y, 0.);
     // The boundaries are rather straight: the ranges would look like walls.
     let mountain = |profile: Profile| profile.strength(site + bend, region.plate, fronts);
     let variation = (0.8 + 1.2 * noise.growth.get_noise(pos.x, pos.y)).max(0.);
@@ -568,12 +568,12 @@ mod tests {
     /// Continent on the left, ocean on the right, both going together at a speed of 1.
     fn coast(map: &MapGraph) -> MapGraph {
         let left = Plate {
-            velocity: Vec2::new(1., 0.),
+            velocity: vec3(1., 0., 0.),
             ..Plate::default()
         };
         two_plates(
             map,
-            Vec2::new(1., 0.),
+            vec3(1., 0., 0.),
             |plate, _| plate == 0,
             [left, Plate::default()],
         )
@@ -622,7 +622,7 @@ mod tests {
     /// Elevation of the middle of a vertical boundary between two continents, where the
     /// cells within `half_length` of it undergo `odd` and the others `usual`.
     fn mixed_boundary(usual: BoundaryKind, odd: BoundaryKind, half_length: f32) -> f32 {
-        let across = Vec2::new(1., 0.);
+        let across = vec3(1., 0., 0.);
         let still = [Plate::default(); 2];
         let elevations = (1..=6).map(|seed| {
             let mut graph = two_plates(&generate(small(seed)), across, |_, _| true, still);
@@ -674,7 +674,7 @@ mod tests {
         let mut crest = vec![];
         for seed in 1..=4 {
             let map = generate(small(seed));
-            let mut graph = two_plates(&map, Vec2::new(1., 0.), |_, _| true, still);
+            let mut graph = two_plates(&map, vec3(1., 0., 0.), |_, _| true, still);
             for region in &mut graph.regions {
                 if let Some(boundary) = &mut region.boundary {
                     boundary.kind = Collision;
@@ -796,12 +796,12 @@ mod tests {
     /// boundary, and its boundaries when both halves crash into each other, then slide.
     fn crash(map: &MapGraph, radius: f32) -> (MapGraph, [Boundaries; 2]) {
         let plate = |x, y| Plate {
-            velocity: Vec2::new(x, y),
+            velocity: vec3(x, y, 0.),
             ..Plate::default()
         };
         let still = Plate::default();
-        let across = Vec2::new(1., 0.);
-        let land = |_, site: Vec2| site.norm() < radius;
+        let across = vec3(1., 0., 0.);
+        let land = |_, site: Vec3| site.norm() < radius;
         let graph = two_plates(map, across, land, [plate(1., 0.), still]);
         let boundaries = [plate(1., 0.), plate(0., 1.)]
             .map(|moving| boundaries_between(&graph, &[moving, still]));

@@ -487,6 +487,42 @@ mod tests {
         assert!(colors(&map) != colors(&other));
     }
 
+    /// Sites, corners and plates lie in space: on a flat map, all at a null height, and
+    /// the plates move within the plane.
+    #[test]
+    fn flat_maps_lie_in_the_plane() {
+        for seed in 1..=20 {
+            let graph = generate(seed, ReshapingFn::Linear);
+            assert!(!graph.regions.is_empty() && !graph.corners.is_empty());
+            assert!(!graph.plates.is_empty(), "seed {seed}: no plate");
+            for region in &graph.regions {
+                assert_eq!(region.site.z, 0., "seed {seed}: {:?}", region.site);
+            }
+            for corner in &graph.corners {
+                assert_eq!(corner.pos.z, 0., "seed {seed}: {:?}", corner.pos);
+            }
+            for plate in &graph.plates {
+                assert_eq!(plate.center.z, 0., "seed {seed}: {plate:?}");
+                assert_eq!(plate.velocity.z, 0., "seed {seed}: {plate:?}");
+                let at_center = plate.velocity_at(plate.center);
+                assert_eq!(at_center, plate.velocity, "seed {seed}: {plate:?}");
+                for region in &graph.regions {
+                    let movement = plate.velocity_at(region.site);
+                    assert_eq!(movement.z, 0., "seed {seed}: {plate:?}");
+                }
+            }
+            // The map still spreads along both axes of the plane.
+            for axis in 0..2 {
+                let spread = |low: bool| {
+                    let sites = graph.regions.iter().filter(|r| r.in_map);
+                    let sites = sites.map(|r| if low { -r.site[axis] } else { r.site[axis] });
+                    sites.fold(f32::MIN, f32::max)
+                };
+                assert!(spread(true) > 30. && spread(false) > 30., "seed {seed}");
+            }
+        }
+    }
+
     /// FNV-1a hash of every field of a graph, floats being compared bit by bit.
     fn fingerprint(graph: &MapGraph) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;

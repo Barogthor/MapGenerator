@@ -274,7 +274,7 @@ mod tests {
     use crate::graph::Corner;
     use crate::map::{new_map, MapSettings, ReshapingFn};
     use crate::Boundary;
-    use nalgebra_glm::Vec2;
+    use nalgebra_glm::{vec3, Vec2};
 
     const SEEDS: std::ops::RangeInclusive<u64> = 1..=20;
 
@@ -850,7 +850,7 @@ mod tests {
     /// land whose ground falls, the steepest fifth of each.
     fn moisture_by_slope(graph: &MapGraph, wind_angle: f32) -> [f32; 2] {
         let (sin, cos) = wind_angle.to_radians().sin_cos();
-        let wind = Vec2::new(cos, sin);
+        let wind = vec3(cos, sin, 0.);
         let mut slopes = vec![];
         for region in land_regions(graph) {
             let upwind = region.neighbors.iter().map(|&n| &graph.regions[n]);

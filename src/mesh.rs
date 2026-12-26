@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 
 use math::biomes::FRESH_WATER_COLOR;
 use math::color::PresetColors;
-use math::glm::Vec2;
+use math::glm::{Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::Map;
 use math::Boundary;
@@ -162,7 +162,7 @@ pub fn region_triangles(edges: &EdgeLines, color: impl Fn(&Region) -> [f32; 3]) 
     let mut ground = FanMesh::new(edges.graph(), edges.segments());
     for region in map_regions(edges.graph()) {
         let color = color(region);
-        let points = [region.site].into_iter().chain(edges.outline(region));
+        let points = [region.site.xy()].into_iter().chain(edges.outline(region));
         ground.push(points.map(|pos| VertexColor::new(pos.x, pos.y, 0.0, color)));
     }
     ground.finish()
@@ -213,7 +213,7 @@ pub fn region_outlines(edges: &EdgeLines) -> IndexedMesh {
     let count = 3 * map_regions(graph).count();
     let between = edges.segments() - 1;
     let mut vertices = Vec::with_capacity(graph.corners.len() + between * count);
-    vertices.extend(graph.corners.iter().map(|corner| vertex(corner.pos)));
+    vertices.extend(graph.corners.iter().map(|corner| vertex(corner.pos.xy())));
     let mut indices = Vec::with_capacity(2 * edges.segments() * count);
     for ends in outlined_edges(graph) {
         let mut from = ends[0] as u32;
@@ -274,11 +274,11 @@ pub fn plate_arrows(graph: &MapGraph) -> Vec<VertexColor> {
     /// Half the width of the base of an arrow, relative to its length.
     const HALF_WIDTH: f32 = 0.15;
 
-    let moving = graph.plates.iter().filter(|p| p.velocity != Vec2::zeros());
+    let moving = graph.plates.iter().filter(|p| p.velocity != Vec3::zeros());
     let arrows = moving.flat_map(|plate| {
-        let along = plate.velocity * LENGTH;
+        let along = plate.velocity.xy() * LENGTH;
         let side = Vec2::new(-along.y, along.x) * HALF_WIDTH;
-        [-side, along, side].map(|offset| plate.center + offset)
+        [-side, along, side].map(|offset| plate.center.xy() + offset)
     });
     arrows
         .map(|pos| VertexColor::new(pos.x, pos.y, OVERLAY_Z, PresetColors::WHITE.into()))
@@ -293,7 +293,7 @@ pub fn plate_boundaries(graph: &MapGraph) -> Vec<VertexColor> {
 
     let edges = graph.plate_edges().map(|edge| edge.corners);
     let lines = edges.flat_map(|corners| {
-        let ends = corners.map(|id| graph.corners[id].pos);
+        let ends = corners.map(|id| graph.corners[id].pos.xy());
         thick_line(
             ends.into_iter(),
             WIDTH,
@@ -321,7 +321,7 @@ pub fn boundary_strips(graph: &MapGraph) -> Vec<VertexColor> {
     // in a row share it, which leaves neither gap nor overlap between them.
     let mut normals: HashMap<(usize, usize), Vec2> = HashMap::new();
     for (region, ends) in &sides {
-        let [from, to] = ends.map(|id| graph.corners[id].pos);
+        let [from, to] = ends.map(|id| graph.corners[id].pos.xy());
         let along = to - from;
         for corner in ends {
             let normal = normals.entry((region.plate, *corner)).or_default();
@@ -334,10 +334,10 @@ pub fn boundary_strips(graph: &MapGraph) -> Vec<VertexColor> {
         let Some(boundary) = region.boundary else {
             continue;
         };
-        let [from, to] = ends.map(|id| graph.corners[id].pos);
+        let [from, to] = ends.map(|id| graph.corners[id].pos.xy());
         let [inner_from, inner_to] = ends.map(|id| {
             let normal = normals[&(region.plate, id)].try_normalize(f32::EPSILON);
-            graph.corners[id].pos + WIDTH * normal.unwrap_or_default()
+            graph.corners[id].pos.xy() + WIDTH * normal.unwrap_or_default()
         });
         let color = boundary_color(boundary.kind);
         for [a, b, c] in [[from, to, inner_to], [from, inner_to, inner_from]] {
@@ -365,12 +365,12 @@ pub fn volcano_marks(graph: &MapGraph) -> Vec<VertexColor> {
         let color = volcano_color(volcano.active);
         [
             disc(
-                region.site,
+                region.site.xy(),
                 OUTLINED_RADIUS,
                 OUTLINE_Z,
                 PresetColors::WHITE.into(),
             ),
-            disc(region.site, RADIUS, MARK_Z, color),
+            disc(region.site.xy(), RADIUS, MARK_Z, color),
         ]
     });
     marks.flatten().collect()
@@ -447,7 +447,7 @@ pub(crate) fn map_regions(graph: &MapGraph) -> impl Iterator<Item = &Region> {
 /// Positions of both ends of every edge of a region, counterclockwise.
 #[cfg(test)]
 fn edges<'a>(graph: &'a MapGraph, region: &'a Region) -> impl Iterator<Item = [Vec2; 2]> + 'a {
-    edge_corners(region).map(|ends| ends.map(|corner| graph.corners[corner].pos))
+    edge_corners(region).map(|ends| ends.map(|corner| graph.corners[corner].pos.xy()))
 }
 
 /// Ids of the corners at both ends of every edge of a region, counterclockwise.
@@ -461,7 +461,7 @@ pub(crate) fn edge_corners(region: &Region) -> impl Iterator<Item = [usize; 2]> 
 mod tests {
     use super::*;
     use math::biomes::Biome;
-    use math::glm::Vec3;
+    use math::glm::vec3;
     use math::graph::Corner;
     use math::map::{new_map, MapSettings, ReliefSource};
     use math::plates::Plate;
@@ -475,11 +475,11 @@ mod tests {
     /// A square cell of area 4 in the map, next to a ghost triangle.
     fn square_and_ghost() -> MapGraph {
         let corner = |x, y| Corner {
-            pos: Vec2::new(x, y),
+            pos: vec3(x, y, 0.),
             ..Corner::default()
         };
         let region = |x, y, in_map, corners: Vec<usize>| Region {
-            site: Vec2::new(x, y),
+            site: vec3(x, y, 0.),
             in_map,
             // Each cell only has the other one around it.
             neighbors: vec![usize::from(!in_map); corners.len()],
@@ -547,8 +547,8 @@ mod tests {
         let graph = square_and_ghost();
         let mut triangles = region_triangles(&EdgeLines::straight(&graph), |r| r.color).unrolled();
         triangles.retain(|v| v.color == MAP_COLOR);
-        let outline: Vec<_> = graph.corners[..4].iter().map(|c| c.pos).collect();
-        assert_filled(&triangles, graph.regions[1].site, &outline);
+        let outline: Vec<_> = graph.corners[..4].iter().map(|c| c.pos.xy()).collect();
+        assert_filled(&triangles, graph.regions[1].site.xy(), &outline);
     }
 
     #[test]
@@ -566,10 +566,10 @@ mod tests {
             assert_eq!(vertex.color, MAP_COLOR);
         }
         for vertex in region_outlines(&EdgeLines::straight(&graph)).unrolled() {
-            assert_ne!(position(&vertex), graph.corners[4].pos);
+            assert_ne!(position(&vertex), graph.corners[4].pos.xy());
         }
         let sites = region_sites(&graph);
-        assert_eq!(position(&sites[0]), graph.regions[1].site);
+        assert_eq!(position(&sites[0]), graph.regions[1].site.xy());
     }
 
     #[test]
@@ -578,7 +578,7 @@ mod tests {
         let outlines = region_outlines(&EdgeLines::straight(&graph)).unrolled();
         let edges: Vec<_> = outlines.chunks(2).map(|e| [&e[0], &e[1]]).collect();
         let edges: Vec<_> = edges.iter().map(|e| e.map(position)).collect();
-        let pos = |c: usize| graph.corners[c].pos;
+        let pos = |c: usize| graph.corners[c].pos.xy();
         let expected = [[0, 1], [1, 2], [2, 3], [3, 0]].map(|e| e.map(pos));
         assert_eq!(edges, expected);
     }
@@ -611,7 +611,7 @@ mod tests {
         // Each vertex is the corner of its index.
         assert_eq!(outlines.vertices.len(), graph.corners.len());
         for (vertex, corner) in outlines.vertices.iter().zip(&graph.corners) {
-            assert_eq!(position(vertex), corner.pos);
+            assert_eq!(position(vertex), corner.pos.xy());
         }
         // The frame comes first, and moves the corners after it.
         let whole = map_outlines(&EdgeLines::straight(graph), &map);
@@ -673,10 +673,10 @@ mod tests {
             let outline: Vec<_> = region
                 .corners
                 .iter()
-                .map(|&c| graph.corners[c].pos)
+                .map(|&c| graph.corners[c].pos.xy())
                 .collect();
             let (own, others) = rest.split_at(3 * outline.len());
-            assert_filled(own, region.site, &outline);
+            assert_filled(own, region.site.xy(), &outline);
             assert!(own.iter().all(|v| v.color == region.color));
             rest = others;
         }
@@ -688,7 +688,7 @@ mod tests {
         let corners = corners.iter().enumerate().map(|(i, &(x, y, river_flow))| {
             let next = i + 1;
             Corner {
-                pos: Vec2::new(x, y),
+                pos: vec3(x, y, 0.),
                 downhill: (next < corners.len()).then_some(next),
                 river_flow,
                 ..Corner::default()
@@ -721,7 +721,7 @@ mod tests {
         assert_eq!(vertices.len(), 3 * 6, "one quad per step");
         let mut widths = vec![];
         for (quad, corner) in vertices.chunks(6).zip(&graph.corners) {
-            let [(left, right), (start, end)] = extent(quad, corner.pos, direction);
+            let [(left, right), (start, end)] = extent(quad, corner.pos.xy(), direction);
             assert!((left + right).abs() < 1e-4, "off the edge: {left}, {right}");
             assert!(start <= 0. && end >= 5., "too short: {start} to {end}");
             let areas = quad
@@ -800,7 +800,8 @@ mod tests {
                 let sides = touches.filter(|i| graph.corners[next].touches.contains(i));
                 let sides: Vec<_> = sides.map(|&i| &graph.regions[i]).collect();
                 if sides[0].plate != sides[1].plate && sides.iter().all(|r| r.in_map) {
-                    expected.push((graph.corners[corner].pos + graph.corners[next].pos) / 2.);
+                    expected
+                        .push((graph.corners[corner].pos.xy() + graph.corners[next].pos.xy()) / 2.);
                 }
             }
         }
@@ -953,7 +954,7 @@ mod tests {
                     let top = triangles.max_by(|a, b| height(a).total_cmp(&height(b)));
                     top.map(|triangle| triangle[0].color)
                 };
-                let site = |v: &Volcano| graph.regions[v.region].site;
+                let site = |v: &Volcano| graph.regions[v.region].site.xy();
                 for volcano in &shown {
                     let color = color_at(site(volcano));
                     let expected = Some(volcano_color(volcano.active));
@@ -997,7 +998,7 @@ mod tests {
             let mesh = MapMesh::new(&map, View::Biomes, in_relief);
             let ground = mesh.ground.unrolled();
             for crater in &craters {
-                let center = ground.iter().filter(|v| position(v) == crater.site);
+                let center = ground.iter().filter(|v| position(v) == crater.site.xy());
                 // Flat: the light leaves its color.
                 let gap = |v: &VertexColor| Vec3::from(v.color) - Vec3::from(lava);
                 let same = center.filter(|v| gap(v).amax() < 0.01).count();
@@ -1009,16 +1010,16 @@ mod tests {
     #[test]
     fn arrows_show_where_the_plates_go() {
         let plate = |x, y, velocity| Plate {
-            center: Vec2::new(x, y),
+            center: vec3(x, y, 0.),
             velocity,
             rotation: 0.01,
             density: 0.,
         };
         let graph = MapGraph {
             plates: vec![
-                plate(1., 2., Vec2::new(1., 0.)),
-                plate(-5., 3., Vec2::new(-0.3, -0.4)),
-                plate(0., 0., Vec2::zeros()),
+                plate(1., 2., vec3(1., 0., 0.)),
+                plate(-5., 3., vec3(-0.3, -0.4, 0.)),
+                plate(0., 0., Vec3::zeros()),
             ],
             ..MapGraph::default()
         };
@@ -1026,14 +1027,15 @@ mod tests {
         assert_eq!(arrows.len(), 2 * 3, "a still plate has no arrow");
         let mut lengths = vec![];
         for (arrow, plate) in arrows.chunks(3).zip(&graph.plates) {
+            let (center, velocity) = (plate.center.xy(), plate.velocity.xy());
             let points: Vec<_> = arrow.iter().map(position).collect();
             assert!(area(&points) > 0., "clockwise triangle, culled");
             // The tip is the only vertex ahead of the center, straight ahead.
-            let tips = points.iter().map(|p| p - plate.center);
-            let tips: Vec<_> = tips.filter(|p| p.dot(&plate.velocity) > 1e-4).collect();
+            let tips = points.iter().map(|p| p - center);
+            let tips: Vec<_> = tips.filter(|p| p.dot(&velocity) > 1e-4).collect();
             assert_eq!(tips.len(), 1);
-            assert!(tips[0].perp(&plate.velocity).abs() < 1e-4);
-            let near = |p: &Vec2| (p - plate.center).norm() <= tips[0].norm() + 1e-4;
+            assert!(tips[0].perp(&velocity).abs() < 1e-4);
+            let near = |p: &Vec2| (p - center).norm() <= tips[0].norm() + 1e-4;
             assert!(points.iter().all(near), "{points:?}");
             lengths.push(tips[0].norm());
         }
@@ -1072,7 +1074,12 @@ mod tests {
     /// Checks that something is drawn along broken lines on a `Map`.
     fn assert_broken(map: &Map, pieces: &[Vec<[Vec2; 2]>]) {
         let size = map.settings().size;
-        let corners: HashSet<_> = map.graph().corners.iter().map(|c| bits(c.pos)).collect();
+        let corners: HashSet<_> = map
+            .graph()
+            .corners
+            .iter()
+            .map(|c| bits(c.pos.xy()))
+            .collect();
         let starts = pieces.iter().flatten().map(|[from, _]| bits(*from));
         let added = starts.filter(|from| !corners.contains(from)).count();
         assert!(
@@ -1336,7 +1343,7 @@ mod tests {
             .chunks(3)
             .map(|t| area(&[0, 1, 2].map(|i| position(&t[i]))));
         let lengths = graph.plate_edges().map(|edge| {
-            let [from, to] = edge.corners.map(|corner| graph.corners[corner].pos);
+            let [from, to] = edge.corners.map(|corner| graph.corners[corner].pos.xy());
             2. * (to - from).norm()
         });
         let width = drawn.sum::<f32>() / lengths.sum::<f32>();

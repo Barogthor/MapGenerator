@@ -233,7 +233,7 @@ impl<'a> Relief<'a> {
             if region.in_map {
                 let key = [square(region.site.x), square(region.site.y)];
                 let outline = self.outline(id).iter().map(|point| point.xy());
-                let bounds = outline.fold([region.site; 2], |[low, high], point| {
+                let bounds = outline.fold([region.site.xy(); 2], |[low, high], point| {
                     [low.inf(&point), high.sup(&point)]
                 });
                 squares.entry(key).or_default().push((id, bounds));
@@ -617,12 +617,12 @@ mod tests {
     fn roof(towards: Vec2) -> MapGraph {
         let along = Vec2::new(-towards.y, towards.x);
         let corner = |side: f32, end: f32| Corner {
-            pos: towards * side + along * end,
+            pos: (towards * side + along * end).push(0.),
             elevation: 1. - 0.3 * side.abs(),
             ..Corner::default()
         };
         let region = |side: f32, corners| Region {
-            site: towards * side / 2.,
+            site: (towards * side / 2.).push(0.),
             elevation: 0.85,
             in_map: true,
             corners,

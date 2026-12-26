@@ -3,7 +3,7 @@
 use std::{collections::VecDeque, f32::consts::TAU, ops::RangeInclusive};
 
 use bracket_noise::prelude::FastNoise;
-use nalgebra_glm::Vec2;
+use nalgebra_glm::{vec3, Vec3};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use crate::{
@@ -29,10 +29,12 @@ const PAST_SEED_MASK: u64 = 0x01D0_FA57;
 /// A piece of crust moving as a whole.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Plate {
-    /// Point the plate turns around, in map units.
-    pub center: Vec2,
-    /// Velocity of the center: only the relative speeds matter, 1 being the fastest.
-    pub velocity: Vec2,
+    /// Point the plate turns around, in map units: a position in space, of null height
+    /// on a flat map.
+    pub center: Vec3,
+    /// Velocity of the center, within the plane of a flat map: only the relative speeds
+    /// matter, 1 being the fastest.
+    pub velocity: Vec3,
     /// Angular velocity, counterclockwise: it adds this speed per unit away
     /// from the center.
     pub rotation: f32,
@@ -41,10 +43,10 @@ pub struct Plate {
 }
 
 impl Plate {
-    /// Velocity of the plate at a `point: Vec2` of the map.
-    pub(crate) fn velocity_at(&self, point: Vec2) -> Vec2 {
+    /// Velocity of the plate at a `point: Vec3` of the map, as a `Vec3`.
+    pub(crate) fn velocity_at(&self, point: Vec3) -> Vec3 {
         let arm = point - self.center;
-        self.velocity + self.rotation * Vec2::new(-arm.y, arm.x)
+        self.velocity + self.rotation * vec3(-arm.y, arm.x, 0.)
     }
 
     /// Returns the same plate with another movement, drawn from `rng: &mut StdRng`.
@@ -55,7 +57,7 @@ impl Plate {
         let direction = rng.random_range(0.0..TAU);
         let speed = rng.random_range(MIN_SPEED..1.0);
         Self {
-            velocity: speed * Vec2::new(direction.cos(), direction.sin()),
+            velocity: speed * vec3(direction.cos(), direction.sin(), 0.),
             rotation: rng.random_range(-MAX_ROTATION..MAX_ROTATION),
             ..self
         }
@@ -114,13 +116,13 @@ impl Warp {
         Self([noise(rng, 1.), noise(rng, 1.)])
     }
 
-    fn apply(&self, point: Vec2) -> Vec2 {
+    fn apply(&self, point: Vec3) -> Vec3 {
         let pos = point / MAP_HALF_EXTENT;
         let [x, y] = self.0.each_ref().map(|n| n.get_noise(pos.x, pos.y));
-        point + Self::STRENGTH * Vec2::new(x, y)
+        point + Self::STRENGTH * vec3(x, y, 0.)
     }
 
-    fn apply_to_sites(&self, graph: &MapGraph) -> Vec<Vec2> {
+    fn apply_to_sites(&self, graph: &MapGraph) -> Vec<Vec3> {
         graph.regions.iter().map(|r| self.apply(r.site)).collect()
     }
 }
@@ -168,7 +170,7 @@ fn sampling_grid() -> MapGraph {
             (y + 1 < SIDE).then(|| i + SIDE),
         ];
         Region {
-            site: Vec2::new(coordinate(x), coordinate(y)),
+            site: vec3(coordinate(x), coordinate(y), 0.),
             in_map: true,
             neighbors: sides.into_iter().flatten().collect(),
             ..Region::default()
@@ -191,7 +193,7 @@ fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
     let mut plates: Vec<Plate> = vec![];
     while plates.len() < count {
         let mut coordinate = || MAP_HALF_EXTENT * rng.random_range(-1.0..1.0);
-        let center = Vec2::new(coordinate(), coordinate());
+        let center = vec3(coordinate(), coordinate(), 0.);
         let spacing = |p: &Plate| (warp.apply(p.center) - warp.apply(center)).norm();
         if plates.iter().any(|plate| spacing(plate) < min_spacing) {
             continue;
@@ -206,8 +208,8 @@ fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
 }
 
 /// Gives every region to the plate with the nearest center, on the deformed map
-/// where the regions lie at `sites: &[Vec2]`.
-fn assign_nearest_plate(graph: &mut MapGraph, sites: &[Vec2], warp: &Warp) {
+/// where the regions lie at `sites: &[Vec3]`.
+fn assign_nearest_plate(graph: &mut MapGraph, sites: &[Vec3], warp: &Warp) {
     let centers: Vec<_> = graph.plates.iter().map(|p| warp.apply(p.center)).collect();
     for (region, site) in graph.regions.iter_mut().zip(sites) {
         let distance = |&plate: &usize| (centers[plate] - site).norm_squared();
@@ -298,7 +300,7 @@ fn assign_crust(graph: &mut MapGraph, noise: &FastNoise, shore_noise: &FastNoise
 
 /// How far from the center of the map a position in `[-1, 1]` is: 0 around it, 1
 /// by the frame.
-fn remoteness(pos: Vec2) -> f32 {
+fn remoteness(pos: Vec3) -> f32 {
     const START: f32 = 0.5;
     const END: f32 = 0.95;
     let ratio = ((rounded_distance(pos) - START) / (END - START)).clamp(0., 1.);
@@ -308,7 +310,7 @@ fn remoteness(pos: Vec2) -> f32 {
 /// Penalty of a position in `[-1, 1]` too close to the frame, at an irregular
 /// distance: the continents would otherwise fill the map up to `OCEAN_MARGIN`, a
 /// straight line. Not a strict limit, for the largest shares need this room.
-fn shore_penalty(pos: Vec2, noise: &FastNoise) -> f32 {
+fn shore_penalty(pos: Vec3, noise: &FastNoise) -> f32 {
     /// Mean width of the strip, beyond `OCEAN_MARGIN`, in map units.
     const WIDTH: f32 = 5.;
     /// Change of this width along the frame, in map units per unit of noise.
@@ -323,7 +325,7 @@ fn shore_penalty(pos: Vec2, noise: &FastNoise) -> f32 {
 
 /// Distance to the center of a position in `[-1, 1]`, equal on rounded squares:
 /// plain squares would make the coasts follow the frame.
-fn rounded_distance(pos: Vec2) -> f32 {
+fn rounded_distance(pos: Vec3) -> f32 {
     (pos.x.abs().powi(3) + pos.y.abs().powi(3)).cbrt()
 }
 
@@ -332,6 +334,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::map::{new_map, TESTED_SIZES};
     use crate::Boundary;
+    use nalgebra_glm::Vec2;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Distance to the frame of the map under which there is no continent.
@@ -560,7 +563,10 @@ pub(crate) mod tests {
             }
             for plate in 0..settings.plate_count {
                 let own = cells.iter().map(|&i| &regions[i]);
-                let own: Vec<_> = own.filter(|r| r.plate == plate).map(|r| r.site).collect();
+                let own: Vec<_> = own
+                    .filter(|r| r.plate == plate)
+                    .map(|r| r.site.xy())
+                    .collect();
                 let filling = hull_filling(own.clone(), cell_area);
                 assert!(
                     filling >= 0.75,
@@ -632,7 +638,7 @@ pub(crate) mod tests {
         const MAX_DEPTH: f32 = 12.;
 
         let land = graph.regions.iter().filter(|r| r.continental);
-        let land: Vec<_> = land.map(|r| r.site + Vec2::repeat(32.)).collect();
+        let land: Vec<_> = land.map(|r| r.site.xy() + Vec2::repeat(32.)).collect();
         let swapped = land.iter().map(|p| Vec2::new(p.y, p.x)).collect();
         let mut longest = 0;
         for land in [land, swapped] {
@@ -871,8 +877,8 @@ pub(crate) mod tests {
         // Plate and crust under a grid of points, one every 2 units.
         let samples = check_all(&cases, |_, graph| {
             let at = |i: i32| i as f32 * 2. - 31.;
-            let points = (0..32 * 32).map(|i| Vec2::new(at(i % 32), at(i / 32)));
-            let nearest = |point: Vec2| {
+            let points = (0..32 * 32).map(|i| vec3(at(i % 32), at(i / 32), 0.));
+            let nearest = |point: Vec3| {
                 let near = |r: &&Region| (r.site - point).amax() < 2.;
                 let distance = |r: &&Region| (r.site - point).norm_squared();
                 let near = graph.regions.iter().filter(near);

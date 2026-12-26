@@ -4,7 +4,7 @@ use std::collections::BinaryHeap;
 use std::ops::RangeInclusive;
 
 use bracket_noise::prelude::FastNoise;
-use nalgebra_glm::Vec2;
+use nalgebra_glm::Vec3;
 
 use crate::graph::MapGraph;
 use crate::map::{average_elevation, fractal_noise, MapSettings, MAP_HALF_EXTENT};
@@ -79,9 +79,9 @@ fn roughness_noise(seed: u64) -> FastNoise {
     noise
 }
 
-/// Irregularity of the land at a `pos: Vec2` and a `height: f32` above the sea, in km. The
+/// Irregularity of the land at a `pos: Vec3` and a `height: f32` above the sea, in km. The
 /// valleys branch out around it, instead of running side by side. Null on the coast.
-fn roughness(pos: Vec2, height: f32, noise: &FastNoise) -> f32 {
+fn roughness(pos: Vec3, height: f32, noise: &FastNoise) -> f32 {
     /// Largest irregularity, in km, and height from which it is reached.
     const ROUGHNESS: f32 = 0.8;
     const FULL_HEIGHT: f32 = 1.5;

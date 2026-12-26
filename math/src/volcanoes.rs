@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 
-use nalgebra_glm::Vec2;
+use nalgebra_glm::{vec3, Vec3};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use crate::boundaries::BoundaryKind::{self, *};
@@ -83,12 +83,13 @@ fn boundary_volcanoes(graph: &MapGraph, regions: &Tiles<usize>, seed: u64) -> Ve
     }));
 
     let mut rng = StdRng::seed_from_u64(seed ^ SEED_MASK);
-    let mut places: Vec<Vec2> = vec![];
+    let mut places: Vec<Vec3> = vec![];
     let mut volcanoes = vec![];
     for _ in 0..DRAWS {
-        let place = Vec2::new(
+        let place = vec3(
             rng.random_range(-REACH..REACH),
             rng.random_range(-REACH..REACH),
+            0.,
         );
         // Drawn even for nothing: a place never changes the next ones.
         let [chance, width, rise]: [f32; 3] = rng.random();
@@ -134,12 +135,12 @@ fn boundary_volcanoes(graph: &MapGraph, regions: &Tiles<usize>, seed: u64) -> Ve
 
 /// Chains left by the hotspots, one after the other: places drawn all over the map, kept
 /// where there is room for a chain, until there are `MapSettings::hotspot_count`. They keep
-/// away from the places `taken: Vec<Vec2>` by the other volcanoes.
+/// away from the places `taken: Vec<Vec3>` by the other volcanoes.
 fn hotspot_volcanoes(
     graph: &MapGraph,
     regions: &Tiles<usize>,
     settings: &MapSettings,
-    mut taken: Vec<Vec2>,
+    mut taken: Vec<Vec3>,
 ) -> Vec<Volcano> {
     /// Least distances of a hotspot to the boundaries and to the other hotspots.
     const FROM_BOUNDARIES: f32 = 4.;
@@ -161,17 +162,18 @@ fn hotspot_volcanoes(
     let history: Vec<_> = [&graph.plates[..]].into_iter().chain(past).collect();
 
     let mut rng = StdRng::seed_from_u64(settings.seed ^ HOTSPOT_SEED_MASK);
-    let mut heads: Vec<Vec2> = vec![];
+    let mut heads: Vec<Vec3> = vec![];
     let mut volcanoes = vec![];
     for _ in 0..DRAWS {
         if heads.len() == settings.hotspot_count {
             break;
         }
-        let place = Vec2::new(
+        let place = vec3(
             rng.random_range(-HOTSPOT_REACH..HOTSPOT_REACH),
             rng.random_range(-HOTSPOT_REACH..HOTSPOT_REACH),
+            0.,
         );
-        let near = |other: &Vec2, distance: f32| (other - place).norm() < distance;
+        let near = |other: &Vec3, distance: f32| (other - place).norm() < distance;
         if heads.iter().any(|head| near(head, FROM_HOTSPOTS))
             || fronts.iter().any(|front| near(front, FROM_BOUNDARIES))
         {
@@ -207,17 +209,17 @@ fn hotspot_volcanoes(
 /// Most volcanoes left by a hotspot.
 const LONGEST_CHAIN: usize = 8;
 
-/// Positions of the volcanoes left by a hotspot at `head: Vec2`, from the youngest, with
+/// Positions of the volcanoes left by a hotspot at `head: Vec3`, from the youngest, with
 /// the ids of their regions. The older ones went away with their plate: from the hotspot,
 /// they follow its movements `history: &[&[Plate]]`, the present one first. The chain ends
-/// with the plate or its crust, and before coming back or reaching the `others: &[Vec2]`.
+/// with the plate or its crust, and before coming back or reaching the `others: &[Vec3]`.
 fn chain_from(
-    head: Vec2,
+    head: Vec3,
     graph: &MapGraph,
     regions: &Tiles<usize>,
     history: &[&[Plate]],
-    others: &[Vec2],
-) -> Vec<(Vec2, usize)> {
+    others: &[Vec3],
+) -> Vec<(Vec3, usize)> {
     /// Distance between two volcanoes.
     const STEP: f32 = 3.4;
     /// Least distance to the other crust: along a continent, the islands would join it.
@@ -225,7 +227,7 @@ fn chain_from(
     /// Least distance to the volcanoes other than the previous one.
     const SPACING: f32 = 3.;
 
-    let mut chain: Vec<(Vec2, usize)> = vec![];
+    let mut chain: Vec<(Vec3, usize)> = vec![];
     let mut pos = head;
     for age in 0..LONGEST_CHAIN {
         let Some((_, id)) = regions.nearest(pos, |_| true) else {
@@ -306,13 +308,13 @@ impl Family {
 }
 
 /// Values by the square tile their position lies in.
-struct Tiles<T>(HashMap<[i32; 2], Vec<(Vec2, T)>>);
+struct Tiles<T>(HashMap<[i32; 2], Vec<(Vec3, T)>>);
 
 impl<T: Copy> Tiles<T> {
     /// Side of a tile, in map units: over any distance looked for.
     const SIDE: f32 = 3.;
 
-    fn new(values: impl Iterator<Item = (Vec2, T)>) -> Self {
+    fn new(values: impl Iterator<Item = (Vec3, T)>) -> Self {
         let mut tiles: HashMap<_, Vec<_>> = HashMap::new();
         for (pos, value) in values {
             tiles.entry(Self::key(pos)).or_default().push((pos, value));
@@ -320,13 +322,13 @@ impl<T: Copy> Tiles<T> {
         Self(tiles)
     }
 
-    fn key(pos: Vec2) -> [i32; 2] {
+    fn key(pos: Vec3) -> [i32; 2] {
         [pos.x, pos.y].map(|v| (v / Self::SIDE).floor() as i32)
     }
 
-    /// Nearest value satisfying a predicate, after its distance to a `point: Vec2`. May be
+    /// Nearest value satisfying a predicate, after its distance to a `point: Vec3`. May be
     /// missed when farther than `SIDE`.
-    fn nearest(&self, point: Vec2, keep: impl Fn(&T) -> bool) -> Option<(f32, T)> {
+    fn nearest(&self, point: Vec3, keep: impl Fn(&T) -> bool) -> Option<(f32, T)> {
         let [x, y] = Self::key(point);
         let keys = (x - 1..=x + 1).flat_map(|x| (y - 1..=y + 1).map(move |y| [x, y]));
         let around = keys.filter_map(|key| self.0.get(&key)).flatten();

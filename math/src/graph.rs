@@ -1,6 +1,6 @@
 //! Dual graph of the map: Voronoi regions, their corners, and both adjacencies.
 
-use nalgebra_glm::Vec2;
+use nalgebra_glm::{vec3, Vec3};
 
 use spade::handles::{FaceHandle, InnerTag};
 use spade::Triangulation;
@@ -17,7 +17,8 @@ use crate::Boundary;
 /// A Voronoi cell.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Region {
-    pub site: Vec2,
+    /// Position in space: a flat map lies in the plane of null height.
+    pub site: Vec3,
     /// `false` for the ghost cells surrounding the map, which are never drawn.
     pub in_map: bool,
     /// Ids of the regions sharing an edge with this one.
@@ -60,7 +61,8 @@ impl Region {
 /// A Voronoi vertex, where three regions meet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Corner {
-    pub pos: Vec2,
+    /// Position in space: a flat map lies in the plane of null height.
+    pub pos: Vec3,
     /// Ids of the corners linked to this one by a Voronoi edge.
     pub adjacent: Vec<usize>,
     /// Ids of the regions meeting at this corner.
@@ -105,7 +107,7 @@ impl MapGraph {
         let regions = triangulation.vertices().map(|vertex| {
             let site = vertex.data().position;
             Region {
-                site,
+                site: vec3(site.x, site.y, 0.),
                 in_map: boundary.point_inside(site),
                 neighbors: vertex.out_edges().map(|e| e.to().index()).collect(),
                 corners: vertex
@@ -119,7 +121,7 @@ impl MapGraph {
         let corners = triangulation.inner_faces().map(|face| {
             let center = face.circumcenter();
             Corner {
-                pos: Vec2::new(center.x, center.y),
+                pos: vec3(center.x, center.y, 0.),
                 adjacent: face
                     .adjacent_edges()
                     .into_iter()
@@ -177,11 +179,12 @@ fn corner_id(face: InnerFace) -> usize {
 mod tests {
     use super::*;
     use crate::map::{new_map, MapSettings, ReshapingFn, TESTED_SIZES};
+    use nalgebra_glm::Vec2;
 
     const SEEDS: std::ops::RangeInclusive<u64> = 1..=40;
 
     /// Coordinate of a position along the direction leaving the map by one side.
-    type Outward = fn(Vec2) -> f32;
+    type Outward = fn(Vec3) -> f32;
 
     fn graph(seed: u64, size: u32) -> MapGraph {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
@@ -264,7 +267,7 @@ mod tests {
                     "seed {seed}: the outline of {site:?} is open"
                 );
                 assert!(
-                    to_corner.perp(&to_next) >= 0.,
+                    to_corner.xy().perp(&to_next.xy()) >= 0.,
                     "seed {seed}: the corners of {site:?} are not counterclockwise"
                 );
             }

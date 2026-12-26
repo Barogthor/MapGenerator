@@ -64,7 +64,7 @@ impl<'a> EdgeLines<'a> {
     /// Line of the edge between two corners, given by their ids: an iterator of
     /// `segments + 1` points, a `Vec2` each, from the first corner to the second one.
     pub fn line(&self, ends: [usize; 2]) -> impl Iterator<Item = Vec2> + Clone {
-        let [from, to] = ends.map(|corner| self.graph.corners[corner].pos);
+        let [from, to] = ends.map(|corner| self.graph.corners[corner].pos.xy());
         once(from).chain(self.between(ends)).chain(once(to))
     }
 
@@ -92,13 +92,14 @@ impl<'a> EdgeLines<'a> {
     #[inline(never)]
     fn break_line(&self, ends: [usize; 2], points: &mut [Vec2]) {
         let [from, to] = ends.map(|corner| &self.graph.corners[corner]);
+        let [from_pos, to_pos] = [from.pos.xy(), to.pos.xy()];
         let count = self.segments;
-        let along = to.pos - from.pos;
+        let along = to_pos - from_pos;
         let length = along.norm();
         let step = length / count as f32;
         if length < SHORTEST {
             for (i, point) in (1..).zip(points) {
-                *point = from.pos + along * (i as f32 / count as f32);
+                *point = from_pos + along * (i as f32 / count as f32);
             }
             return;
         }
@@ -124,7 +125,7 @@ impl<'a> EdgeLines<'a> {
         let mut share = 1f32;
         let regions = from.touches.iter().filter(|r| to.touches.contains(r));
         for region in regions {
-            let site = self.graph.regions[*region].site - from.pos;
+            let site = self.graph.regions[*region].site.xy() - from_pos;
             let (ahead, away) = (site.dot(&along), site.dot(&side));
             for i in 0..count {
                 let rise = gaps[i + 1] - gaps[i];
@@ -137,7 +138,7 @@ impl<'a> EdgeLines<'a> {
             }
         }
         for (i, point) in (1..).zip(points) {
-            *point = from.pos + along * (i as f32 * step) + side * (gaps[i] * share);
+            *point = from_pos + along * (i as f32 * step) + side * (gaps[i] * share);
         }
     }
 
@@ -147,7 +148,7 @@ impl<'a> EdgeLines<'a> {
         let corners = &region.corners;
         corners.iter().enumerate().flat_map(move |(i, &from)| {
             let to = corners[(i + 1) % corners.len()];
-            once(self.graph.corners[from].pos).chain(self.between([from, to]))
+            once(self.graph.corners[from].pos.xy()).chain(self.between([from, to]))
         })
     }
 }
@@ -247,7 +248,7 @@ pub(crate) mod tests {
                 let (mut count, mut broken, mut broken_again) = (0, 0, 0);
                 for ends in all_edges(graph) {
                     let line = line(&edges, ends);
-                    let [from, to] = ends.map(|corner| graph.corners[corner].pos);
+                    let [from, to] = ends.map(|corner| graph.corners[corner].pos.xy());
                     assert_eq!(line.len(), segments(size) + 1);
                     assert_eq!([line[0], line[segments(size)]], [from, to]);
                     let length = (to - from).norm();
@@ -312,7 +313,7 @@ pub(crate) mod tests {
             for region in map_regions(map.graph()) {
                 let lines = edge_corners(region).map(|ends| line(&edges, ends));
                 let around = lines.flat_map(|line| line[..edges.segments].to_vec());
-                for point in [region.site].into_iter().chain(around) {
+                for point in [region.site.xy()].into_iter().chain(around) {
                     let vertex = drawn.next().unwrap().position;
                     assert_eq!([vertex[0], vertex[1]], [point.x, point.y], "{view:?}");
                 }

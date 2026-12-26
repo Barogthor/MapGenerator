@@ -3,7 +3,7 @@
 
 use std::ops::RangeInclusive;
 
-use nalgebra_glm::Vec2;
+use nalgebra_glm::vec3;
 
 use crate::graph::MapGraph;
 
@@ -28,7 +28,7 @@ const EVAPORATION: f32 = 0.1;
 /// relief only counts above `sea_level: f32`.
 pub(crate) fn rainfall(graph: &MapGraph, angle: f32, sea_level: f32) -> Vec<f32> {
     let (sin, cos) = angle.to_radians().sin_cos();
-    let wind = Vec2::new(cos, sin);
+    let wind = vec3(cos, sin, 0.);
     let regions = &graph.regions;
     let height = |r: usize| {
         if regions[r].in_map {
@@ -91,7 +91,7 @@ mod tests {
     /// and the next one: land at the given elevation, or ocean for `None`.
     fn row(elevations: &[Option<f32>], spacing: f32) -> MapGraph {
         let regions = elevations.iter().enumerate().map(|(i, elevation)| Region {
-            site: Vec2::new(i as f32 * spacing, 0.),
+            site: vec3(i as f32 * spacing, 0., 0.),
             in_map: true,
             neighbors: (i.saturating_sub(1)..=i + 1)
                 .filter(|&n| n != i && n < elevations.len())
