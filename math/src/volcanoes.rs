@@ -2,7 +2,6 @@
 //! rifts, and in chains behind the hotspots the plates pass over.
 
 use std::collections::HashMap;
-use std::f32::consts::TAU;
 use std::ops::{Range, RangeInclusive};
 
 use nalgebra_glm::{vec3, Vec3};
@@ -11,7 +10,7 @@ use rand::{rngs::StdRng, RngExt, SeedableRng};
 use crate::boundaries::BoundaryKind::{self, *};
 use crate::graph::MapGraph;
 use crate::map::{average_elevation, MapSettings, MapShape, MAP_HALF_EXTENT};
-use crate::plates::{on_planet, past_plates, Plate};
+use crate::plates::{draw_on_planet, past_plates, Plate};
 use crate::tectonics::to_elevation;
 
 /// Shares of the possible volcanoes offered to the user, see `MapSettings::volcano_share`.
@@ -61,10 +60,7 @@ fn draw_place(shape: MapShape, reach: f32, rng: &mut StdRng) -> Vec3 {
             rng.random_range(-reach..reach),
             0.,
         ),
-        MapShape::Planet => {
-            let z: f32 = rng.random_range(-1.0..1.0);
-            on_planet(z, rng.random_range(0.0..TAU))
-        }
+        MapShape::Planet => draw_on_planet(rng),
     }
 }
 

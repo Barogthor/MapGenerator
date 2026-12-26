@@ -496,6 +496,43 @@ mod tests {
         assert!(moved > 3_900, "{moved} sites moved");
     }
 
+    /// With the settings of the app: the plates and the volcanoes are worked out on threads.
+    #[test]
+    fn the_seed_alone_decides_a_planet_with_plates_and_volcanoes() {
+        let tectonic = |seed| MapSettings {
+            relief: crate::map::ReliefSource::Tectonic,
+            erosion: 1.,
+            volcano_share: 0.5,
+            hotspot_count: 3,
+            wind: 0.7,
+            ..settings(seed, 64)
+        };
+        let seeds = [1, 2, 3, 12345];
+        let pairs = std::thread::scope(|scope| {
+            let twice = |seed| [(); 2].map(|()| scope.spawn(move || generate(tectonic(seed))));
+            let threads = seeds.map(twice);
+            threads.map(|pair| pair.map(|thread| thread.join().unwrap()))
+        });
+        for (seed, [planet, again]) in seeds.iter().zip(&pairs) {
+            assert!(!planet.volcanoes.is_empty(), "seed {seed}: no volcano");
+            assert!(planet.regions == again.regions, "seed {seed}: regions");
+            assert!(planet.corners == again.corners, "seed {seed}: corners");
+            assert_eq!(planet.plates, again.plates, "seed {seed}");
+            assert_eq!(planet.volcanoes, again.volcanoes, "seed {seed}");
+            // Every field, whatever is added to the graph.
+            assert!(planet == again, "seed {seed}");
+        }
+        for (i, [planet, _]) in pairs.iter().enumerate() {
+            for (j, [other, _]) in pairs.iter().enumerate().skip(i + 1) {
+                let case = format!("seeds {} and {}", seeds[i], seeds[j]);
+                assert!(planet.regions != other.regions, "{case}: regions");
+                assert!(planet.corners != other.corners, "{case}: corners");
+                assert_ne!(planet.plates, other.plates, "{case}");
+                assert_ne!(planet.volcanoes, other.volcanoes, "{case}");
+            }
+        }
+    }
+
     /// Bodies of water of a graph: the ids of the regions of each one.
     fn bodies_of_water(graph: &MapGraph) -> Vec<Vec<usize>> {
         let mut seen = vec![false; graph.regions.len()];

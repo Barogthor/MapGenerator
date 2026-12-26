@@ -262,12 +262,19 @@ fn sampling_grid() -> MapGraph {
 }
 
 /// Point of a planet, as a `Vec3`, from its height `z: f32` in `[-1, 1]` and its longitude
-/// `angle: f32` in radians. Its rings between two heights all have the same area: a height
-/// and a longitude drawn evenly give a point drawn evenly on the planet.
-pub(crate) fn on_planet(z: f32, angle: f32) -> Vec3 {
+/// `angle: f32` in radians.
+fn point_on_planet(z: f32, angle: f32) -> Vec3 {
     let (sin, cos) = angle.sin_cos();
     let radius = (1. - z * z).sqrt();
     PLANET_RADIUS * vec3(radius * cos, radius * sin, z)
+}
+
+/// Draws a point evenly all over a planet, as a `Vec3`. Its rings between two heights all
+/// have the same area: a height and a longitude drawn evenly are enough.
+pub(crate) fn draw_on_planet(rng: &mut StdRng) -> Vec3 {
+    let z = rng.random_range(-1.0..1.0);
+    let angle = rng.random_range(0.0..TAU);
+    point_on_planet(z, angle)
 }
 
 /// Points spread evenly over a planet, which judge its plates as `sampling_grid` does
@@ -279,7 +286,7 @@ fn sampling_sphere() -> MapGraph {
     let regions = (0..COUNT).map(|i| {
         let z = 1. - (2 * i + 1) as f32 / COUNT as f32;
         Region {
-            site: on_planet(z, TURN * i as f32),
+            site: point_on_planet(z, TURN * i as f32),
             in_map: true,
             ..Region::default()
         }
@@ -307,11 +314,7 @@ fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
                 let mut coordinate = || MAP_HALF_EXTENT * rng.random_range(-1.0..1.0);
                 vec3(coordinate(), coordinate(), 0.)
             }
-            // Anywhere on the sphere, whose rings between two heights all have the same area.
-            MapShape::Planet => {
-                let z: f32 = rng.random_range(-1.0..1.0);
-                on_planet(z, rng.random_range(0.0..TAU))
-            }
+            MapShape::Planet => draw_on_planet(rng),
         };
         let spacing = |p: &Plate| (warp.apply(p.center) - warp.apply(center)).norm();
         if plates.iter().any(|plate| spacing(plate) < min_spacing) {
