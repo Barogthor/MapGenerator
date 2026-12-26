@@ -884,7 +884,7 @@ pub(crate) mod tests {
     /// Color of the last triangle of `layers` drawn over a `place: Vec3` of the planet, seen
     /// from its center: the one that shows there, as the layers are painted in their order.
     fn shown_at(layers: &[VertexColor], place: Vec3) -> Option<[f32; 3]> {
-        let covering = layers.chunks(3).filter(|triangle| {
+        let mut covering = layers.chunks(3).filter(|triangle| {
             let [a, b, c] = [0, 1, 2].map(|i| position(&triangle[i]));
             let normal = (b - a).cross(&(c - a));
             let area = normal.norm_squared();
@@ -903,7 +903,7 @@ pub(crate) mod tests {
                 .iter()
                 .all(|share| share / area >= -1e-3)
         });
-        covering.last().map(|triangle| triangle[0].color)
+        covering.next_back().map(|triangle| triangle[0].color)
     }
 
     /// Two directions touching the planet at a `place: Vec3`, at a right angle.
