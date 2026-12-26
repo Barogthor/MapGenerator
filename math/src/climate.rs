@@ -120,12 +120,12 @@ mod tests {
         sin_latitude(region).abs().asin().to_degrees()
     }
 
-    /// Height above a sea level of 0.5: the ocean has none, whatever its depth.
+    /// Height above the sea level of the app: the ocean has none, whatever its depth.
     fn height(region: &Region) -> f32 {
         if region.ocean {
             0.
         } else {
-            (region.elevation - 0.5).max(0.)
+            (region.elevation - settings(1).sea_level).max(0.)
         }
     }
 

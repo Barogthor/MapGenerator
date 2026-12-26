@@ -451,22 +451,25 @@ mod tests {
         let Drawing::Colors(colors) = &built.drawing else {
             panic!("the whole globe was built again");
         };
-        // The middle of each cell of the ocean, which is level, has the hue of its
-        // temperature.
+        // The middle of each cell, land or water, has the hue of its temperature: the light
+        // only changes how bright it is, except on the slopes where it saturates a channel.
         let hue = |[r, g, b]: [f32; 3]| math::glm::vec3(r, g, b).normalize();
-        let (mut middle, mut cells) = (0, vec![]);
+        let (mut middle, mut cells, mut land) = (0, vec![], 0);
         for region in &planet.graph().regions {
             let shown = colors.ground[middle].color;
             middle += 1 + 4 * region.corners.len();
-            if region.ocean {
-                let expected = crate::view::temperature_color(region.temperature);
-                assert!(expected != [0.; 3] && shown != [0.; 3], "no color");
-                let gap = (hue(shown) - hue(expected)).norm();
-                assert!(gap < 1e-3, "{shown:?}, not {expected:?}");
-                cells.push(region.temperature);
+            let expected = crate::view::temperature_color(region.temperature);
+            assert!(expected != [0.; 3] && shown != [0.; 3], "no color");
+            if region.is_land() && shown.contains(&1.) {
+                continue;
             }
+            let gap = (hue(shown) - hue(expected)).norm();
+            assert!(gap < 1e-3, "{shown:?}, not {expected:?}");
+            land += usize::from(region.is_land());
+            cells.push(region.temperature);
         }
         assert_eq!(middle, colors.ground.len());
+        assert!(land > 500, "{land} lands");
         cells.sort_by(f32::total_cmp);
         assert!(cells.len() > 500 && cells[cells.len() - 1] - cells[0] > 0.1);
 

@@ -439,7 +439,7 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         ui.add(label("Tilt"));
         ui.add(
             egui::Slider::new(&mut state.settings.tilt, TILTS)
-                .step_by(1.)
+                .integer()
                 .suffix("°"),
         );
         ui.end_row();
@@ -1307,6 +1307,11 @@ mod tests {
             assert_eq!(after.settings, expected);
             let after = drag(State { ..state }, "64°", by);
             assert_eq!(after.settings, MapSettings { tilt, ..before });
+            let told = shapes_of(State { ..after });
+            assert!(
+                height(&told, &format!("{tilt}°")).is_some(),
+                "{tilt}° is not told"
+            );
             // As for the other settings, the map waits for the button.
             assert!(!after.regenerate, "the planet is generated again");
         }
