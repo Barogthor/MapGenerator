@@ -12,6 +12,7 @@ use crate::{
     graph::{MapGraph, Region},
     plates::{assign_plates, PLATE_COUNTS},
     rivers::assign_rivers,
+    sphere::planet_graph,
     tectonics::{assign_tectonic_elevation, to_height, EPOCHS, ITERATIONS},
     volcanoes::{assign_volcanoes, raise_volcanoes, HOTSPOT_COUNTS, VOLCANO_SHARES},
     water::assign_water,
@@ -19,7 +20,7 @@ use crate::{
     Boundary,
 };
 use bracket_noise::prelude::*;
-use nalgebra_glm::Vec2;
+use nalgebra_glm::{Vec2, Vec3};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 use spade::handles::VoronoiVertex::{Inner, Outer};
 
@@ -48,12 +49,35 @@ pub enum ReliefSource {
     Noise,
 }
 
+/// What the cells of the map lie on, chosen by the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MapShape {
+    /// A square in the plane, surrounded by the ocean.
+    #[default]
+    Flat,
+    /// A sphere of radius `PLANET_RADIUS`, without any border: neither distance nor
+    /// reshaping shapes its noise, and no wind blows on it.
+    Planet,
+}
+
+impl MapShape {
+    /// Reads a `noise: &FastNoise` at a `pos: Vec3`, as a `f32`: in the plane of a flat
+    /// map, in space on a planet, which has no plane to be laid on.
+    pub(crate) fn noise(self, noise: &FastNoise, pos: Vec3) -> f32 {
+        match self {
+            Self::Flat => noise.get_noise(pos.x, pos.y),
+            Self::Planet => noise.get_noise3d(pos.x, pos.y, pos.z),
+        }
+    }
+}
+
 /// Every parameter of a generation, set by the user.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapSettings {
     pub seed: u64,
     /// Number of cells along each side of the map, whose area never changes. Even.
     pub size: u32,
+    pub shape: MapShape,
     pub relief: ReliefSource,
     /// Only used by `ReliefSource::Noise`, like `reshape_fn`.
     pub distance_fn: DistanceFn,
@@ -85,7 +109,8 @@ pub struct MapSettings {
     pub hotspot_count: usize,
     /// Share of the moisture brought by the rain of the prevailing wind, in `WINDS`; the
     /// rest spreads from the lakes and the rivers. Null, there is no wind; without fresh
-    /// water, any other share gives the same map, since the rain is the only moisture.
+    /// water, any other share gives the same map, since the rain is the only moisture. No
+    /// wind blows on a planet.
     pub wind: f32,
     /// Direction the wind blows towards, in `WIND_ANGLES`: degrees counterclockwise from
     /// the east.
@@ -104,6 +129,7 @@ impl Default for MapSettings {
         Self {
             seed: 12345,
             size: MAP_SIZES[0],
+            shape: MapShape::Flat,
             relief: ReliefSource::Noise,
             distance_fn: DistanceFn::Diagonal,
             reshape_fn: ReshapingFn::Linear,
@@ -154,7 +180,8 @@ impl Map {
 }
 
 /// Generates a `Map` from its `MapSettings`. The `Boundary` must stay within
-/// `MAP_HALF_EXTENT` of the origin, the only area surrounded by ghost cells.
+/// `MAP_HALF_EXTENT` of the origin, the only area surrounded by ghost cells; a planet
+/// ignores it.
 pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     debug_assert!(
         [boundary.top_left(), boundary.bottom_right()]
@@ -190,13 +217,10 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         WINDS.contains(&settings.wind) && WIND_ANGLES.contains(&settings.wind_angle),
         "the wind is out of range"
     );
-    let cell_side = settings.cell_side();
-    let points = generate_random_points(&settings);
-    let triangulation = init_triangulation_points(points).unwrap();
-    let relaxed_sites = relax_sites(triangulation, cell_side);
-    let triangulation = init_triangulation_points(relaxed_sites).unwrap();
-    let mut graph = MapGraph::from_triangulation(&triangulation, &boundary);
-
+    let mut graph = match settings.shape {
+        MapShape::Planet => planet_graph(&settings),
+        MapShape::Flat => flat_graph(&boundary, &settings),
+    };
     assign_plates(&mut graph, &settings);
     assign_boundaries(&mut graph);
     match settings.relief {
@@ -221,6 +245,17 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         graph,
         settings,
     }
+}
+
+/// Builds the `MapGraph` of a flat map from the seed and the size of its `MapSettings`:
+/// sites, both triangulations around the relaxation, then the graph, as `planet_graph`
+/// does for a planet.
+fn flat_graph(boundary: &Boundary, settings: &MapSettings) -> MapGraph {
+    let points = generate_random_points(settings);
+    let triangulation = init_triangulation_points(points).unwrap();
+    let relaxed_sites = relax_sites(triangulation, settings.cell_side());
+    let triangulation = init_triangulation_points(relaxed_sites).unwrap();
+    MapGraph::from_triangulation(&triangulation, boundary)
 }
 
 /// Sets the elevation and the water of a `MapGraph` whose boundaries and volcanoes are
@@ -335,11 +370,17 @@ pub(crate) fn fractal_noise(seed: u64) -> FastNoise {
     noise
 }
 
-/// Sets the elevation of every corner from the noise, then of every region.
+/// Sets the elevation of every corner from the noise, then of every region. On a planet,
+/// the noise is read in space and nothing reshapes it: there is no center to be far from.
 pub(crate) fn assign_elevation(graph: &mut MapGraph, settings: &MapSettings) {
     let noise = fractal_noise(settings.seed);
     for corner in &mut graph.corners {
         let pos = corner.pos / MAP_HALF_EXTENT;
+        if settings.shape == MapShape::Planet {
+            let noise = (1. + noise.get_noise3d(pos.x, pos.y, pos.z)) / 2.;
+            corner.elevation = noise.clamp(0., 1.);
+            continue;
+        }
         let noise = (1. + noise.get_noise(pos.x, pos.y)) / 2.;
         // Ghost corners lie beyond the map, where the distance may exceed 1.
         let closeness = (1. - settings.distance_fn.apply(pos.x, pos.y)).clamp(0., 1.);
@@ -485,6 +526,42 @@ mod tests {
         let colors = |graph: &MapGraph| graph.regions.iter().map(|r| r.color).collect::<Vec<_>>();
         assert!(sites(&map) != sites(&other));
         assert!(colors(&map) != colors(&other));
+    }
+
+    /// Sites, corners and plates lie in space: on a flat map, all at a null height, and
+    /// the plates move within the plane.
+    #[test]
+    fn flat_maps_lie_in_the_plane() {
+        for seed in 1..=20 {
+            let graph = generate(seed, ReshapingFn::Linear);
+            assert!(!graph.regions.is_empty() && !graph.corners.is_empty());
+            assert!(!graph.plates.is_empty(), "seed {seed}: no plate");
+            for region in &graph.regions {
+                assert_eq!(region.site.z, 0., "seed {seed}: {:?}", region.site);
+            }
+            for corner in &graph.corners {
+                assert_eq!(corner.pos.z, 0., "seed {seed}: {:?}", corner.pos);
+            }
+            for plate in &graph.plates {
+                assert_eq!(plate.center.z, 0., "seed {seed}: {plate:?}");
+                assert_eq!(plate.velocity.z, 0., "seed {seed}: {plate:?}");
+                let at_center = plate.velocity_at(plate.center);
+                assert_eq!(at_center, plate.velocity, "seed {seed}: {plate:?}");
+                for region in &graph.regions {
+                    let movement = plate.velocity_at(region.site);
+                    assert_eq!(movement.z, 0., "seed {seed}: {plate:?}");
+                }
+            }
+            // The map still spreads along both axes of the plane.
+            for axis in 0..2 {
+                let spread = |low: bool| {
+                    let sites = graph.regions.iter().filter(|r| r.in_map);
+                    let sites = sites.map(|r| if low { -r.site[axis] } else { r.site[axis] });
+                    sites.fold(f32::MIN, f32::max)
+                };
+                assert!(spread(true) > 30. && spread(false) > 30., "seed {seed}");
+            }
+        }
     }
 
     /// FNV-1a hash of every field of a graph, floats being compared bit by bit.
@@ -868,6 +945,62 @@ mod tests {
             assert!(
                 map.graph().corners.iter().any(|c| c.river_flow > 0),
                 "size {size}"
+            );
+        }
+    }
+
+    /// AC-7 of the planets: sites, triangulations and graph, timed in the same pass as those
+    /// of the flat map since the times of this machine vary from one pass to the next.
+    #[test]
+    #[ignore = "a timing: run it alone, with --release"]
+    fn a_planet_graph_takes_at_most_twice_the_flat_one() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let median = |times: &mut Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            (times[times.len() / 2 - 1] + times[times.len() / 2]) / 2.
+        };
+        for size in [128, 512] {
+            let (mut flat_times, mut planet_times) = (vec![], vec![]);
+            for seed in 1..=20 {
+                let flat = MapSettings {
+                    seed,
+                    size,
+                    ..MapSettings::default()
+                };
+                let planet = MapSettings {
+                    shape: MapShape::Planet,
+                    ..flat
+                };
+                let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+                let mut time_flat = || {
+                    let start = Instant::now();
+                    let graph = black_box(flat_graph(&boundary, &flat));
+                    flat_times.push(start.elapsed().as_secs_f64() * 1000.);
+                    assert!(graph.regions.len() >= (size * size) as usize);
+                };
+                let mut time_planet = || {
+                    let start = Instant::now();
+                    let graph = black_box(planet_graph(&planet));
+                    planet_times.push(start.elapsed().as_secs_f64() * 1000.);
+                    assert!(graph.regions.len() as f32 > 0.97 * (size * size) as f32);
+                };
+                // Each one first in turn: neither always runs on a warm cache.
+                if seed % 2 == 0 {
+                    time_flat();
+                    time_planet();
+                } else {
+                    time_planet();
+                    time_flat();
+                }
+            }
+            let (flat, planet) = (median(&mut flat_times), median(&mut planet_times));
+            let ratio = planet / flat;
+            println!("size {size}: flat {flat:.1} ms, planet {planet:.1} ms, ratio {ratio:.2}");
+            assert!(
+                ratio <= 2.,
+                "size {size}: a planet takes {ratio} times a flat map"
             );
         }
     }

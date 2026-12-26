@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, ops::RangeInclusive, thread};
 
 use bracket_noise::prelude::FastNoise;
-use nalgebra_glm::Vec2;
+use nalgebra_glm::{vec3, Vec3};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use crate::boundaries::{
@@ -12,7 +12,7 @@ use crate::boundaries::{
     PlateBoundary,
 };
 use crate::graph::{MapGraph, Region};
-use crate::map::{average_elevation, fractal_noise, MapSettings, MAP_HALF_EXTENT};
+use crate::map::{average_elevation, fractal_noise, MapSettings, MapShape, MAP_HALF_EXTENT};
 use crate::plates::past_plates;
 
 /// Numbers of iterations offered to the user, see `MapSettings::iterations`.
@@ -46,7 +46,7 @@ type Boundaries = Vec<Option<PlateBoundary>>;
 /// Returns the height of every corner above that sea, in km: a `Vec<f32>` free from the
 /// bounds of the elevations.
 pub(crate) fn assign_tectonic_elevation(graph: &mut MapGraph, settings: &MapSettings) -> Vec<f32> {
-    let noise = ReliefNoise::new(settings.seed);
+    let noise = ReliefNoise::on(graph.shape(), settings.seed);
     let history = history(graph, settings);
     let thicknesses = crust_thicknesses(graph, &history, settings.iterations, &noise, WEAR);
     let present = history.last().map_or(&[][..], Vec::as_slice);
@@ -209,16 +209,24 @@ fn near_fronts(
     /// Distance to the center of a tile, in map units, beyond which no boundary matters:
     /// reach of the widest profile, `SMOOTHING`, largest `BEND` and half a tile.
     const RANGE: f32 = 20.;
+    /// The same on a planet, whose tiles and bends have one more axis.
+    const PLANET_RANGE: f32 = 22.;
 
     let fronts: Vec<_> = fronts(graph, boundaries).collect();
+    // Cubes on a planet: the tiles of a flat map all lie at the same height.
+    let on_planet = graph.shape() == MapShape::Planet;
+    let depth = |z: f32| on_planet.then(|| (z / TILE).floor() as i32);
+    let range = if on_planet { PLANET_RANGE } else { RANGE };
     let mut tiles: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (id, region) in graph.regions.iter().enumerate() {
         let [x, y] = [region.site.x, region.site.y].map(|v| (v / TILE).floor() as i32);
-        tiles.entry((x, y)).or_default().push(id);
+        let tile = (x, y, depth(region.site.z));
+        tiles.entry(tile).or_default().push(id);
     }
-    let compute_tile = |(&(x, y), ids): (&(i32, i32), &Vec<usize>)| {
-        let center = TILE * Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-        let is_near = |front: &&Front| (front.middle - center).norm() < RANGE;
+    let compute_tile = |(&(x, y, z), ids): (&(i32, i32, Option<i32>), &Vec<usize>)| {
+        let z = z.map_or(0., |z| z as f32 + 0.5);
+        let center = TILE * vec3(x as f32 + 0.5, y as f32 + 0.5, z);
+        let is_near = |front: &&Front| (front.middle - center).norm() < range;
         let nearby: Vec<_> = fronts.iter().filter(is_near).copied().collect();
         let result = |&id: &usize| (id, compute(id, &graph.regions[id], &nearby));
         ids.iter().map(result).collect::<Vec<_>>()
@@ -243,7 +251,7 @@ fn near_fronts(
 /// An edge between two plates.
 #[derive(Clone, Copy)]
 struct Front {
-    middle: Vec2,
+    middle: Vec3,
     /// Id of the plate and boundary of each side.
     sides: [(usize, PlateBoundary); 2],
 }
@@ -260,9 +268,9 @@ impl Front {
     }
 }
 
-/// Distance from a `point: Vec2` of a plate to the nearest front where it undergoes a
+/// Distance from a `point: Vec3` of a plate to the nearest front where it undergoes a
 /// `BoundaryKind`, in map units. Infinite without any.
-fn distance_to(kind: BoundaryKind, point: Vec2, plate: usize, fronts: &[Front]) -> f32 {
+fn distance_to(kind: BoundaryKind, point: Vec3, plate: usize, fronts: &[Front]) -> f32 {
     let concerned = fronts.iter();
     let concerned = concerned.filter(|front| front.intensity(kind, plate) > 0.);
     let squares = concerned.map(|front| (front.middle - point).norm_squared());
@@ -310,10 +318,10 @@ impl Profile {
         }
     }
 
-    /// Strength at a `point: Vec2` of a plate, in the unit of the intensities. These are
+    /// Strength at a `point: Vec3` of a plate, in the unit of the intensities. These are
     /// averaged over the boundaries around, whatever their kind: a few odd cells hardly
     /// count, and a range tapers off at its ends.
-    fn strength(&self, point: Vec2, plate: usize, fronts: &[Front]) -> f32 {
+    fn strength(&self, point: Vec3, plate: usize, fronts: &[Front]) -> f32 {
         /// How much farther than the nearest edge the others count, in map units.
         const SMOOTHING: f32 = 5.5;
 
@@ -339,10 +347,20 @@ struct ReliefNoise {
     growth: FastNoise,
     islands: FastNoise,
     bend: [FastNoise; 2],
+    /// Bend along the third axis, on a planet only: a flat map stays in its plane.
+    bend_height: Option<FastNoise>,
+    shape: MapShape,
 }
 
 impl ReliefNoise {
+    /// Irregularities of a flat map.
+    #[cfg(test)]
     fn new(seed: u64) -> Self {
+        Self::on(MapShape::Flat, seed)
+    }
+
+    /// Irregularities of a map of a given `MapShape`, read in space on a planet.
+    fn on(shape: MapShape, seed: u64) -> Self {
         let mut rng = StdRng::seed_from_u64(seed ^ SEED_MASK);
         let mut noise = |frequency| {
             let mut noise = fractal_noise(rng.random());
@@ -354,7 +372,33 @@ impl ReliefNoise {
             growth: noise(4.),
             islands: noise(10.),
             bend: [noise(3.), noise(3.)],
+            bend_height: (shape == MapShape::Planet).then(|| noise(3.)),
+            shape,
         }
+    }
+
+    /// Move of the ranges at a `site: Vec3`, as a `Vec3` in map units.
+    fn bend_at(&self, site: Vec3) -> Vec3 {
+        /// Largest move along each axis, in map units.
+        const BEND: f32 = 3.;
+
+        let pos = site / MAP_HALF_EXTENT;
+        let [x, y] = self.bend.each_ref().map(|n| self.read(n, pos));
+        let z = self.bend_height.as_ref().map_or(0., |n| self.read(n, pos));
+        let bend = BEND * vec3(x, y, z);
+        match self.shape {
+            MapShape::Flat => bend,
+            // Along the surface: away from it, no boundary would be near any more.
+            MapShape::Planet => {
+                let up = site.normalize();
+                bend - up * bend.dot(&up)
+            }
+        }
+    }
+
+    /// Reads one of its noises at a `pos: Vec3`, as a `f32`.
+    fn read(&self, noise: &FastNoise, pos: Vec3) -> f32 {
+        self.shape.noise(noise, pos)
     }
 }
 
@@ -365,22 +409,22 @@ fn region_growth(region: &Region, fronts: &[Front], noise: &ReliefNoise) -> f32 
     const ARC_GROWTH: f32 = 3.;
     /// Thickness lost in a rift at an intensity of 1 by a normal crust, in km.
     const RIFT_THINNING: f32 = 1.25;
-    /// Largest move of the ranges along each axis, in map units.
-    const BEND: f32 = 3.;
 
     let site = region.site;
     let pos = site / MAP_HALF_EXTENT;
     if !region.continental {
         // The noise breaks the arcs into islands; none by the frame of the map.
-        let islands = (0.9 + 4. * noise.islands.get_noise(pos.x, pos.y)).clamp(0., 1.6);
-        let from_frame = ((MAP_HALF_EXTENT - site.amax()) / 4. - 0.5).clamp(0., 1.);
+        let islands = (0.9 + 4. * noise.read(&noise.islands, pos)).clamp(0., 1.6);
+        let from_frame = match noise.shape {
+            MapShape::Flat => ((MAP_HALF_EXTENT - site.amax()) / 4. - 0.5).clamp(0., 1.),
+            MapShape::Planet => 1.,
+        };
         return ARC_GROWTH * islands * from_frame * ARC.strength(site, region.plate, fronts);
     }
-    let [x, y] = noise.bend.each_ref().map(|n| n.get_noise(pos.x, pos.y));
-    let bend = BEND * Vec2::new(x, y);
+    let bend = noise.bend_at(site);
     // The boundaries are rather straight: the ranges would look like walls.
     let mountain = |profile: Profile| profile.strength(site + bend, region.plate, fronts);
-    let variation = (0.8 + 1.2 * noise.growth.get_noise(pos.x, pos.y)).max(0.);
+    let variation = (0.8 + 1.2 * noise.read(&noise.growth, pos)).max(0.);
     // Bent less, to stay between the ridges at its ends.
     let rift = RIFT.strength(site + bend / 2., region.plate, fronts);
     // Where three plates meet, a rift stops before a collision rather than lower it.
@@ -406,7 +450,7 @@ fn region_height(region: &Region, thickness: f32, fronts: &[Front], noise: &Reli
 
     let site = region.site;
     let pos = site / MAP_HALF_EXTENT;
-    let terrain = noise.terrain.get_noise(pos.x, pos.y);
+    let terrain = noise.read(&noise.terrain, pos);
     let floating = buoyancy(thickness - normal_thickness(region));
     if region.continental {
         return PLAIN + floating + 1.1 * terrain;
@@ -428,7 +472,7 @@ mod tests {
     use crate::boundaries::{assign_boundaries, tests::two_plates};
     use crate::graph::Region;
     use crate::map::{MapSettings, ReliefSource, TESTED_SIZES};
-    use crate::plates::tests::{check_all, generate, small};
+    use crate::plates::tests::{check_all, generate, planet, small};
     use crate::plates::Plate;
 
     fn tectonic(seed: u64) -> MapSettings {
@@ -568,12 +612,12 @@ mod tests {
     /// Continent on the left, ocean on the right, both going together at a speed of 1.
     fn coast(map: &MapGraph) -> MapGraph {
         let left = Plate {
-            velocity: Vec2::new(1., 0.),
+            velocity: vec3(1., 0., 0.),
             ..Plate::default()
         };
         two_plates(
             map,
-            Vec2::new(1., 0.),
+            vec3(1., 0., 0.),
             |plate, _| plate == 0,
             [left, Plate::default()],
         )
@@ -619,10 +663,196 @@ mod tests {
         }
     }
 
+    /// A planet cut in two along the meridian where x is null: a continent on the side of
+    /// the negative x, going over the ocean of the other side at a speed of 1.
+    fn planet_coast(seed: u64, size: u32) -> MapGraph {
+        let mut graph = generate(MapSettings {
+            size,
+            ..planet(seed)
+        });
+        for region in &mut graph.regions {
+            region.plate = usize::from(region.site.x > 0.);
+            region.continental = region.plate == 0;
+        }
+        for id in 0..graph.regions.len() {
+            let region = &graph.regions[id];
+            let mut around = region.neighbors.iter().map(|&j| &graph.regions[j]);
+            let kind = [Cordillera, Trench][region.plate];
+            graph.regions[id].boundary =
+                around
+                    .any(|other| other.plate != region.plate)
+                    .then_some(PlateBoundary {
+                        kind,
+                        intensity: 1.,
+                    });
+        }
+        graph
+    }
+
+    #[test]
+    fn no_front_is_missed_on_a_planet() {
+        /// Distance at which a front may still matter: that of the widest profile, bent.
+        const REACH: f32 = 2.5 * COLLISION.width + 5.5 + 5.2;
+
+        for size in [64, 128] {
+            let graph = generate(MapSettings { size, ..planet(1) });
+            let boundaries: Vec<_> = graph.regions.iter().map(|r| r.boundary).collect();
+            let all: Vec<_> = fronts(&graph, &boundaries).collect();
+            assert!(all.len() > 300, "{} fronts", all.len());
+            let within = |region: &Region, fronts: &[Front]| {
+                let near = |front: &&Front| (front.middle - region.site).norm() < REACH;
+                fronts.iter().filter(near).count() as f32
+            };
+            let found = near_fronts(&graph, &boundaries, |_, region, near| within(region, near));
+            for (region, found) in graph.regions.iter().zip(found) {
+                let expected = within(region, &all);
+                assert_eq!(found, expected, "size {size}: fronts of {:?}", region.site);
+            }
+        }
+    }
+
+    #[test]
+    fn the_ranges_of_a_planet_bend_along_its_surface() {
+        let graph = generate(planet(1));
+        let noise = ReliefNoise::on(MapShape::Planet, 1);
+        let (mut longest, mut polewards) = (0f32, 0f32);
+        for region in &graph.regions {
+            let bend = noise.bend_at(region.site);
+            // Any move towards the sky takes the ranges away from every boundary.
+            let rising = bend.dot(&region.site.normalize());
+            assert!(rising.abs() < 1e-4, "{rising} at {:?}", region.site);
+            longest = longest.max(bend.norm());
+            // By the equator, only the third noise bends towards the poles.
+            if region.site.z.abs() < 0.5 {
+                polewards = polewards.max(bend.z.abs());
+            }
+        }
+        assert!(longest > 1., "nothing bends: {longest}");
+        assert!(polewards > 0.5, "nothing bends to the poles: {polewards}");
+    }
+
+    #[test]
+    fn ranges_and_trenches_follow_the_boundaries_of_a_planet() {
+        let on_planet = |settings: MapSettings| MapSettings {
+            shape: crate::map::MapShape::Planet,
+            ..settings
+        };
+        // The noise is read in space: the relief of the north is not that of the south
+        // seen in a mirror, as it is when the height of a place is left out.
+        let mut quiet = generate(planet(1));
+        for region in &mut quiet.regions {
+            region.plate = 0;
+            region.continental = true;
+            region.boundary = None;
+        }
+        assign_tectonic_elevation(&mut quiet, &on_planet(one_epoch(1)));
+        let north = quiet.regions.iter().filter(|r| r.site.z > 4.);
+        let pairs: Vec<_> = north
+            .map(|region| {
+                let mirror = vec3(region.site.x, region.site.y, -region.site.z);
+                let distance = |r: &&Region| (r.site - mirror).norm_squared();
+                let south = quiet.regions.iter();
+                let south = south.min_by(|a, b| distance(a).total_cmp(&distance(b)));
+                (region.elevation, south.unwrap().elevation)
+            })
+            .collect();
+        let count = pairs.len() as f32;
+        assert!(count > 1000., "{count} cells in the north");
+        let means = pairs.iter().fold((0., 0.), |m, p| (m.0 + p.0, m.1 + p.1));
+        let means = (means.0 / count, means.1 / count);
+        let moment = |of: fn((f32, f32)) -> f32| {
+            let centered = pairs.iter().map(|p| of((p.0 - means.0, p.1 - means.1)));
+            centered.sum::<f32>() / count
+        };
+        let (north, south) = (moment(|p| p.0 * p.0), moment(|p| p.1 * p.1));
+        assert!(north.sqrt() > 0.005, "the plains are flat: {north}");
+        let likeness = moment(|p| p.0 * p.1) / (north * south).sqrt();
+        assert!(likeness < 0.5, "the south mirrors the north: {likeness}");
+
+        // A range along the coast and a trench before it, as far from it at both sizes.
+        let slices = [-14.0..-8., -4.0..-1., 0.5..2.0, 6.0..12.];
+        let sizes = [64, 128].map(|size| {
+            // The noises even out over a few seeds.
+            let mut means = [0.; 4];
+            for seed in 1..=4 {
+                let mut graph = planet_coast(seed, size);
+                assign_tectonic_elevation(&mut graph, &on_planet(one_epoch(seed)));
+                for (mean, range) in means.iter_mut().zip(slices.clone()) {
+                    let cells = graph.regions.iter().filter(|r| range.contains(&r.site.x));
+                    let elevations: Vec<_> = cells.map(|r| r.elevation).collect();
+                    assert!(elevations.len() > 100, "{} cells", elevations.len());
+                    *mean += elevations.iter().sum::<f32>() / elevations.len() as f32 / 4.;
+                }
+            }
+            println!("size {size}: plain, range, trench, floor {means:?}");
+            let [plain, range, trench, floor] = means;
+            assert!(range > plain + 0.15, "size {size}: {means:?}");
+            assert!((0.5..0.6).contains(&plain), "size {size}: {means:?}");
+            assert!(trench < floor - 0.05, "size {size}: {means:?}");
+            assert!(floor < 0.3, "size {size}: {means:?}");
+            means
+        });
+        for (mean, reference) in sizes[1].iter().zip(sizes[0]) {
+            assert!((mean - reference).abs() < 0.06, "{sizes:?}");
+        }
+
+        // On the planets as they are generated: the same relief along the same boundaries
+        // as on the flat maps, between the bounds of the elevations.
+        const INSIDE: f32 = 6.;
+        const GAP: f32 = 0.05;
+        let cases: Vec<_> = (1..=20).map(|seed| on_planet(tectonic(seed))).collect();
+        let maps = check_all(&cases, |settings, graph| {
+            let seed = settings.seed;
+            for corner in &graph.corners {
+                let elevation = corner.elevation;
+                assert!((0. ..=1.).contains(&elevation), "seed {seed}: {elevation}");
+            }
+            let mut cells = vec![];
+            for region in &graph.regions {
+                let elevation = region.elevation;
+                assert!((0. ..=1.).contains(&elevation), "seed {seed}: {elevation}");
+                if let Some((kind, distance)) = nearest_boundary(graph, region) {
+                    cells.push((region.continental, kind, distance, elevation));
+                }
+            }
+            cells
+        });
+        let cells: Vec<_> = maps.into_iter().flatten().collect();
+        let inside = |land| {
+            let cells = cells.iter().filter(|c| c.0 == land && c.2 > INSIDE);
+            mean(cells.map(|c| c.3))
+        };
+        let (continent, sea_floor) = (inside(true), inside(false));
+        assert!(
+            continent > 0.5 && sea_floor < 0.5 - 2. * GAP,
+            "{continent}, {sea_floor}"
+        );
+        let along = |kind: BoundaryKind, reach: f32| {
+            let land = matches!(kind, Collision | Cordillera | Rift);
+            let near = cells
+                .iter()
+                .filter(|c| c.0 == land && c.1 == kind && c.2 <= reach);
+            mean(near.map(|c| c.3))
+        };
+        let (collision, cordillera) = (along(Collision, 2.), along(Cordillera, 3.));
+        let trench = along(Trench, 0.);
+        println!(
+            "continent {continent}, collision {collision}, cordillera {cordillera}, \
+             sea floor {sea_floor}, trench {trench}"
+        );
+        assert!(collision > continent + GAP, "{collision}, {continent}");
+        assert!(cordillera > continent + GAP, "{cordillera}, {continent}");
+        // The plates of a planet turn: away from their centers they meet more slowly than
+        // those of a flat map (0.66 on average against 0.74), and their trenches are not as
+        // deep (0.039 under the floor over these seeds, against 0.054 on the flat maps). The
+        // coast above, set by hand at a speed of 1, keeps the whole gap.
+        assert!(trench < sea_floor - 0.6 * GAP, "{trench}, {sea_floor}");
+    }
+
     /// Elevation of the middle of a vertical boundary between two continents, where the
     /// cells within `half_length` of it undergo `odd` and the others `usual`.
     fn mixed_boundary(usual: BoundaryKind, odd: BoundaryKind, half_length: f32) -> f32 {
-        let across = Vec2::new(1., 0.);
+        let across = vec3(1., 0., 0.);
         let still = [Plate::default(); 2];
         let elevations = (1..=6).map(|seed| {
             let mut graph = two_plates(&generate(small(seed)), across, |_, _| true, still);
@@ -674,7 +904,7 @@ mod tests {
         let mut crest = vec![];
         for seed in 1..=4 {
             let map = generate(small(seed));
-            let mut graph = two_plates(&map, Vec2::new(1., 0.), |_, _| true, still);
+            let mut graph = two_plates(&map, vec3(1., 0., 0.), |_, _| true, still);
             for region in &mut graph.regions {
                 if let Some(boundary) = &mut region.boundary {
                     boundary.kind = Collision;
@@ -796,12 +1026,12 @@ mod tests {
     /// boundary, and its boundaries when both halves crash into each other, then slide.
     fn crash(map: &MapGraph, radius: f32) -> (MapGraph, [Boundaries; 2]) {
         let plate = |x, y| Plate {
-            velocity: Vec2::new(x, y),
+            velocity: vec3(x, y, 0.),
             ..Plate::default()
         };
         let still = Plate::default();
-        let across = Vec2::new(1., 0.);
-        let land = |_, site: Vec2| site.norm() < radius;
+        let across = vec3(1., 0., 0.);
+        let land = |_, site: Vec3| site.norm() < radius;
         let graph = two_plates(map, across, land, [plate(1., 0.), still]);
         let boundaries = [plate(1., 0.), plate(0., 1.)]
             .map(|moving| boundaries_between(&graph, &[moving, still]));

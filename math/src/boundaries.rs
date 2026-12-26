@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use nalgebra_glm::Vec2;
+use nalgebra_glm::{vec3, Vec3};
 
 use crate::graph::{MapGraph, PlateEdge};
+use crate::map::MapShape;
 use crate::plates::Plate;
 use BoundaryKind::*;
 
@@ -67,6 +68,7 @@ pub(crate) fn boundaries_between(graph: &MapGraph, plates: &[Plate]) -> Vec<Opti
         for contact in &front {
             let continental = contact.regions.map(|id| graph.regions[id].continental);
             let normal = smooth_normal(&front, contact.middle);
+            let normal = level_normal(graph.shape(), normal, contact.middle);
             let sides = interaction(&plates, continental, contact.middle, normal);
             for (id, side) in contact.regions.into_iter().zip(sides) {
                 if boundaries[id] < Some(side) {
@@ -103,9 +105,9 @@ fn close_lone_openings(graph: &MapGraph, boundaries: &mut [Option<PlateBoundary>
 /// An edge between two plates, seen from the first one.
 struct Contact {
     regions: [usize; 2],
-    middle: Vec2,
+    middle: Vec3,
     /// Normal of the edge, towards the second plate, as long as the edge.
-    normal: Vec2,
+    normal: Vec3,
 }
 
 impl Contact {
@@ -115,30 +117,47 @@ impl Contact {
         Self {
             regions: edge.regions,
             middle: (from + to) / 2.,
-            normal: Vec2::new(along.y, -along.x),
+            normal: match graph.shape() {
+                MapShape::Flat => vec3(along.y, -along.x, 0.),
+                MapShape::Planet => along.cross(&(from + to).normalize()),
+            },
         }
     }
 }
 
-/// Unit normal of the boundary between two plates around a `point: Vec2`: the edges
+/// Unit normal of the boundary between two plates around a `point: Vec3`: the edges
 /// zigzag from cell to cell, so that their own normals mean nothing. Null in the
 /// unlikely case where they cancel out.
-fn smooth_normal(front: &[Contact], point: Vec2) -> Vec2 {
+fn smooth_normal(front: &[Contact], point: Vec3) -> Vec3 {
     /// Distance, in map units, at which an edge stops counting.
     const RADIUS: f32 = 4.;
 
     let weight = |contact: &Contact| (1. - (contact.middle - point).norm() / RADIUS).max(0.);
-    let sum: Vec2 = front.iter().map(|c| c.normal * weight(c)).sum();
+    let sum: Vec3 = front.iter().map(|c| c.normal * weight(c)).sum();
     sum.try_normalize(f32::EPSILON).unwrap_or_default()
 }
 
-/// What two plates, of the given crusts, undergo at a `point: Vec2` they share.
-/// `normal: Vec2` goes from the first one to the second one.
+/// The part of a unit `normal: Vec3` along the surface of a map at a `point: Vec3`, as a
+/// `Vec3` of length 1: all of it on a flat map. The edges around a point of a planet lie on
+/// a sphere, and their normals do not all touch it there.
+fn level_normal(shape: MapShape, normal: Vec3, point: Vec3) -> Vec3 {
+    match shape {
+        MapShape::Flat => normal,
+        MapShape::Planet => {
+            let up = point.normalize();
+            let level = normal - up * normal.dot(&up);
+            level.try_normalize(f32::EPSILON).unwrap_or_default()
+        }
+    }
+}
+
+/// What two plates, of the given crusts, undergo at a `point: Vec3` they share.
+/// `normal: Vec3` goes from the first one to the second one.
 fn interaction(
     plates: &[Plate; 2],
     continental: [bool; 2],
-    point: Vec2,
-    normal: Vec2,
+    point: Vec3,
+    normal: Vec3,
 ) -> [PlateBoundary; 2] {
     /// Speed of approach or separation, relative to that of the slide, under which
     /// the plates only slide.
@@ -147,7 +166,10 @@ fn interaction(
     let [first, second] = plates;
     let velocity = first.velocity_at(point) - second.velocity_at(point);
     let closing = velocity.dot(&normal);
-    let slide = velocity.perp(&normal).abs();
+    let slide = match first.shape {
+        MapShape::Flat => velocity.xy().perp(&normal.xy()).abs(),
+        MapShape::Planet => velocity.cross(&normal).norm(),
+    };
     let (kinds, intensity) = if closing.abs() <= MIN_CLOSING * slide {
         ([Transform; 2], slide)
     } else if closing > 0. {
@@ -179,15 +201,17 @@ pub(crate) mod tests {
     use super::*;
     use crate::graph::Region;
     use crate::map::{MapSettings, TESTED_SIZES};
-    use crate::plates::tests::{check_all, generate, small};
+    use crate::plates::past_plates;
+    use crate::plates::tests::{check_all, generate, planet, small};
+    use crate::sphere::PLANET_RADIUS;
 
     /// Splits the cells of a real map between two plates, by the line through the
-    /// origin that `across: Vec2`, a unit vector, crosses from plate 0 to plate 1.
+    /// origin that `across: Vec3`, a unit vector, crosses from plate 0 to plate 1.
     /// `continental` tells the crust of a cell from its plate and its site.
     pub(crate) fn two_plates(
         map: &MapGraph,
-        across: Vec2,
-        continental: impl Fn(usize, Vec2) -> bool,
+        across: Vec3,
+        continental: impl Fn(usize, Vec3) -> bool,
         plates: [Plate; 2],
     ) -> MapGraph {
         split(map, |site| site.dot(&across) > 0., continental, plates)
@@ -196,8 +220,8 @@ pub(crate) mod tests {
     /// Same as `two_plates`, plate 1 being wherever `in_second` is `true`.
     fn split(
         map: &MapGraph,
-        in_second: impl Fn(Vec2) -> bool,
-        continental: impl Fn(usize, Vec2) -> bool,
+        in_second: impl Fn(Vec3) -> bool,
+        continental: impl Fn(usize, Vec3) -> bool,
         plates: [Plate; 2],
     ) -> MapGraph {
         let mut graph = map.clone();
@@ -243,12 +267,12 @@ pub(crate) mod tests {
         // Velocity of plate 0 seen from plate 1: towards it, then along the boundary.
         let closer = [(1., 0.), (1., 1.), (0.7, -1.)];
         let sliding = [(0., 1.), (0., -1.), (0.1, 1.), (-0.1, 1.)];
-        let drift = Vec2::new(-0.7, 0.4);
+        let drift = vec3(-0.7, 0.4, 0.);
 
         let map = generate(small(1));
         for across in [(1., 0.), (0., 1.), (0.6, 0.8), (-0.8, 0.6)] {
-            let across = Vec2::new(across.0, across.1);
-            let along = Vec2::new(-across.y, across.x);
+            let across = vec3(across.0, across.1, 0.);
+            let along = vec3(-across.y, across.x, 0.);
             let check = |crusts: [bool; 2], (ahead, aside), densities: [f32; 2], expected| {
                 let velocity = ahead * across + aside * along;
                 let plate = |velocity, density| Plate {
@@ -304,15 +328,15 @@ pub(crate) mod tests {
             (-1., [Rift, Ridge], [Ridge, Ridge]),
         ] {
             let moving = Plate {
-                velocity: Vec2::new(velocity, 0.),
+                velocity: vec3(velocity, 0., 0.),
                 ..still
             };
             let denser = Plate {
                 density: 0.5,
                 ..still
             };
-            let continental = |plate, site: Vec2| plate == 0 && site.y > 0.;
-            let graph = two_plates(&map, Vec2::new(1., 0.), continental, [moving, denser]);
+            let continental = |plate, site: Vec3| plate == 0 && site.y > 0.;
+            let graph = two_plates(&map, vec3(1., 0., 0.), continental, [moving, denser]);
             for (region, boundary) in boundary_cells(&graph) {
                 // The cells of the ocean by the coast face both crusts.
                 if region.plate == 0 || region.site.y.abs() > 2. {
@@ -330,10 +354,10 @@ pub(crate) mod tests {
         // it crashes into the left side of plate 1 and slides along its lower side.
         let map = generate(small(1));
         let moving = Plate {
-            velocity: Vec2::new(1., 0.),
+            velocity: vec3(1., 0., 0.),
             ..Plate::default()
         };
-        let quarter = |site: Vec2| site.x > 0. && site.y > 0.;
+        let quarter = |site: Vec3| site.x > 0. && site.y > 0.;
         let graph = split(&map, quarter, |_, _| true, [moving, Plate::default()]);
         let mut seen = [0; 2];
         for (region, boundary) in boundary_cells(&graph) {
@@ -354,14 +378,14 @@ pub(crate) mod tests {
             let settings = MapSettings { size, ..small(1) };
             let still = [Plate::default(); 2];
             // Plate 1 is the upper right quarter of the map.
-            let quarter = |site: Vec2| site.x > 0. && site.y > 0.;
+            let quarter = |site: Vec3| site.x > 0. && site.y > 0.;
             let graph = split(&generate(settings), quarter, |_, _| true, still);
             let contacts = graph.plate_edges().map(|edge| Contact::new(&graph, &edge));
             let front: Vec<_> = contacts.collect();
             // On its left side, 2 units from the bend: the lower side tilts the normal.
-            let normal = smooth_normal(&front, Vec2::new(0., 2.));
+            let normal = smooth_normal(&front, vec3(0., 2., 0.));
             assert!((0.12..0.4).contains(&normal.y), "size {size}: {normal:?}");
-            let normal = smooth_normal(&front, Vec2::new(0., 8.));
+            let normal = smooth_normal(&front, vec3(0., 8., 0.));
             assert!(normal.y.abs() < 0.12, "size {size}: {normal:?} far from it");
         }
     }
@@ -369,7 +393,7 @@ pub(crate) mod tests {
     #[test]
     fn a_turning_plate_gets_closer_on_one_side_only() {
         const SPIN: f32 = 0.03;
-        let center = Vec2::new(-16., 5.);
+        let center = vec3(-16., 5., 0.);
         let turning = Plate {
             center,
             rotation: SPIN,
@@ -377,7 +401,7 @@ pub(crate) mod tests {
         };
         let map = generate(small(1));
         let plates = [turning, Plate::default()];
-        let graph = two_plates(&map, Vec2::new(1., 0.), |_, _| true, plates);
+        let graph = two_plates(&map, vec3(1., 0., 0.), |_, _| true, plates);
         let mut seen = [0; 3];
         for (region, PlateBoundary { kind, intensity }) in boundary_cells(&graph) {
             // Counterclockwise: the plate moves right below its center, left above it,
@@ -451,6 +475,152 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn plates_turn_around_the_planet() {
+        let cases: Vec<_> = (1..=20).map(planet).collect();
+        // Sides of the edges between two plates whose kind tells how both plates move
+        // there, out of all of them: getting closer, moving apart, sliding.
+        let sides = check_all(&cases, |settings, graph| {
+            let seed = settings.seed;
+            assert_eq!(graph.plates.len(), 12, "seed {seed}");
+            // The movements of today and those of the past: rotations around the planet.
+            let past = past_plates(&graph.plates, seed, 4);
+            for plates in past.iter().chain([&graph.plates]) {
+                for plate in plates {
+                    let case = format!("seed {seed}: {plate:?}");
+                    let center = plate.center;
+                    assert!((center.norm() - PLANET_RADIUS).abs() < 1e-3, "{case}");
+                    let speed = plate.velocity_at(center).norm();
+                    assert!((0.1..=1.0001).contains(&speed), "{case}: speed {speed}");
+                    let gap = (plate.velocity_at(center) - plate.velocity).norm();
+                    assert!(gap < 1e-4, "{case}: {gap} off its velocity");
+                    let places: Vec<_> = graph.regions.iter().map(|r| r.site).collect();
+                    let mut fastest = 0f32;
+                    for (i, &place) in places.iter().enumerate() {
+                        let velocity = plate.velocity_at(place);
+                        let rising = velocity.dot(&place.normalize());
+                        assert!(
+                            rising.abs() < 1e-4,
+                            "{case}: leaves the planet by {rising} at {place:?}"
+                        );
+                        fastest = fastest.max(velocity.norm());
+                        // A plate is rigid: no two of its points get closer.
+                        let other = places[(31 * i + 7) % places.len()];
+                        let closing = (plate.velocity_at(other) - velocity).dot(&(other - place));
+                        assert!(closing.abs() < 2e-3, "{case}: bends by {closing}");
+                    }
+                    // Turning on itself never outruns its drift by far.
+                    assert!(fastest < 1.5, "{case}: {fastest}");
+                }
+            }
+
+            let mut sides = [[0usize; 2]; 3];
+            for edge in graph.plate_edges() {
+                let [first, second] = edge.regions.map(|id| &graph.regions[id]);
+                let [from, to] = edge.corners.map(|id| graph.corners[id].pos);
+                let middle = (from + to) / 2.;
+                let up = middle.normalize();
+                let across = second.site - first.site;
+                let across = (across - up * across.dot(&up)).normalize();
+                let [a, b] = [first, second].map(|r| graph.plates[r.plate].velocity_at(middle));
+                let closing = (a - b).dot(&across);
+                let slide = ((a - b) - across * closing).norm();
+                for region in [first, second] {
+                    let kind = region.boundary.expect("a cell by another plate").kind;
+                    let (class, follows) = match kind {
+                        Collision | Cordillera | Arc | Trench => (0, closing > 0.),
+                        Ridge | Rift => (1, closing < 0.),
+                        Transform => (2, closing.abs() < slide),
+                    };
+                    sides[class][0] += usize::from(follows);
+                    sides[class][1] += 1;
+                }
+            }
+            sides
+        });
+        // The zigzag of the cells and the other plates around blur a few of them.
+        let names = ["getting closer", "moving apart", "sliding"];
+        for (class, (name, least)) in names.into_iter().zip([0.75, 0.75, 0.6]).enumerate() {
+            let [follow, all] = [0, 1].map(|i| sides.iter().map(|s| s[class][i]).sum::<usize>());
+            let share = follow as f32 / all as f32;
+            println!("{name}: {follow} sides of {all}, {share:.3}");
+            assert!(all > 2000, "{all} sides {name}");
+            assert!(share >= least, "{name}: {share} of {all} sides");
+        }
+    }
+
+    #[test]
+    fn the_normals_of_a_planet_touch_it() {
+        let graph = generate(planet(1));
+        let contacts = graph.plate_edges().map(|edge| Contact::new(&graph, &edge));
+        let contacts: Vec<_> = contacts.collect();
+        let mut leaning = 0;
+        for contact in &contacts {
+            let up = contact.middle.normalize();
+            // Whatever the plates: the edges around turn with the sphere.
+            let smooth = smooth_normal(&contacts, contact.middle);
+            leaning += usize::from(smooth.dot(&up).abs() > 1e-3);
+            let level = level_normal(MapShape::Planet, smooth, contact.middle);
+            assert!(level.dot(&up).abs() < 1e-5, "{level:?} leaves the planet");
+            let null = level == Vec3::zeros();
+            assert!(null || (level.norm() - 1.).abs() < 1e-5, "{level:?}");
+            assert_eq!(level_normal(MapShape::Flat, smooth, contact.middle), smooth);
+        }
+        assert!(leaning > 100, "{leaning} normals to bring back");
+    }
+
+    #[test]
+    fn every_kind_of_boundary_appears_on_planets() {
+        let cases: Vec<_> = (1..=20).map(planet).collect();
+        let checks = check_all(&cases, |settings, graph| {
+            let seed = settings.seed;
+            // Neighbors of the same plate: pairs, and those of the same kind.
+            let (mut pairs, mut same) = (0, 0);
+            let mut kinds = vec![];
+            for (region, PlateBoundary { kind, intensity }) in boundary_cells(graph) {
+                let case = format!("seed {seed}: {kind:?} at {:?}", region.site);
+                assert!(intensity.is_finite() && intensity >= 0., "{case}");
+                if kind != Transform {
+                    let continental = matches!(kind, Collision | Cordillera | Rift);
+                    assert_eq!(region.continental, continental, "{case}");
+                }
+                let other_side: Vec<_> = across(graph, region).collect();
+                let faces = |kinds: &[BoundaryKind]| {
+                    let mut facing = other_side.iter().filter_map(|r| r.boundary);
+                    facing.any(|boundary| kinds.contains(&boundary.kind))
+                };
+                match kind {
+                    Arc | Cordillera => assert!(faces(&[Trench]), "{case}: no trench"),
+                    Collision => assert!(faces(&[Collision]), "{case}: alone"),
+                    Trench => assert!(faces(&[Arc, Cordillera, Collision, Trench]), "{case}"),
+                    Ridge | Rift => assert!(faces(&[Ridge, Rift]), "{case}: alone"),
+                    Transform => {}
+                }
+                for &j in &region.neighbors {
+                    let neighbor = &graph.regions[j];
+                    if neighbor.plate == region.plate {
+                        if let Some(boundary) = neighbor.boundary {
+                            pairs += 1;
+                            same += usize::from(boundary.kind == kind);
+                        }
+                    }
+                }
+                kinds.push(kind);
+            }
+            (pairs, same, kinds)
+        });
+        for kind in BoundaryKind::ALL {
+            let cells = checks.iter().flat_map(|check| &check.2);
+            let count = cells.filter(|&&k| k == kind).count();
+            println!("{kind:?}: {count} cells");
+            assert!(count > 100, "{count} cells of {kind:?}");
+        }
+        let (pairs, same) = checks.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let share = same as f32 / pairs as f32;
+        assert!(pairs > 10_000, "{pairs} pairs");
+        assert!(share >= 0.85, "{share} of the neighbors agree");
+    }
+
+    #[test]
     fn boundaries_look_alike_at_every_size() {
         let cases: Vec<_> = (1..=5)
             .flat_map(|seed| {
@@ -471,7 +641,7 @@ pub(crate) mod tests {
             for (larger, size) in larger.iter().zip(&TESTED_SIZES[1..]) {
                 let (mut near, mut same, mut gap) = (0., 0., 0.);
                 for (plate, site, boundary) in small {
-                    let distance = |other: &Vec2| (other - site).norm();
+                    let distance = |other: &Vec3| (other - site).norm();
                     let cells = larger.iter().filter(|cell| cell.0 == *plate);
                     let nearest = cells.min_by(|a, b| distance(&a.1).total_cmp(&distance(&b.1)));
                     let Some((_, _, other)) = nearest.filter(|cell| distance(&cell.1) < 1.5) else {

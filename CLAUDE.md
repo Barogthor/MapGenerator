@@ -14,7 +14,7 @@ cargo check              # Fast compilation check
 cargo clippy             # Run linter
 cargo fmt                # Format code
 cargo test --workspace   # Run tests of all crates
-cargo run --release --example measure -- 512   # Time the generation and the display of a size
+cargo run --release --example measure -- 512   # Time the generation and the display of a size: [size] [flat|planet|both] [passes]
 
 # Devs builds
 cargo build              # Build for fast iteration
@@ -68,12 +68,13 @@ It should inspire itself with architecture coming from game engines to optimize 
 **Map Generation Pipeline (math crate):**
 - `map.rs` - Core map generation with configurable distance/reshaping functions
 - `delaunay.rs` - Wrapper around Spade library for Delaunay triangulation  
-- `graph.rs` - `MapGraph`: Voronoi regions, corners and their adjacency, built from the triangulation
-- `plates.rs` - Tectonic plates, their crust and movements
+- `graph.rs` - `MapGraph`: Voronoi regions, corners and their adjacency, built from the triangulation, or from the triangles of a sphere
+- `sphere.rs` - Cells of a planet (`MapShape::Planet`): sites of a subdivided icosahedron, moved at random then relaxed, triangulated through a stereographic projection; a closed graph without ghost cells, of radius 18.05 (the area of the flat map), covered by plates and volcanoes like a flat map, with no wind, and oceans found by their size
+- `plates.rs` - Tectonic plates, their crust and movements: they slide on a flat map, and turn around an axis through the center of a planet
 - `boundaries.rs` - What happens where two plates meet: kind and intensity of every boundary cell
 - `tectonics.rs` - Relief of the plates: crust growing over iterations and epochs (push, wear, 70 km cap), then elevation
 - `erosion.rs` - Valleys carved by the water in the relief of the plates: ten passes over the area drained by each corner, then the steepest slopes collapse and the lone peaks are cut; the outline of land and water never changes
-- `volcanoes.rs` - Volcanoes along the subductions and the rifts, and in chains behind the hotspots: the extinct ones rise before the erosion, the active ones after it, with a flat crater of lava away from the water
+- `volcanoes.rs` - Volcanoes along the subductions and the rifts, and in chains behind the hotspots: the extinct ones rise before the erosion, the active ones after it, with a flat crater of lava away from the water; on a planet the places are drawn evenly over the sphere, searched in a grid of cubes, and a chain follows the rotation of its plate
 - `water.rs` - Ocean, lakes and coasts, from the sea level
 - `rivers.rs` - `Drainage`: way of the water down to the ocean, shared with the erosion; rivers flowing from the highlands, never straight into the ocean
 - `wind.rs` - Rain of the prevailing wind: the air fills up over the water and empties over the land, faster up the slopes, leaving the land behind a relief dry
@@ -82,12 +83,13 @@ It should inspire itself with architecture coming from game engines to optimize 
 
 **Rendering System (main crate):**
 - `pipeline.rs` - Three OpenGL rendering pipelines: Region (filled), Wire (boundaries), Site (points), gathered in `MapPipelines`; the ground and the outlines are indexed (`u32`), the layers are not
-- `edges.rs` - `EdgeLines`: irregular line of each cell edge, from the seed and its two corners (4 segments up to 128, 2 up to 256, straight beyond); the ground, outlines and rivers follow it, in 2D and in 3D, while the plate boundaries and their strips stay straight
+- `edges.rs` - `EdgeLines`: irregular line of each cell edge, from the seed and its two corners (4 segments up to 128, 2 up to 256, straight beyond); the ground, outlines and rivers follow it, in 2D, in 3D and on the globe (broken in the plane tangent at the middle of the edge, then put back on the sphere), while the plate boundaries and their strips stay straight
 - `mesh.rs` - Conversion of the graph into vertices (window-independent), gathered in a `MapMesh`: the cells share their vertices through an `IndexedMesh`, and each outline edge is drawn once
 - `background.rs` - `Worker`: generates the map and builds its `MapMesh` on a thread, one `Job` at a time; the window only sends the result to the graphics card, and another view of the same display only sends its `MapColors`
+- `globe.rs` - The `MapMesh` of a planet, always a globe: the land raised along the radius (1.7 units at most: the summits are softened, the plains are about as high as in 3D), the water left on the sphere, light baked in the frame of each place (a flat ground keeps its color everywhere), rivers lying on the triangles of the ground, strips, straight boundaries, arrows of the plates and marks of the volcanoes cut along these triangles as seen from the center, no frame
 - `relief.rs` - The `MapMesh` in relief (3D): one height per site and corner, light baked in the vertex colors, both mixed between two corners along the irregular edges, rivers and plate layers cut along the triangles of the ground
 - `view.rs` - Colors of the regions in each view (biomes, elevation or plates) and of the boundaries, names of the legends
-- `camera.rs` - Framing of the whole map, zoom and movements: `MapCamera` from above (2D), `OrbitCamera` around the relief (3D)
+- `camera.rs` - Framing of the whole map, zoom and movements: `MapCamera` from above (2D), `OrbitCamera` around the relief (3D), `PlanetCamera` turning around a globe in every direction, from the whole planet down to its surface
 - Uses Glium for OpenGL abstraction with custom shaders in `/resources/shaders/`
 - `tick.rs` - Frame timing and render loop management
 
@@ -117,8 +119,8 @@ Custom GLSL shaders handle three render passes, shared by both displays (in 3D t
 
 ### State Management
 The `State` struct in `lib.rs` manages:
-- `MapSettings`: seed, size in cells per side (64 to 512; the tests stop at 192), source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, share and direction of the wind, number of plates, share of continent, iterations, epochs, erosion, share of volcanoes and number of hotspots (plates only)
-- Displayed view and display (2D or 3D), switched without generating the map again
+- `MapSettings`: seed, shape (flat or planet, applied by Generate), size in cells per side (64 to 512; the tests stop at 192), source of the relief (plates or noise), distance and reshaping functions (noise only), sea level, number of rivers, share and direction of the wind, number of plates, share of continent, iterations, epochs, erosion, share of volcanoes and number of hotspots (plates only)
+- Displayed view and display (2D or 3D), switched without generating the map again; `shown` is the shape of the map on display: a planet has no Display row, no compass, and its settings hide the wind, the distance and the reshaping
 - `Work` of the worker, shown next to the Generate button, disabled while a map is generated
 - UI state and camera parameters; a compass over the map, turning with the 3D camera, with the arrow of the wind
 - Outlines of the cells hidden while the cells are smaller than a few pixels

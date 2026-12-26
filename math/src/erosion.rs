@@ -3,13 +3,12 @@
 use std::collections::BinaryHeap;
 use std::ops::RangeInclusive;
 
-use bracket_noise::prelude::FastNoise;
-use nalgebra_glm::Vec2;
-
 use crate::graph::MapGraph;
-use crate::map::{average_elevation, fractal_noise, MapSettings, MAP_HALF_EXTENT};
+use crate::map::{average_elevation, fractal_noise, MapSettings, MapShape, MAP_HALF_EXTENT};
 use crate::rivers::{Drainage, Reached};
 use crate::tectonics::{to_elevation, to_height};
+use bracket_noise::prelude::FastNoise;
+use nalgebra_glm::Vec3;
 
 /// Strengths of the erosion offered to the user, see `MapSettings::erosion`.
 pub const EROSIONS: RangeInclusive<f32> = 0.0..=2.0;
@@ -41,6 +40,7 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
     // A light erosion hardly changes the map, except the mouths of the rivers.
     let rough = settings.erosion.min(1.);
     let noise = roughness_noise(settings.seed);
+    let shape = graph.shape();
     let volcanoes = graph.volcanoes.iter().filter(|v| !v.active);
     let volcanoes = volcanoes.map(|v| (graph.regions[v.region].site, v.radius));
     let volcanoes: Vec<_> = volcanoes.collect();
@@ -48,7 +48,7 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
         if is_land(graph.corners[c].elevation) {
             let pos = graph.corners[c].pos;
             *height = height.max(0.);
-            let rise = rough * roughness(pos, *height, &noise);
+            let rise = rough * roughness(shape, pos, *height, &noise);
             // The extinct volcanoes only wear: the irregularities cut into them.
             let on_volcano = volcanoes
                 .iter()
@@ -79,15 +79,16 @@ fn roughness_noise(seed: u64) -> FastNoise {
     noise
 }
 
-/// Irregularity of the land at a `pos: Vec2` and a `height: f32` above the sea, in km. The
-/// valleys branch out around it, instead of running side by side. Null on the coast.
-fn roughness(pos: Vec2, height: f32, noise: &FastNoise) -> f32 {
+/// Irregularity of the land of a map of a given `MapShape`, at a `pos: Vec3` and a
+/// `height: f32` above the sea, in km. The valleys branch out around it, instead of running
+/// side by side. Null on the coast.
+fn roughness(shape: MapShape, pos: Vec3, height: f32, noise: &FastNoise) -> f32 {
     /// Largest irregularity, in km, and height from which it is reached.
     const ROUGHNESS: f32 = 0.8;
     const FULL_HEIGHT: f32 = 1.5;
 
-    let pos = pos / MAP_HALF_EXTENT;
-    ROUGHNESS * noise.get_noise(pos.x, pos.y) * (height / FULL_HEIGHT).min(1.)
+    let noise = shape.noise(noise, pos / MAP_HALF_EXTENT);
+    ROUGHNESS * noise * (height / FULL_HEIGHT).min(1.)
 }
 
 /// One pass: every corner linked to the ocean gets closer to the next one downhill, the
@@ -265,6 +266,88 @@ mod tests {
         let banks: Vec<_> = rivers.into_iter().flat_map(|r| r.3).collect();
         let bank = mean(&banks);
         assert!(bank > 0.01, "banks {bank} over the rivers");
+    }
+
+    #[test]
+    fn the_roughness_of_a_planet_is_read_in_space() {
+        let noise = roughness_noise(1);
+        let at = |shape, z| roughness(shape, Vec3::new(7., 9., z), 2., &noise);
+        // Two places of the north and the south which only differ by their height.
+        let gap = |shape| (at(shape, 14.) - at(shape, -14.)).abs();
+        assert_eq!(gap(MapShape::Flat), 0.);
+        assert!(gap(MapShape::Planet) > 1e-3, "the south mirrors the north");
+    }
+
+    #[test]
+    fn the_waters_flow_on_an_eroded_planet() {
+        let cases: Vec<_> = (1..=20)
+            .map(|seed| MapSettings {
+                shape: MapShape::Planet,
+                ..eroded(seed, 1.)
+            })
+            .collect();
+        let flags = |g: &MapGraph| {
+            let flags = g.regions.iter().map(|r| (r.water, r.ocean, r.coast));
+            flags.collect::<Vec<_>>()
+        };
+        let planets = check_all(&cases, |settings, graph| {
+            let seed = settings.seed;
+            let sea = settings.sea_level;
+            // The same planet, had nothing worn it.
+            let before = generate(MapSettings {
+                erosion: 0.,
+                ..*settings
+            });
+            assert!(flags(graph) == flags(&before), "seed {seed}: seas moved");
+            assert!(
+                graph.regions.iter().any(|r| r.ocean),
+                "seed {seed}: no ocean"
+            );
+            assert!(
+                graph.regions.iter().any(|r| r.coast),
+                "seed {seed}: no coast"
+            );
+            let mut carved = 0;
+            for (old, new) in before.corners.iter().zip(&graph.corners) {
+                let case = format!("seed {seed}, {:?}", new.pos);
+                if old.elevation < sea {
+                    assert_eq!(new.elevation, old.elevation, "{case}: the bottom moved");
+                } else {
+                    assert!((sea..=1.).contains(&new.elevation), "{case}");
+                    carved += usize::from(new.elevation < old.elevation);
+                }
+            }
+            let (mut climbs, mut stretches, mut arrived) = (0, 0, 0);
+            for (c, corner) in graph.corners.iter().enumerate() {
+                if corner.river_flow == 0 {
+                    continue;
+                }
+                match corner.downhill {
+                    Some(next) => {
+                        stretches += 1;
+                        climbs += usize::from(graph.corners[next].elevation > corner.elevation);
+                    }
+                    None => {
+                        assert!(graph.touches(c, |r| r.ocean), "seed {seed}: a lost river");
+                        arrived += corner.river_flow as usize;
+                    }
+                }
+            }
+            assert_eq!(arrived, settings.river_count, "seed {seed}");
+            (climbs, stretches, carved)
+        });
+        let [climbs, stretches, carved] =
+            [0, 1, 2].map(|i| planets.iter().map(|p| [p.0, p.1, p.2][i]).sum::<usize>());
+        let share = climbs as f32 / stretches as f32;
+        println!("{climbs} stretches of {stretches} climb: {share:.4}; {carved} corners carved");
+        let worst = planets.iter().map(|p| p.0 as f32 / p.1.max(1) as f32);
+        println!("at worst on a planet: {:.4}", worst.fold(0., f32::max));
+        assert!(stretches > 1000, "{stretches} stretches only");
+        assert!(
+            climbs * 100 <= 12 * stretches,
+            "{climbs} stretches of {stretches} climb"
+        );
+        assert!(carved > 10_000, "{carved} corners carved only");
     }
 
     #[test]

@@ -6,14 +6,20 @@ use crate::graph::MapGraph;
 
 /// Flags the `water`, `ocean` and `coast` regions of a `MapGraph` whose corners
 /// have an elevation. `sea_level: f32` is the elevation under which a corner is
-/// below water.
+/// below water. Around a flat map, the ocean is the water reached from the ghost cells; on
+/// a planet, which has none, it is every large body of water, see `find_oceans`.
 pub fn assign_water(graph: &mut MapGraph, sea_level: f32) {
     for region in &mut graph.regions {
         let corners = region.corners.iter();
         let below = corners.filter(|&&c| graph.corners[c].elevation < sea_level);
         region.water = 2 * below.count() > region.corners.len();
     }
-    flood_ocean(graph);
+    // A planet has no ghost cell to flood the ocean from.
+    if graph.regions.iter().all(|region| region.in_map) {
+        find_oceans(graph);
+    } else {
+        flood_ocean(graph);
+    }
     for i in 0..graph.regions.len() {
         let region = &graph.regions[i];
         let by_the_sea = region.neighbors.iter().any(|&j| graph.regions[j].ocean);
@@ -39,6 +45,40 @@ fn flood_ocean(graph: &mut MapGraph) {
                 neighbor.ocean = true;
                 queue.push_back(j);
             }
+        }
+    }
+}
+
+/// Flags as ocean every body of water of a closed `MapGraph` holding at least one of its
+/// regions in `CELLS_PER_OCEAN`; the smaller ones are lakes.
+fn find_oceans(graph: &mut MapGraph) {
+    /// An ocean holds at least one cell of the planet in this many: a hundredth of them.
+    const CELLS_PER_OCEAN: usize = 100;
+
+    for region in &mut graph.regions {
+        region.ocean = false;
+    }
+    let mut seen = vec![false; graph.regions.len()];
+    let mut body = vec![];
+    for start in 0..graph.regions.len() {
+        if seen[start] || !graph.regions[start].water {
+            continue;
+        }
+        seen[start] = true;
+        body.clear();
+        body.push(start);
+        let mut next = 0;
+        while next < body.len() {
+            for &j in &graph.regions[body[next]].neighbors {
+                if graph.regions[j].water && !seen[j] {
+                    seen[j] = true;
+                    body.push(j);
+                }
+            }
+            next += 1;
+        }
+        if CELLS_PER_OCEAN * body.len() >= graph.regions.len() {
+            body.iter().for_each(|&i| graph.regions[i].ocean = true);
         }
     }
 }
@@ -271,6 +311,40 @@ mod tests {
         assign_water(&mut graph, 0.5);
         assert_eq!(flags(&graph, |r| r.ocean), [false, true, false]);
         assert_eq!(flags(&graph, |r| r.coast), [true, false, true]);
+    }
+
+    #[test]
+    fn on_a_closed_graph_an_ocean_holds_a_hundredth_of_the_cells() {
+        const SEA: [f32; 3] = [0.1; 3];
+        const LAND: [f32; 3] = [0.9; 3];
+        // No ghost cell, as on a planet: 200 cells, so that an ocean needs 2 of them.
+        let mut cells = vec![(true, LAND); 200];
+        for sea in [10, 11, 50, 100, 101, 102] {
+            cells[sea].1 = SEA;
+        }
+        let mut graph = row(&cells);
+        assign_water(&mut graph, 0.5);
+        let flagged = |flag: fn(&Region) -> bool| {
+            let regions = graph.regions.iter().enumerate();
+            let flagged = regions.filter(|(_, region)| flag(region));
+            flagged.map(|(i, _)| i).collect::<Vec<_>>()
+        };
+        assert_eq!(flagged(|r| r.water), [10, 11, 50, 100, 101, 102]);
+        assert_eq!(flagged(|r| r.ocean), [10, 11, 100, 101, 102]);
+        assert_eq!(flagged(|r| r.coast), [9, 12, 99, 103]);
+
+        // One more cell, and two of them are not a hundredth anymore.
+        cells.push((true, LAND));
+        let mut graph = row(&cells);
+        assign_water(&mut graph, 0.5);
+        let oceans = graph.regions.iter().filter(|r| r.ocean).count();
+        assert_eq!(oceans, 3);
+        // A new sea level replaces the previous flags.
+        assign_water(&mut graph, 0.);
+        assert!(graph
+            .regions
+            .iter()
+            .all(|r| !r.water && !r.ocean && !r.coast));
     }
 
     #[test]

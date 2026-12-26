@@ -11,12 +11,12 @@ use glium::winit::window::WindowId;
 use glium::{glutin, winit, DrawParameters, Frame, Surface};
 
 use math::glm::Vec2;
-use math::map::{new_map, Map};
+use math::map::{new_map, Map, MapShape};
 use math::{float_eq, Boundary, Transform};
 use std::sync::Arc;
 use ui::{Binding, Gesture, Input};
 use MapGenerator::background::{Built, Drawing, Job, Work, Worker};
-use MapGenerator::camera::{MapCamera, OrbitCamera};
+use MapGenerator::camera::{MapCamera, OrbitCamera, PlanetCamera};
 use MapGenerator::mesh::MapMesh;
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::tick::{
@@ -78,6 +78,7 @@ fn main() {
         input,
         camera,
         orbit: OrbitCamera::default(),
+        planet: PlanetCamera::default(),
         turning: None,
         drawn: (state.view, state.in_relief),
         ui_state: state,
@@ -106,6 +107,8 @@ struct AppContext {
     camera: MapCamera,
     /// Camera of the 3D display.
     orbit: OrbitCamera,
+    /// Camera of a planet, always shown as a globe.
+    planet: PlanetCamera,
     /// While the button turning the 3D view is held: whether it was pressed over the map.
     turning: Option<bool>,
     ui_state: State,
@@ -119,6 +122,14 @@ struct AppContext {
     worker: Worker,
     pipelines: MapPipelines,
     camera_speed: f32,
+}
+
+impl AppContext {
+    /// Tells whether the map on display is a planet, shown as a globe whatever the display
+    /// asked for.
+    fn on_globe(&self) -> bool {
+        self.map.settings().shape == MapShape::Planet
+    }
 }
 
 struct App {
@@ -140,6 +151,7 @@ impl App {
             let screen = egui_ctx.screen_rect();
             self.context.camera.follow(map, free, screen);
             self.context.orbit.follow(map, free, screen);
+            self.context.planet.follow(free, screen);
             // The map still shows the previous display until the worker has drawn the next one.
             let heading = match self.context.drawn.1 {
                 true => self.context.orbit.heading(),
@@ -156,8 +168,10 @@ impl App {
         };
         frame.clear_color_and_depth(bgc, 1.);
         // The vertices are those of the previous display until the worker has built the next ones.
-        let (_, in_relief) = self.context.drawn;
-        let (vp, model) = if in_relief {
+        let in_relief = self.context.drawn.1 || self.context.on_globe();
+        let (vp, model) = if self.context.on_globe() {
+            (self.context.planet.view_projection(), Transform::new())
+        } else if in_relief {
             (self.context.orbit.view_projection(), Transform::new())
         } else {
             let camera = &self.context.camera;
@@ -229,6 +243,7 @@ impl App {
             Drawing::Colors(colors) => context.pipelines.upload_colors(&self.display, colors),
         }
         context.map = built.map;
+        context.ui_state.shown = context.map.settings().shape;
         context.drawn = (built.view, built.in_relief);
         self.window.request_redraw();
     }
@@ -243,7 +258,8 @@ impl App {
         self.draw_marks(frame, uniforms, &params);
     }
 
-    /// Draws the map in relief: what lies on the ground is painted over it, in order.
+    /// Draws the map in relief, or a globe: what lies on the ground is painted over it, in
+    /// order, and hidden by the ground before it.
     fn draw_relief(&self, frame: &mut Frame, uniforms: &UniformStorage) {
         let context = &self.context;
         let ground = &context.pipelines.ground;
@@ -265,9 +281,10 @@ impl App {
         }
         // Smaller than a few pixels, the cells would disappear under their outlines.
         let height = frame.get_dimensions().1 as f32;
-        let pixels_per_unit = match context.drawn.1 {
-            true => context.orbit.pixels_per_unit(height),
-            false => context.camera.pixels_per_unit(height),
+        let pixels_per_unit = match (context.on_globe(), context.drawn.1) {
+            (true, _) => context.planet.pixels_per_unit(height),
+            (false, true) => context.orbit.pixels_per_unit(height),
+            (false, false) => context.camera.pixels_per_unit(height),
         };
         if context.ui_state.show_outlines && outlines_fit(context.map.cell_side(), pixels_per_unit)
         {
@@ -276,26 +293,35 @@ impl App {
         }
     }
 
-    /// Turns the 3D view and changes its distance, except from a gesture made on the
-    /// interface (`over_interface: bool`). A drag belongs to the place it started from.
+    /// Turns the 3D view or the planet and changes its distance, except from a gesture made
+    /// on the interface (`over_interface: bool`). A drag belongs to the place it started
+    /// from.
     fn handle_orbit_gestures(&mut self, scroll: f32, over_interface: bool) {
         /// Zoom per unit of the wheel: a notch brings the camera about 11 % closer.
         const ZOOM_SPEED: f32 = 4.;
 
         let context = &mut self.context;
+        let on_globe = context.on_globe();
+        let in_relief = context.ui_state.in_relief;
         if context.input.poll_gesture(&context.bindings.toggle_mouse) {
             let turning = *context.turning.get_or_insert(!over_interface);
-            if turning && context.ui_state.in_relief {
-                let look = context.input.poll_analog2d(&context.bindings.look);
-                if look != Vec2::zeros() {
+            let look = context.input.poll_analog2d(&context.bindings.look);
+            if turning && look != Vec2::zeros() {
+                if on_globe {
+                    context.planet.turn(look);
+                } else if in_relief {
                     context.orbit.turn(look);
                 }
             }
         } else {
             context.turning = None;
         }
-        if context.ui_state.in_relief && scroll != 0. && !over_interface {
-            context.orbit.approach(ZOOM_SPEED * scroll);
+        if scroll != 0. && !over_interface {
+            if on_globe {
+                context.planet.approach(ZOOM_SPEED * scroll);
+            } else if in_relief {
+                context.orbit.approach(ZOOM_SPEED * scroll);
+            }
         }
     }
 
@@ -317,7 +343,8 @@ impl App {
             .input
             .poll_analog2d(&self.context.bindings.scroll);
         self.handle_orbit_gestures(step.y, focus.pointer);
-        if !self.context.ui_state.in_relief && !focus.pointer && !float_eq(step.y, 0.0, 1e-3) {
+        let flat = !self.context.ui_state.in_relief && !self.context.on_globe();
+        if flat && !focus.pointer && !float_eq(step.y, 0.0, 1e-3) {
             self.context.camera.zoom(-step.y * 10.);
         }
 
@@ -342,6 +369,8 @@ impl App {
     fn finish_frame(&mut self) {
         /// Move of the 3D camera for one unit of the 2D one: as fast across the screen.
         const WALK_SPEED: f32 = 0.035;
+        /// Turn of a planet for one unit of the 2D camera, in radians when it is whole.
+        const TURN_SPEED: f32 = 0.15;
 
         if let Some(duration) = self.context.frame_diagnostic.duration_since_frame_start() {
             let step = self
@@ -354,7 +383,11 @@ impl App {
             if (step.y != 0. || step.x != 0.) && !focus.keyboard {
                 let duration = duration.min(LONGEST_STEP) as f32;
                 let offset = step * self.context.camera_speed * duration;
-                if !self.context.ui_state.in_relief {
+                if self.context.on_globe() {
+                    // The view goes where the keys point: the surface goes the other way.
+                    let drag = Vec2::new(-offset.x, offset.y);
+                    self.context.planet.turn(drag * TURN_SPEED);
+                } else if !self.context.ui_state.in_relief {
                     self.context.camera.pan(offset);
                 } else {
                     self.context.orbit.walk(offset * WALK_SPEED);

@@ -1,6 +1,6 @@
 //! Dual graph of the map: Voronoi regions, their corners, and both adjacencies.
 
-use nalgebra_glm::Vec2;
+use nalgebra_glm::{vec3, DVec3, Vec3};
 
 use spade::handles::{FaceHandle, InnerTag};
 use spade::Triangulation;
@@ -10,15 +10,19 @@ use crate::boundaries::PlateBoundary;
 use crate::delaunay::{
     DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
 };
+use crate::map::MapShape;
 use crate::plates::Plate;
+use crate::sphere::{circumcenter, Triangle};
 use crate::volcanoes::Volcano;
 use crate::Boundary;
 
 /// A Voronoi cell.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Region {
-    pub site: Vec2,
-    /// `false` for the ghost cells surrounding the map, which are never drawn.
+    /// Position in space: a flat map lies in the plane of null height.
+    pub site: Vec3,
+    /// `false` for the ghost cells surrounding the map, which are never drawn. A planet
+    /// has none.
     pub in_map: bool,
     /// Ids of the regions sharing an edge with this one.
     pub neighbors: Vec<usize>,
@@ -39,7 +43,8 @@ pub struct Region {
     pub elevation: f32,
     /// `true` when most corners lie below the sea level: ocean or lake.
     pub water: bool,
-    /// `true` for water connected to the border of the map; other water is a lake.
+    /// `true` for water connected to the border of the map, or on a planet for any large
+    /// body of water, see `assign_water`; other water is a lake.
     pub ocean: bool,
     /// `true` for land next to the ocean.
     pub coast: bool,
@@ -60,7 +65,8 @@ impl Region {
 /// A Voronoi vertex, where three regions meet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Corner {
-    pub pos: Vec2,
+    /// Position in space: a flat map lies in the plane of null height.
+    pub pos: Vec3,
     /// Ids of the corners linked to this one by a Voronoi edge.
     pub adjacent: Vec<usize>,
     /// Ids of the regions meeting at this corner.
@@ -98,6 +104,12 @@ pub struct MapGraph {
 }
 
 impl MapGraph {
+    /// What the cells lie on, as a `MapShape`: that of the plates, flat before they are
+    /// assigned. Nothing may ask for it earlier: a planet would be taken for a flat map.
+    pub(crate) fn shape(&self) -> MapShape {
+        self.plates.first().map_or(MapShape::Flat, |p| p.shape)
+    }
+
     /// Builds the graph of a `NormalTriangulation`. Regions whose site lies in
     /// the `Boundary` are flagged `in_map`; the fields filled by the later passes
     /// (plates, elevation, water, rivers, moisture, biome, color) keep their default value.
@@ -105,7 +117,7 @@ impl MapGraph {
         let regions = triangulation.vertices().map(|vertex| {
             let site = vertex.data().position;
             Region {
-                site,
+                site: vec3(site.x, site.y, 0.),
                 in_map: boundary.point_inside(site),
                 neighbors: vertex.out_edges().map(|e| e.to().index()).collect(),
                 corners: vertex
@@ -119,7 +131,7 @@ impl MapGraph {
         let corners = triangulation.inner_faces().map(|face| {
             let center = face.circumcenter();
             Corner {
-                pos: Vec2::new(center.x, center.y),
+                pos: vec3(center.x, center.y, 0.),
                 adjacent: face
                     .adjacent_edges()
                     .into_iter()
@@ -133,6 +145,73 @@ impl MapGraph {
         Self {
             regions: regions.collect(),
             corners: corners.collect(),
+            plates: vec![],
+            volcanoes: vec![],
+        }
+    }
+
+    /// Builds the closed graph of a planet from its `sites: &[DVec3]` on the unit sphere and
+    /// their Delaunay `triangles: &[Triangle]`, scaled to a `radius: f32`. Every region is
+    /// `in_map`, with the outline described by `Region::corners`; the corner of a triangle
+    /// has its id. The other fields keep their default value, as in `from_triangulation`.
+    pub(crate) fn from_sphere(sites: &[DVec3], triangles: &[Triangle], radius: f32) -> Self {
+        let position = |unit: DVec3| (unit * f64::from(radius)).map(|v| v as f32);
+        // Triangles around each site, with the place of the site in each: first unordered.
+        let mut ends = vec![0; sites.len() + 1];
+        for &site in triangles.iter().flatten() {
+            ends[site + 1] += 1;
+        }
+        for site in 0..sites.len() {
+            ends[site + 1] += ends[site];
+        }
+        let mut filled = ends.clone();
+        let mut around = vec![(0, 0); 3 * triangles.len()];
+        for (id, triangle) in triangles.iter().enumerate() {
+            for (place, &site) in triangle.iter().enumerate() {
+                around[filled[site]] = (id, place);
+                filled[site] += 1;
+            }
+        }
+        // Sites following the one at a `place` of a triangle, counterclockwise.
+        let next = |(id, place): (usize, usize)| triangles[id][(place + 1) % 3];
+        let last = |(id, place): (usize, usize)| triangles[id][(place + 2) % 3];
+
+        let corners = triangles.iter().map(|&triangle| Corner {
+            pos: position(circumcenter(sites, triangle)),
+            adjacent: vec![0; 3],
+            touches: triangle,
+            ..Corner::default()
+        });
+        let mut corners: Vec<_> = corners.collect();
+        let regions = sites.iter().enumerate().map(|(site, &unit)| {
+            let ring = &mut around[ends[site]..ends[site + 1]];
+            // Each triangle ends on the neighbor the next one starts from.
+            for i in 1..ring.len() {
+                let follows = |&candidate: &(usize, usize)| next(candidate) == last(ring[i - 1]);
+                let found = ring[i..].iter().position(follows);
+                ring.swap(i, i + found.expect("the cells of a planet are closed"));
+            }
+            debug_assert_eq!(
+                ring.first().map(|&first| next(first)),
+                ring.last().map(|&end| last(end)),
+                "the cells of a planet are closed"
+            );
+            for (i, &(id, place)) in ring.iter().enumerate() {
+                // Across the side from the site to its neighbor lies the previous triangle.
+                let (previous, _) = ring[(i + ring.len() - 1) % ring.len()];
+                corners[id].adjacent[place] = previous;
+            }
+            Region {
+                site: position(unit),
+                in_map: true,
+                neighbors: ring.iter().map(|&triangle| next(triangle)).collect(),
+                corners: ring.iter().map(|&(id, _)| id).collect(),
+                ..Region::default()
+            }
+        });
+        Self {
+            regions: regions.collect(),
+            corners,
             plates: vec![],
             volcanoes: vec![],
         }
@@ -177,11 +256,12 @@ fn corner_id(face: InnerFace) -> usize {
 mod tests {
     use super::*;
     use crate::map::{new_map, MapSettings, ReshapingFn, TESTED_SIZES};
+    use nalgebra_glm::Vec2;
 
     const SEEDS: std::ops::RangeInclusive<u64> = 1..=40;
 
     /// Coordinate of a position along the direction leaving the map by one side.
-    type Outward = fn(Vec2) -> f32;
+    type Outward = fn(Vec3) -> f32;
 
     fn graph(seed: u64, size: u32) -> MapGraph {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
@@ -264,7 +344,7 @@ mod tests {
                     "seed {seed}: the outline of {site:?} is open"
                 );
                 assert!(
-                    to_corner.perp(&to_next) >= 0.,
+                    to_corner.xy().perp(&to_next.xy()) >= 0.,
                     "seed {seed}: the corners of {site:?} are not counterclockwise"
                 );
             }

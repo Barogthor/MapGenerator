@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use crate::color::RGB;
 use crate::graph::{MapGraph, Region};
-use crate::map::MapSettings;
+use crate::map::{MapSettings, MapShape};
 use crate::wind::rainfall;
 
 /// Kind of terrain of a region.
@@ -128,13 +128,14 @@ const MOISTURE_DECAY: f32 = 0.9;
 /// Sets the `moisture` of every corner and region of a `MapGraph` whose water
 /// and rivers are assigned, from its `MapSettings`. With fresh water or wind, the
 /// corners of the land are spread evenly over `[0, 1]`, so that any map has as much
-/// dry land as wet land.
+/// dry land as wet land. The wind does not blow on a planet.
 pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
     let mut moisture = raw_moisture(graph, settings.cell_side());
     let mut land: Vec<_> = (0..moisture.len())
         .filter(|&c| graph.touches(c, Region::is_land))
         .collect();
-    if settings.wind > 0. {
+    // A wind blowing one way has no meaning around a planet.
+    if settings.wind > 0. && settings.shape == MapShape::Flat {
         let rain = rainfall(graph, settings.wind_angle, settings.sea_level);
         let rain: Vec<_> = land.iter().map(|&c| corner_rain(graph, &rain, c)).collect();
         let fresh: Vec<_> = land.iter().map(|&c| moisture[c]).collect();
@@ -274,7 +275,7 @@ mod tests {
     use crate::graph::Corner;
     use crate::map::{new_map, MapSettings, ReshapingFn};
     use crate::Boundary;
-    use nalgebra_glm::Vec2;
+    use nalgebra_glm::{vec3, Vec2};
 
     const SEEDS: std::ops::RangeInclusive<u64> = 1..=20;
 
@@ -850,7 +851,7 @@ mod tests {
     /// land whose ground falls, the steepest fifth of each.
     fn moisture_by_slope(graph: &MapGraph, wind_angle: f32) -> [f32; 2] {
         let (sin, cos) = wind_angle.to_radians().sin_cos();
-        let wind = Vec2::new(cos, sin);
+        let wind = vec3(cos, sin, 0.);
         let mut slopes = vec![];
         for region in land_regions(graph) {
             let upwind = region.neighbors.iter().map(|&n| &graph.regions[n]);

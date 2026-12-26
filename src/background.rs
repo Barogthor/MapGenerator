@@ -5,7 +5,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 
-use math::map::{Map, MapSettings};
+use math::map::{Map, MapSettings, MapShape};
 
 use crate::mesh::{MapColors, MapMesh};
 use crate::view::View;
@@ -40,16 +40,18 @@ pub struct Job {
 
 impl Job {
     /// Returns the `Job` the interface asks for, if any: another map when
-    /// `State::regenerate`, taken here, or the `shown: &Arc<Map>` in the view and the
-    /// display of the `State` when they differ from the `drawn: (View, bool)` ones.
+    /// `State::regenerate`, taken here, from `State::settings`, or the `shown: &Arc<Map>` in the view and the
+    /// display of the `State` when they differ from the `drawn: (View, bool)` ones. A planet
+    /// is a globe in every display.
     pub fn next(state: &mut State, shown: &Arc<Map>, drawn: (View, bool)) -> Option<Self> {
-        if !state.regenerate && (state.view, state.in_relief) == drawn {
+        let same_display = shown.settings().shape == MapShape::Planet || state.in_relief == drawn.1;
+        if !state.regenerate && state.view == drawn.0 && same_display {
             return None;
         }
         let settings = std::mem::take(&mut state.regenerate).then_some(state.settings);
         Some(Self {
             map: shown.clone(),
-            colors_only: settings.is_none() && state.in_relief == drawn.1,
+            colors_only: settings.is_none() && same_display,
             settings,
             view: state.view,
             in_relief: state.in_relief,
@@ -320,6 +322,106 @@ mod tests {
             };
             assert_eq!(color(&colors.ground), color(&expected.ground.vertices));
         }
+    }
+
+    #[test]
+    fn another_view_of_the_globe_only_sends_its_colours() {
+        use math::map::ReliefSource;
+        use math::sphere::PLANET_RADIUS;
+
+        let raw = |vertices: &[crate::VertexColor]| -> Vec<_> {
+            vertices.iter().map(|v| (v.position, v.color)).collect()
+        };
+        let mut worker = Worker::default();
+        let flat = map();
+        // The planet is asked for as in the app, whose relief comes from the plates.
+        let mut asked = State::default();
+        asked.settings.size = 64;
+        asked.settings.shape = MapShape::Planet;
+        asked.regenerate = true;
+        assert_eq!(asked.settings.relief, ReliefSource::Tectonic);
+        let job = Job::next(&mut asked, &flat, (View::Biomes, false)).unwrap();
+        // The plates cover a planet: the worker is given the relief of the interface.
+        let settings = job.settings.expect("no generation");
+        assert_eq!(settings.shape, MapShape::Planet);
+        assert_eq!(settings.relief, ReliefSource::Tectonic);
+        assert_eq!(settings, asked.settings);
+        assert_eq!(
+            asked.settings.relief,
+            ReliefSource::Tectonic,
+            "setting lost"
+        );
+        assert!(!job.colors_only);
+
+        // The globe is built by the worker, away from the window.
+        let (sender, woken) = channel();
+        assert!(worker.start(job, move || sender.send(()).unwrap()));
+        assert_eq!(worker.work(), Work::Generating);
+        woken.recv_timeout(Duration::from_secs(120)).unwrap();
+        let built = worker.poll().expect("woken before the result");
+        let planet = built.map.clone();
+        assert_eq!(planet.settings().shape, MapShape::Planet);
+        assert!(built.is_wanted(&asked, &flat));
+        let globe = whole(&built);
+        assert_eq!(raw(&globe.ground.vertices).len(), {
+            let cells = planet.graph().regions.iter();
+            cells
+                .map(|region| 1 + 4 * region.corners.len())
+                .sum::<usize>()
+        });
+        for vertex in &globe.ground.vertices {
+            let radius = math::glm::Vec3::from(vertex.position).norm();
+            assert!(radius > PLANET_RADIUS - 1e-3, "not a globe: {radius}");
+        }
+
+        // Another view of it: the colors alone, in the order of the vertices on display.
+        let mut colored = 0;
+        for (drawn, view) in [
+            (View::Biomes, View::Elevation),
+            (View::Elevation, View::Plates),
+            (View::Plates, View::Biomes),
+        ] {
+            let mut asked = state(view, false);
+            asked.settings = *planet.settings();
+            let job = Job::next(&mut asked, &planet, (drawn, false)).unwrap();
+            assert!(job.settings.is_none() && job.colors_only, "{view:?}");
+            let built = run(&mut worker, job);
+            assert!(Arc::ptr_eq(&built.map, &planet));
+            let Drawing::Colors(colors) = &built.drawing else {
+                panic!("the whole globe was built again");
+            };
+            let expected = MapMesh::new(&planet, view, false);
+            assert_eq!(raw(&colors.ground), raw(&expected.ground.vertices));
+            assert_eq!(raw(&colors.layers), raw(&expected.layers));
+            // There is no flat planet: the display asked for changes nothing.
+            let other = MapColors::new(&planet, view, true);
+            assert_eq!(raw(&other.ground), raw(&colors.ground), "{view:?}");
+            assert_eq!(raw(&other.layers), raw(&colors.layers), "{view:?}");
+            // The vertices which stay on the graphics card are those of the globe.
+            assert_eq!(expected.ground.indices, globe.ground.indices, "{view:?}");
+            let places = |mesh: &MapMesh| -> Vec<_> {
+                let vertices = mesh.ground.vertices.iter();
+                vertices.map(|vertex| vertex.position).collect()
+            };
+            assert_eq!(places(&expected), places(globe), "{view:?}");
+            assert_eq!(expected.outlines.indices, globe.outlines.indices);
+            assert_eq!(raw(&expected.sites), raw(&globe.sites));
+            let changed = colors.ground.iter().zip(&globe.ground.vertices);
+            colored += changed.filter(|(new, old)| new.color != old.color).count();
+        }
+        assert!(colored > 1000, "the views have the same colors");
+
+        // The display chosen while the planet was generated changes nothing of a globe.
+        let mut asked = state(View::Biomes, true);
+        asked.settings = *planet.settings();
+        let job = Job::next(&mut asked, &planet, (View::Biomes, false));
+        assert!(job.is_none(), "the globe is built again for a display");
+        asked.view = View::Elevation;
+        let job = Job::next(&mut asked, &planet, (View::Biomes, false)).unwrap();
+        assert!(job.settings.is_none() && job.colors_only);
+        let built = run(&mut worker, job);
+        assert!(matches!(built.drawing, Drawing::Colors(_)));
+        assert!(built.is_wanted(&asked, &planet));
     }
 
     #[test]

@@ -72,11 +72,7 @@ impl<'a> Relief<'a> {
     /// water is flat, and so is the rim of the map: nothing shows below it.
     fn new(edges: EdgeLines<'a>, sea_level: f32) -> Self {
         let graph = edges.graph();
-        let height = |elevation: f32| {
-            // Avoids 0 / 0 when the sea level is the highest elevation.
-            let above = (elevation - sea_level) / (1. - sea_level).max(f32::EPSILON);
-            MAX_HEIGHT * above.clamp(0., 1.)
-        };
+        let height = |elevation: f32| height_above_sea(elevation, sea_level);
         let sites = graph.regions.iter().map(|region| {
             let height = if region.water {
                 0.
@@ -233,7 +229,7 @@ impl<'a> Relief<'a> {
             if region.in_map {
                 let key = [square(region.site.x), square(region.site.y)];
                 let outline = self.outline(id).iter().map(|point| point.xy());
-                let bounds = outline.fold([region.site; 2], |[low, high], point| {
+                let bounds = outline.fold([region.site.xy(); 2], |[low, high], point| {
                     [low.inf(&point), high.sup(&point)]
                 });
                 squares.entry(key).or_default().push((id, bounds));
@@ -288,11 +284,26 @@ impl<'a> Relief<'a> {
     }
 }
 
+/// Height of the land above the sea, as a `f32` in map units up to `MAX_HEIGHT`, from its
+/// `elevation: f32` and the `sea_level: f32` of the map: null at the sea level and under it.
+pub(crate) fn height_above_sea(elevation: f32, sea_level: f32) -> f32 {
+    // Avoids 0 / 0 when the sea level is the highest elevation.
+    let above = (elevation - sea_level) / (1. - sea_level).max(f32::EPSILON);
+    MAX_HEIGHT * above.clamp(0., 1.)
+}
+
+/// Direction the light comes from: the north-west, to the east, the north and the sky.
+pub(crate) const LIGHT: [f32; 3] = [-0.6, 0.45, 0.65];
+
 /// Color of the land in the light, brighter on the slopes turned to it: a `[f32; 3]`.
 /// A flat ground keeps its `color: [f32; 3]`.
 fn lit(color: [f32; 3], normal: Vec3) -> [f32; 3] {
-    /// Direction the light comes from: the north-west.
-    const LIGHT: [f32; 3] = [-0.6, 0.45, 0.65];
+    lit_from(color, normal, Vec3::from(LIGHT))
+}
+
+/// Color of the land in a light coming from `light: Vec3`, whose height over the ground
+/// is `LIGHT[2]`: see `lit`.
+pub(crate) fn lit_from(color: [f32; 3], normal: Vec3, light: Vec3) -> [f32; 3] {
     /// Share of the light coming from everywhere.
     const AMBIENT: f32 = 0.35;
 
@@ -300,7 +311,7 @@ fn lit(color: [f32; 3], normal: Vec3) -> [f32; 3] {
     if normal == Vec3::zeros() {
         return color;
     }
-    let facing = normal.dot(&Vec3::from(LIGHT)).max(0.) / LIGHT[2];
+    let facing = normal.dot(&light).max(0.) / LIGHT[2];
     let light = AMBIENT + (1. - AMBIENT) * facing;
     color.map(|channel| (channel * light).min(1.))
 }
@@ -313,7 +324,7 @@ fn direction(normal: Vec3) -> Vec3 {
 /// Cuts a convex `shape: &mut Vec<Vec2>` to its part inside a counterclockwise triangle, as
 /// the points of a convex shape: none when they do not overlap. The content of
 /// `spare: &mut Vec<Vec2>` is lost.
-fn clip(shape: &mut Vec<Vec2>, spare: &mut Vec<Vec2>, triangle: [Vec2; 3]) {
+pub(crate) fn clip(shape: &mut Vec<Vec2>, spare: &mut Vec<Vec2>, triangle: [Vec2; 3]) {
     for i in 0..3 {
         let from = triangle[i];
         let along = triangle[(i + 1) % 3] - from;
@@ -617,12 +628,12 @@ mod tests {
     fn roof(towards: Vec2) -> MapGraph {
         let along = Vec2::new(-towards.y, towards.x);
         let corner = |side: f32, end: f32| Corner {
-            pos: towards * side + along * end,
+            pos: (towards * side + along * end).push(0.),
             elevation: 1. - 0.3 * side.abs(),
             ..Corner::default()
         };
         let region = |side: f32, corners| Region {
-            site: towards * side / 2.,
+            site: (towards * side / 2.).push(0.),
             elevation: 0.85,
             in_map: true,
             corners,

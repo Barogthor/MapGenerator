@@ -3,8 +3,8 @@
 
 use std::iter::once;
 
-use math::glm::Vec2;
-use math::graph::{MapGraph, Region};
+use math::glm::{Vec2, Vec3};
+use math::graph::{Corner, MapGraph, Region};
 use math::map::Map;
 
 /// Most segments an edge is broken into.
@@ -51,6 +51,16 @@ impl<'a> EdgeLines<'a> {
         }
     }
 
+    /// The same lines along the edges of another `MapGraph`.
+    #[cfg(test)]
+    pub(crate) fn on<'b>(self, graph: &'b MapGraph) -> EdgeLines<'b> {
+        EdgeLines {
+            graph,
+            seed: self.seed,
+            segments: self.segments,
+        }
+    }
+
     /// The `MapGraph` whose edges are drawn.
     pub fn graph(&self) -> &'a MapGraph {
         self.graph
@@ -64,7 +74,7 @@ impl<'a> EdgeLines<'a> {
     /// Line of the edge between two corners, given by their ids: an iterator of
     /// `segments + 1` points, a `Vec2` each, from the first corner to the second one.
     pub fn line(&self, ends: [usize; 2]) -> impl Iterator<Item = Vec2> + Clone {
-        let [from, to] = ends.map(|corner| self.graph.corners[corner].pos);
+        let [from, to] = ends.map(|corner| self.graph.corners[corner].pos.xy());
         once(from).chain(self.between(ends)).chain(once(to))
     }
 
@@ -74,12 +84,29 @@ impl<'a> EdgeLines<'a> {
     // do not need it, then cost almost nothing.
     #[inline(always)]
     pub fn between(&self, ends: [usize; 2]) -> impl Iterator<Item = Vec2> + Clone {
-        let mut points = [Vec2::zeros(); MAX_SEGMENTS - 1];
+        self.broken(ends, Self::break_line)
+    }
+
+    /// Points of the line of an edge of a planet between its two corners, like `between`:
+    /// a `Vec3` each, as far from the center of the planet as the corners.
+    #[inline(always)]
+    pub fn between_on_sphere(&self, ends: [usize; 2]) -> impl Iterator<Item = Vec3> + Clone {
+        self.broken(ends, Self::break_arc)
+    }
+
+    /// Points between both `ends` of an edge, placed by `break_line` from its end of lowest
+    /// id: the line is the same seen from both cells.
+    #[inline(always)]
+    fn broken<P: Copy + Default>(
+        &self,
+        ends: [usize; 2],
+        break_line: impl Fn(&Self, [usize; 2], &mut [P]),
+    ) -> std::iter::Take<std::array::IntoIter<P, { MAX_SEGMENTS - 1 }>> {
+        let mut points = [P::default(); MAX_SEGMENTS - 1];
         let count = self.segments - 1;
         if count > 0 {
-            // Always broken from the same end: the line is the same seen from both cells.
             let [first, last] = [ends[0].min(ends[1]), ends[0].max(ends[1])];
-            self.break_line([first, last], &mut points[..count]);
+            break_line(self, [first, last], &mut points[..count]);
             if first != ends[0] {
                 points[..count].reverse();
             }
@@ -92,17 +119,71 @@ impl<'a> EdgeLines<'a> {
     #[inline(never)]
     fn break_line(&self, ends: [usize; 2], points: &mut [Vec2]) {
         let [from, to] = ends.map(|corner| &self.graph.corners[corner]);
+        let [from_pos, to_pos] = [from.pos.xy(), to.pos.xy()];
         let count = self.segments;
-        let along = to.pos - from.pos;
+        let along = to_pos - from_pos;
         let length = along.norm();
         let step = length / count as f32;
         if length < SHORTEST {
             for (i, point) in (1..).zip(points) {
-                *point = from.pos + along * (i as f32 / count as f32);
+                *point = from_pos + along * (i as f32 / count as f32);
             }
             return;
         }
+        let along = along / length;
+        let side = Vec2::new(-along.y, along.x);
+        let gaps = self.gaps(ends, [from, to], length, |site| {
+            let site = site.xy() - from_pos;
+            (site.dot(&along), site.dot(&side))
+        });
+        for (i, point) in (1..).zip(points) {
+            *point = from_pos + along * (i as f32 * step) + side * gaps[i];
+        }
+    }
 
+    /// Places the points between both `ends` of an edge of a planet, like `break_line`:
+    /// broken in the plane tangent to the planet at the middle of the edge, then brought
+    /// back as far from the center as the corners.
+    #[inline(never)]
+    fn break_arc(&self, ends: [usize; 2], points: &mut [Vec3]) {
+        let [from, to] = ends.map(|corner| &self.graph.corners[corner]);
+        let count = self.segments;
+        let along = to.pos - from.pos;
+        let length = along.norm();
+        let step = length / count as f32;
+        let radius = (from.pos.norm() + to.pos.norm()) / 2.;
+        if length < SHORTEST {
+            for (i, point) in (1..).zip(points) {
+                let straight = from.pos + along * (i as f32 / count as f32);
+                *point = straight.normalize() * radius;
+            }
+            return;
+        }
+        let along = along / length;
+        // To the left of the edge seen from outside the planet, as on a flat map.
+        let side = (from.pos + to.pos).cross(&along).normalize();
+        let gaps = self.gaps(ends, [from, to], length, |site| {
+            let site = site - from.pos;
+            (site.dot(&along), site.dot(&side))
+        });
+        for (i, point) in (1..).zip(points) {
+            let broken = from.pos + along * (i as f32 * step) + side * gaps[i];
+            *point = broken.normalize() * radius;
+        }
+    }
+
+    /// How far the points of an edge of `length: f32` go from the straight line between its
+    /// `ends`, at random: a `f32` each, null at both ends. `place` tells where the site of
+    /// a cell is from the first end: ahead along the edge, then away on its side.
+    fn gaps(
+        &self,
+        ends: [usize; 2],
+        [from, to]: [&Corner; 2],
+        length: f32,
+        place: impl Fn(Vec3) -> (f32, f32),
+    ) -> [f32; MAX_SEGMENTS + 1] {
+        let count = self.segments;
+        let step = length / count as f32;
         // Cuts every part in its middle, away from the straight line between its ends:
         // half as far each time.
         let mut gaps = [0.; MAX_SEGMENTS + 1];
@@ -117,15 +198,12 @@ impl<'a> EdgeLines<'a> {
             reach /= 2.;
         }
 
-        let along = along / length;
-        let side = Vec2::new(-along.y, along.x);
         // Share of the gaps which keeps every triangle, from the site of a cell to a
         // segment, the right way round. The area of a triangle decreases evenly with it.
         let mut share = 1f32;
         let regions = from.touches.iter().filter(|r| to.touches.contains(r));
         for region in regions {
-            let site = self.graph.regions[*region].site - from.pos;
-            let (ahead, away) = (site.dot(&along), site.dot(&side));
+            let (ahead, away) = place(self.graph.regions[*region].site);
             for i in 0..count {
                 let rise = gaps[i + 1] - gaps[i];
                 // Twice the area lost to the whole gaps, out of `step * away.abs()`.
@@ -136,9 +214,7 @@ impl<'a> EdgeLines<'a> {
                 }
             }
         }
-        for (i, point) in (1..).zip(points) {
-            *point = from.pos + along * (i as f32 * step) + side * (gaps[i] * share);
-        }
+        gaps.map(|gap| gap * share)
     }
 
     /// Points around a `Region`, counterclockwise: an iterator of a `Vec2` each, its
@@ -147,7 +223,7 @@ impl<'a> EdgeLines<'a> {
         let corners = &region.corners;
         corners.iter().enumerate().flat_map(move |(i, &from)| {
             let to = corners[(i + 1) % corners.len()];
-            once(self.graph.corners[from].pos).chain(self.between([from, to]))
+            once(self.graph.corners[from].pos.xy()).chain(self.between([from, to]))
         })
     }
 }
@@ -247,7 +323,7 @@ pub(crate) mod tests {
                 let (mut count, mut broken, mut broken_again) = (0, 0, 0);
                 for ends in all_edges(graph) {
                     let line = line(&edges, ends);
-                    let [from, to] = ends.map(|corner| graph.corners[corner].pos);
+                    let [from, to] = ends.map(|corner| graph.corners[corner].pos.xy());
                     assert_eq!(line.len(), segments(size) + 1);
                     assert_eq!([line[0], line[segments(size)]], [from, to]);
                     let length = (to - from).norm();
@@ -312,7 +388,7 @@ pub(crate) mod tests {
             for region in map_regions(map.graph()) {
                 let lines = edge_corners(region).map(|ends| line(&edges, ends));
                 let around = lines.flat_map(|line| line[..edges.segments].to_vec());
-                for point in [region.site].into_iter().chain(around) {
+                for point in [region.site.xy()].into_iter().chain(around) {
                     let vertex = drawn.next().unwrap().position;
                     assert_eq!([vertex[0], vertex[1]], [point.x, point.y], "{view:?}");
                 }
