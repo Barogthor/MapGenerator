@@ -154,6 +154,7 @@ impl Warp {
         }
     }
 
+    /// The `MapShape` it bends: only a planet has a third axis to bend.
     fn shape(&self) -> MapShape {
         match self.height {
             Some(_) => MapShape::Planet,
@@ -232,6 +233,14 @@ fn sampling_grid() -> MapGraph {
     }
 }
 
+/// Point of a planet, as a `Vec3`, from its height `z: f32` in `[-1, 1]` and its longitude
+/// `angle: f32` in radians.
+fn on_planet(z: f32, angle: f32) -> Vec3 {
+    let (sin, cos) = angle.sin_cos();
+    let radius = (1. - z * z).sqrt();
+    PLANET_RADIUS * vec3(radius * cos, radius * sin, z)
+}
+
 /// Points spread evenly over a planet, which judge its plates as `sampling_grid` does
 /// those of a flat map: cells without neighbors, as nothing here needs them.
 fn sampling_sphere() -> MapGraph {
@@ -240,9 +249,8 @@ fn sampling_sphere() -> MapGraph {
     const TURN: f32 = 2.399_963_2;
     let regions = (0..COUNT).map(|i| {
         let z = 1. - (2 * i + 1) as f32 / COUNT as f32;
-        let (sin, cos) = (TURN * i as f32).sin_cos();
         Region {
-            site: PLANET_RADIUS * vec3((1. - z * z).sqrt() * cos, (1. - z * z).sqrt() * sin, z),
+            site: on_planet(z, TURN * i as f32),
             in_map: true,
             ..Region::default()
         }
@@ -273,8 +281,7 @@ fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
             // Anywhere on the sphere, whose rings between two heights all have the same area.
             MapShape::Planet => {
                 let z: f32 = rng.random_range(-1.0..1.0);
-                let (sin, cos) = rng.random_range(0.0..TAU).sin_cos();
-                PLANET_RADIUS * vec3((1. - z * z).sqrt() * cos, (1. - z * z).sqrt() * sin, z)
+                on_planet(z, rng.random_range(0.0..TAU))
             }
         };
         let spacing = |p: &Plate| (warp.apply(p.center) - warp.apply(center)).norm();
@@ -623,6 +630,37 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_crust_of_a_planet_is_read_in_space() {
+        let mut graph = generate(planet(1));
+        for region in &mut graph.regions {
+            region.plate = 0;
+            region.continental = false;
+        }
+        // A single plate: its noise alone tells the continents.
+        let mut rng = StdRng::seed_from_u64(1);
+        let [crust, shore] = [1.3, 3.5].map(|frequency| noise(&mut rng, frequency));
+        assign_crust(&mut graph, &crust, &shore, 0.35);
+        let continents = graph
+            .regions
+            .iter()
+            .filter(|r| r.continental && r.site.z > 4.);
+        let (mut mirrored, mut count) = (0, 0);
+        for region in continents {
+            let mirror = vec3(region.site.x, region.site.y, -region.site.z);
+            let distance = |r: &&Region| (r.site - mirror).norm_squared();
+            let south = graph.regions.iter();
+            let south = south.min_by(|a, b| distance(a).total_cmp(&distance(b)));
+            mirrored += usize::from(south.unwrap().continental);
+            count += 1;
+        }
+        assert!(count > 100, "{count} cells of continent in the north");
+        assert!(
+            4 * mirrored < 3 * count,
+            "{mirrored} of {count} mirrored in the south"
+        );
     }
 
     #[test]

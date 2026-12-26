@@ -105,7 +105,7 @@ pub struct MapGraph {
 
 impl MapGraph {
     /// What the cells lie on, as a `MapShape`: that of the plates, flat before they are
-    /// assigned.
+    /// assigned. Nothing may ask for it earlier: a planet would be taken for a flat map.
     pub(crate) fn shape(&self) -> MapShape {
         self.plates.first().map_or(MapShape::Flat, |p| p.shape)
     }

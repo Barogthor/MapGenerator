@@ -40,7 +40,7 @@ pub struct Job {
 
 impl Job {
     /// Returns the `Job` the interface asks for, if any: another map when
-    /// `State::regenerate`, taken here, from `State::next_settings`, or the `shown: &Arc<Map>` in the view and the
+    /// `State::regenerate`, taken here, from `State::settings`, or the `shown: &Arc<Map>` in the view and the
     /// display of the `State` when they differ from the `drawn: (View, bool)` ones. A planet
     /// is a globe in every display.
     pub fn next(state: &mut State, shown: &Arc<Map>, drawn: (View, bool)) -> Option<Self> {
@@ -48,7 +48,7 @@ impl Job {
         if !state.regenerate && state.view == drawn.0 && same_display {
             return None;
         }
-        let settings = std::mem::take(&mut state.regenerate).then(|| state.next_settings());
+        let settings = std::mem::take(&mut state.regenerate).then_some(state.settings);
         Some(Self {
             map: shown.clone(),
             colors_only: settings.is_none() && same_display,

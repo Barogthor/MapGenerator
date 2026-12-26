@@ -166,13 +166,6 @@ impl Default for State {
     }
 }
 
-impl State {
-    /// Settings the next map is generated from, as a `MapSettings`: those of the interface.
-    pub fn next_settings(&self) -> MapSettings {
-        self.settings
-    }
-}
-
 /// Inputs the interface keeps for itself: the map must not react to them too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InterfaceFocus {
@@ -1104,7 +1097,6 @@ mod tests {
         assert_eq!(state.settings.relief, ReliefSource::Tectonic);
         state.settings.shape = MapShape::Planet;
         state.settings.erosion = 1.7;
-        assert_eq!(state.next_settings(), state.settings);
         state.shown = MapShape::Planet;
 
         let planet = shapes_of(State { ..state });
@@ -1145,7 +1137,7 @@ mod tests {
         // The noise still raises a planet, without the settings of the plates.
         let noise = click(State { ..state }, "Noise");
         assert_eq!(noise.settings.relief, ReliefSource::Noise);
-        assert_eq!(noise.next_settings().relief, ReliefSource::Noise);
+        assert_eq!(noise.settings.relief, ReliefSource::Noise);
         assert!(!noise.regenerate, "the planet is generated again");
         let shapes = shapes_of(State { ..noise });
         assert!(height(&shapes, "Relief:").is_some(), "noise: no Relief:");

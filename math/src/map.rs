@@ -101,7 +101,7 @@ pub struct MapSettings {
     pub erosion: f32,
     /// Share of the places where the plates may raise a volcano that hold one, in
     /// `VOLCANO_SHARES`; a higher share only adds volcanoes. Only used by
-    /// `ReliefSource::Tectonic`.
+    /// `ReliefSource::Tectonic`, and not on a planet yet, like `hotspot_count`.
     pub volcano_share: f32,
     /// Number of hotspots, each leaving a chain of volcanoes on the plate passing over it,
     /// in `HOTSPOT_COUNTS`; fewer when there is no room, and one more keeps the others. Only
@@ -109,7 +109,8 @@ pub struct MapSettings {
     pub hotspot_count: usize,
     /// Share of the moisture brought by the rain of the prevailing wind, in `WINDS`; the
     /// rest spreads from the lakes and the rivers. Null, there is no wind; without fresh
-    /// water, any other share gives the same map, since the rain is the only moisture.
+    /// water, any other share gives the same map, since the rain is the only moisture. No
+    /// wind blows on a planet.
     pub wind: f32,
     /// Direction the wind blows towards, in `WIND_ANGLES`: degrees counterclockwise from
     /// the east.

@@ -32,6 +32,18 @@ const STRIP_Z: f32 = 1.25;
 /// Number of vertices of the frame of the map, at the start of `MapMesh::outlines`.
 pub(crate) const FRAME_VERTICES: usize = 4;
 
+/// Length of the fastest arrow of a plate, in map units.
+pub(crate) const ARROW_LENGTH: f32 = 6.;
+
+/// Half the width of the base of an arrow, relative to its length.
+pub(crate) const ARROW_HALF_WIDTH: f32 = 0.15;
+
+/// Width of the lines between the plates, in map units.
+pub(crate) const BOUNDARY_WIDTH: f32 = 0.3;
+
+/// Width of a strip along them, in map units: the same at every size of the map.
+pub(crate) const STRIP_WIDTH: f32 = 0.6;
+
 /// Vertices shared by the shapes drawn from them: every shape lists its own by their
 /// index, a `u32` as the largest maps hold more than `u16::MAX` vertices.
 #[derive(Clone, Debug, Default)]
@@ -276,15 +288,10 @@ pub fn river_triangles(edges: &EdgeLines, cell_side: f32) -> Vec<VertexColor> {
 /// Draws the movement of the plates: a `Vec<VertexColor>` of one counterclockwise
 /// triangle per moving plate, from its center, whose length follows its speed.
 pub fn plate_arrows(graph: &MapGraph) -> Vec<VertexColor> {
-    /// Length of the fastest arrow, in map units.
-    const LENGTH: f32 = 6.;
-    /// Half the width of the base of an arrow, relative to its length.
-    const HALF_WIDTH: f32 = 0.15;
-
     let moving = graph.plates.iter().filter(|p| p.velocity != Vec3::zeros());
     let arrows = moving.flat_map(|plate| {
-        let along = plate.velocity.xy() * LENGTH;
-        let side = Vec2::new(-along.y, along.x) * HALF_WIDTH;
+        let along = plate.velocity.xy() * ARROW_LENGTH;
+        let side = Vec2::new(-along.y, along.x) * ARROW_HALF_WIDTH;
         [-side, along, side].map(|offset| plate.center.xy() + offset)
     });
     arrows
@@ -295,15 +302,12 @@ pub fn plate_arrows(graph: &MapGraph) -> Vec<VertexColor> {
 /// Draws the boundaries between the plates: a `Vec<VertexColor>` of two
 /// counterclockwise triangles per edge between two cells of different plates.
 pub fn plate_boundaries(graph: &MapGraph) -> Vec<VertexColor> {
-    /// Width of the lines, in map units.
-    const WIDTH: f32 = 0.3;
-
     let edges = graph.plate_edges().map(|edge| edge.corners);
     let lines = edges.flat_map(|corners| {
         let ends = corners.map(|id| graph.corners[id].pos.xy());
         thick_line(
             ends.into_iter(),
-            WIDTH,
+            BOUNDARY_WIDTH,
             BOUNDARY_Z,
             PresetColors::BLACK.into(),
         )
@@ -314,9 +318,6 @@ pub fn plate_boundaries(graph: &MapGraph) -> Vec<VertexColor> {
 /// Colors both sides of the boundaries between the plates: a `Vec<VertexColor>` of
 /// two triangles per side of an edge, in the color of the `BoundaryKind` of its cell.
 pub fn boundary_strips(graph: &MapGraph) -> Vec<VertexColor> {
-    /// Width of a strip, in map units: the same at every size of the map.
-    const WIDTH: f32 = 0.6;
-
     // Both sides of every edge: the cell, and the ends counterclockwise around it.
     let sides = graph.plate_edges().flat_map(|edge| {
         let ([first, second], [from, to]) = (edge.regions, edge.corners);
@@ -344,7 +345,7 @@ pub fn boundary_strips(graph: &MapGraph) -> Vec<VertexColor> {
         let [from, to] = ends.map(|id| graph.corners[id].pos.xy());
         let [inner_from, inner_to] = ends.map(|id| {
             let normal = normals[&(region.plate, id)].try_normalize(f32::EPSILON);
-            graph.corners[id].pos.xy() + WIDTH * normal.unwrap_or_default()
+            graph.corners[id].pos.xy() + STRIP_WIDTH * normal.unwrap_or_default()
         });
         let color = boundary_color(boundary.kind);
         for [a, b, c] in [[from, to, inner_to], [from, inner_to, inner_from]] {

@@ -68,15 +68,7 @@ pub(crate) fn boundaries_between(graph: &MapGraph, plates: &[Plate]) -> Vec<Opti
         for contact in &front {
             let continental = contact.regions.map(|id| graph.regions[id].continental);
             let normal = smooth_normal(&front, contact.middle);
-            let normal = match graph.shape() {
-                MapShape::Flat => normal,
-                // The edges around lie on a sphere: only what touches it here counts.
-                MapShape::Planet => {
-                    let up = contact.middle.normalize();
-                    let level = normal - up * normal.dot(&up);
-                    level.try_normalize(f32::EPSILON).unwrap_or_default()
-                }
-            };
+            let normal = level_normal(graph.shape(), normal, contact.middle);
             let sides = interaction(&plates, continental, contact.middle, normal);
             for (id, side) in contact.regions.into_iter().zip(sides) {
                 if boundaries[id] < Some(side) {
@@ -143,6 +135,20 @@ fn smooth_normal(front: &[Contact], point: Vec3) -> Vec3 {
     let weight = |contact: &Contact| (1. - (contact.middle - point).norm() / RADIUS).max(0.);
     let sum: Vec3 = front.iter().map(|c| c.normal * weight(c)).sum();
     sum.try_normalize(f32::EPSILON).unwrap_or_default()
+}
+
+/// The part of a unit `normal: Vec3` along the surface of a map at a `point: Vec3`, as a
+/// `Vec3` of length 1: all of it on a flat map. The edges around a point of a planet lie on
+/// a sphere, and their normals do not all touch it there.
+fn level_normal(shape: MapShape, normal: Vec3, point: Vec3) -> Vec3 {
+    match shape {
+        MapShape::Flat => normal,
+        MapShape::Planet => {
+            let up = point.normalize();
+            let level = normal - up * normal.dot(&up);
+            level.try_normalize(f32::EPSILON).unwrap_or_default()
+        }
+    }
 }
 
 /// What two plates, of the given crusts, undergo at a `point: Vec3` they share.
@@ -540,6 +546,26 @@ pub(crate) mod tests {
             assert!(all > 2000, "{all} sides {name}");
             assert!(share >= least, "{name}: {share} of {all} sides");
         }
+    }
+
+    #[test]
+    fn the_normals_of_a_planet_touch_it() {
+        let graph = generate(planet(1));
+        let contacts = graph.plate_edges().map(|edge| Contact::new(&graph, &edge));
+        let contacts: Vec<_> = contacts.collect();
+        let mut leaning = 0;
+        for contact in &contacts {
+            let up = contact.middle.normalize();
+            // Whatever the plates: the edges around turn with the sphere.
+            let smooth = smooth_normal(&contacts, contact.middle);
+            leaning += usize::from(smooth.dot(&up).abs() > 1e-3);
+            let level = level_normal(MapShape::Planet, smooth, contact.middle);
+            assert!(level.dot(&up).abs() < 1e-5, "{level:?} leaves the planet");
+            let null = level == Vec3::zeros();
+            assert!(null || (level.norm() - 1.).abs() < 1e-5, "{level:?}");
+            assert_eq!(level_normal(MapShape::Flat, smooth, contact.middle), smooth);
+        }
+        assert!(leaning > 100, "{leaning} normals to bring back");
     }
 
     #[test]

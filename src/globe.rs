@@ -15,6 +15,7 @@ use math::map::Map;
 use crate::edges::EdgeLines;
 use crate::mesh::{
     edge_corners, outlined_edges, river_width, FanMesh, IndexedMesh, MapColors, MapMesh,
+    ARROW_HALF_WIDTH, ARROW_LENGTH, BOUNDARY_WIDTH, STRIP_WIDTH,
 };
 use crate::relief::{clip, height_above_sea, lit_from, LIGHT, MAX_HEIGHT};
 use crate::view::{boundary_color, View};
@@ -22,11 +23,11 @@ use crate::VertexColor;
 
 /// A triangle of what the plates show, before it is laid on the ground: its three points
 /// near the sphere, counterclockwise seen from the sky, and its color.
-type Shape = ([Vec3; 3], [f32; 3]);
+type Facet = ([Vec3; 3], [f32; 3]);
 
-/// Turns three points counterclockwise seen from the sky, as a `Shape` of a given color:
+/// Turns three points counterclockwise seen from the sky, as a `Facet` of a given color:
 /// the other side is never drawn.
-fn shape(points: [Vec3; 3], color: [f32; 3]) -> Shape {
+fn facet(points: [Vec3; 3], color: [f32; 3]) -> Facet {
     let [a, b, c] = points;
     match (b - a).cross(&(c - a)).dot(&(a + b + c)) < 0. {
         true => ([a, c, b], color),
@@ -307,11 +308,8 @@ impl<'a> Globe<'a> {
     }
 
     /// Colors both sides of the boundaries between the plates like `boundary_strips`: two
-    /// `Shape` per side of an edge, in the color of the `BoundaryKind` of its cell.
-    fn boundary_strips(&self) -> Vec<Shape> {
-        /// Width of a strip, in map units: the same at every size of the planet.
-        const WIDTH: f32 = 0.6;
-
+    /// `Facet` per side of an edge, in the color of the `BoundaryKind` of its cell.
+    fn boundary_strips(&self) -> Vec<Facet> {
         let graph = self.graph;
         let ends_of = |ends: [usize; 2]| ends.map(|id| graph.corners[id].pos);
         // Both sides of every edge: the cell, and the ends with the cell on their left,
@@ -348,64 +346,59 @@ impl<'a> Globe<'a> {
                 let (corner, normal) = (graph.corners[id].pos, normals[&(region.plate, id)]);
                 let up = corner.normalize();
                 let normal = (normal - up * normal.dot(&up)).try_normalize(f32::EPSILON);
-                corner + WIDTH * normal.unwrap_or_default()
+                corner + STRIP_WIDTH * normal.unwrap_or_default()
             });
             let color = boundary_color(boundary.kind);
             // Small cells zigzag within the strip, and may turn a triangle over.
-            shapes.push(shape([from, to, inner_to], color));
-            shapes.push(shape([from, inner_to, inner_from], color));
+            shapes.push(facet([from, to, inner_to], color));
+            shapes.push(facet([from, inner_to, inner_from], color));
         }
         shapes
     }
 
-    /// Draws the boundaries between the plates like `plate_boundaries`: two `Shape` per
+    /// Draws the boundaries between the plates like `plate_boundaries`: two `Facet` per
     /// edge between two cells of different plates, straight from a corner to the other.
-    fn plate_boundaries(&self) -> Vec<Shape> {
-        /// Width of the lines, in map units.
-        const WIDTH: f32 = 0.3;
-
+    fn plate_boundaries(&self) -> Vec<Facet> {
         let color = PresetColors::BLACK.into();
         let edges = self.graph.plate_edges().filter_map(|edge| {
             let [from, to] = edge.corners.map(|id| self.graph.corners[id].pos);
-            let along = (to - from).try_normalize(f32::EPSILON)? * (WIDTH / 2.);
+            let along = (to - from).try_normalize(f32::EPSILON)? * (BOUNDARY_WIDTH / 2.);
             let side = (from + to).normalize().cross(&along);
             // Overlapping the next line fills the gap where they turn.
             let (from, to) = (from - along, to + along);
             let [a, b, c, d] = [from - side, to - side, to + side, from + side];
-            Some([shape([a, b, c], color), shape([a, c, d], color)])
+            Some([facet([a, b, c], color), facet([a, c, d], color)])
         });
         edges.flatten().collect()
     }
 
-    /// Draws the movement of the plates like `plate_arrows`: one `Shape` per moving plate,
+    /// Draws the movement of the plates like `plate_arrows`: one `Facet` per moving plate,
     /// from its center, whose length follows its speed, in the plane touching the planet
     /// there.
-    fn plate_arrows(&self) -> Vec<Shape> {
-        /// Length of the fastest arrow, in map units.
-        const LENGTH: f32 = 6.;
-        /// Half the width of the base of an arrow, relative to its length.
-        const HALF_WIDTH: f32 = 0.15;
-
+    fn plate_arrows(&self) -> Vec<Facet> {
         let plates = self.graph.plates.iter();
         let moving = plates.filter(|plate| plate.velocity != Vec3::zeros());
         let arrows = moving.map(|plate| {
-            let along = plate.velocity * LENGTH;
-            let side = plate.center.normalize().cross(&along) * HALF_WIDTH;
+            let along = plate.velocity * ARROW_LENGTH;
+            let side = plate.center.normalize().cross(&along) * ARROW_HALF_WIDTH;
             let points = [-side, along, side].map(|offset| plate.center + offset);
-            shape(points, PresetColors::WHITE.into())
+            facet(points, PresetColors::WHITE.into())
         });
         arrows.collect()
     }
 
-    /// Lays every `Shape` on the ground, seen from the center of the planet: cuts it along
+    /// Lays every `Facet` on the ground, seen from the center of the planet: cuts it along
     /// the triangles of the ground, so that no part of it runs under or over them. Returns
     /// the pieces in the order of their shapes, as a `Vec<VertexColor>` of triangles turned
     /// outwards.
-    fn drape(&self, shapes: &[Shape]) -> Vec<VertexColor> {
-        // Where a point is seen from the center, at the distance of the sea.
+    fn drape(&self, shapes: &[Facet]) -> Vec<VertexColor> {
+        /// Side of a cube relative to the largest region: the fastest one measured.
+        const CUBE_SIDE: f32 = 3.;
+
+        // Where a point is seen from the center, on a sphere of radius 1.
         let seen = |point: Vec3| point.normalize();
-        // Regions by the cube their site is seen in, as wide as the largest region; with
-        // where the site is seen, and how far around it the region reaches.
+        // Regions by the cube their site is seen in, with where the site is seen and how far
+        // around it the region reaches.
         let reaches = (0..self.sites.len()).map(|id| {
             let site = seen(self.sites[id]);
             let outline = self.outline(id).iter();
@@ -415,7 +408,9 @@ impl<'a> Globe<'a> {
         let reaches: Vec<(Vec3, f32)> = reaches.collect();
         let width = reaches.iter().map(|reach| reach.1);
         let width = width.fold(f32::EPSILON, f32::max);
-        let cube = |point: Vec3| [point.x, point.y, point.z].map(|v| (v / width).floor() as i32);
+        // Wider than the regions: most of the cubes of small ones would be empty.
+        let side = CUBE_SIDE * width;
+        let cube = |point: Vec3| [point.x, point.y, point.z].map(|v| (v / side).floor() as i32);
         let mut cubes: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
         for (id, (site, _)) in reaches.iter().enumerate() {
             cubes.entry(cube(*site)).or_default().push(id);

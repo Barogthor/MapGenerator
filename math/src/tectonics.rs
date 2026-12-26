@@ -690,18 +690,45 @@ mod tests {
     }
 
     #[test]
+    fn no_front_is_missed_on_a_planet() {
+        /// Distance at which a front may still matter: that of the widest profile, bent.
+        const REACH: f32 = 2.5 * COLLISION.width + 5.5 + 5.2;
+
+        for size in [64, 128] {
+            let graph = generate(MapSettings { size, ..planet(1) });
+            let boundaries: Vec<_> = graph.regions.iter().map(|r| r.boundary).collect();
+            let all: Vec<_> = fronts(&graph, &boundaries).collect();
+            assert!(all.len() > 300, "{} fronts", all.len());
+            let within = |region: &Region, fronts: &[Front]| {
+                let near = |front: &&Front| (front.middle - region.site).norm() < REACH;
+                fronts.iter().filter(near).count() as f32
+            };
+            let found = near_fronts(&graph, &boundaries, |_, region, near| within(region, near));
+            for (region, found) in graph.regions.iter().zip(found) {
+                let expected = within(region, &all);
+                assert_eq!(found, expected, "size {size}: fronts of {:?}", region.site);
+            }
+        }
+    }
+
+    #[test]
     fn the_ranges_of_a_planet_bend_along_its_surface() {
         let graph = generate(planet(1));
         let noise = ReliefNoise::on(MapShape::Planet, 1);
-        let mut longest = 0f32;
+        let (mut longest, mut polewards) = (0f32, 0f32);
         for region in &graph.regions {
             let bend = noise.bend_at(region.site);
             // Any move towards the sky takes the ranges away from every boundary.
             let rising = bend.dot(&region.site.normalize());
             assert!(rising.abs() < 1e-4, "{rising} at {:?}", region.site);
             longest = longest.max(bend.norm());
+            // By the equator, only the third noise bends towards the poles.
+            if region.site.z.abs() < 0.5 {
+                polewards = polewards.max(bend.z.abs());
+            }
         }
         assert!(longest > 1., "nothing bends: {longest}");
+        assert!(polewards > 0.5, "nothing bends to the poles: {polewards}");
     }
 
     #[test]

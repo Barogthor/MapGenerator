@@ -4,10 +4,11 @@ use std::collections::BinaryHeap;
 use std::ops::RangeInclusive;
 
 use crate::graph::MapGraph;
-use crate::map::{average_elevation, fractal_noise, MapSettings, MAP_HALF_EXTENT};
+use crate::map::{average_elevation, fractal_noise, MapSettings, MapShape, MAP_HALF_EXTENT};
 use crate::rivers::{Drainage, Reached};
 use crate::tectonics::{to_elevation, to_height};
 use bracket_noise::prelude::FastNoise;
+use nalgebra_glm::Vec3;
 
 /// Strengths of the erosion offered to the user, see `MapSettings::erosion`.
 pub const EROSIONS: RangeInclusive<f32> = 0.0..=2.0;
@@ -39,6 +40,7 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
     // A light erosion hardly changes the map, except the mouths of the rivers.
     let rough = settings.erosion.min(1.);
     let noise = roughness_noise(settings.seed);
+    let shape = graph.shape();
     let volcanoes = graph.volcanoes.iter().filter(|v| !v.active);
     let volcanoes = volcanoes.map(|v| (graph.regions[v.region].site, v.radius));
     let volcanoes: Vec<_> = volcanoes.collect();
@@ -46,8 +48,7 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
         if is_land(graph.corners[c].elevation) {
             let pos = graph.corners[c].pos;
             *height = height.max(0.);
-            let rise =
-                rough * roughness(graph.shape().noise(&noise, pos / MAP_HALF_EXTENT), *height);
+            let rise = rough * roughness(shape, pos, *height, &noise);
             // The extinct volcanoes only wear: the irregularities cut into them.
             let on_volcano = volcanoes
                 .iter()
@@ -78,14 +79,15 @@ fn roughness_noise(seed: u64) -> FastNoise {
     noise
 }
 
-/// Irregularity of the land where the `roughness_noise` reads `noise: f32`, at a
+/// Irregularity of the land of a map of a given `MapShape`, at a `pos: Vec3` and a
 /// `height: f32` above the sea, in km. The valleys branch out around it, instead of running
 /// side by side. Null on the coast.
-fn roughness(noise: f32, height: f32) -> f32 {
+fn roughness(shape: MapShape, pos: Vec3, height: f32, noise: &FastNoise) -> f32 {
     /// Largest irregularity, in km, and height from which it is reached.
     const ROUGHNESS: f32 = 0.8;
     const FULL_HEIGHT: f32 = 1.5;
 
+    let noise = shape.noise(noise, pos / MAP_HALF_EXTENT);
     ROUGHNESS * noise * (height / FULL_HEIGHT).min(1.)
 }
 
@@ -206,7 +208,7 @@ mod tests {
     use super::*;
     use crate::boundaries::BoundaryKind::{self, *};
     use crate::graph::Region;
-    use crate::map::{MapShape, ReliefSource, TESTED_SIZES};
+    use crate::map::{ReliefSource, TESTED_SIZES};
     use crate::plates::tests::{check_all, generate, small};
     use crate::water::assign_water;
 
@@ -264,6 +266,16 @@ mod tests {
         let banks: Vec<_> = rivers.into_iter().flat_map(|r| r.3).collect();
         let bank = mean(&banks);
         assert!(bank > 0.01, "banks {bank} over the rivers");
+    }
+
+    #[test]
+    fn the_roughness_of_a_planet_is_read_in_space() {
+        let noise = roughness_noise(1);
+        let at = |shape, z| roughness(shape, Vec3::new(7., 9., z), 2., &noise);
+        // Two places of the north and the south which only differ by their height.
+        let gap = |shape| (at(shape, 14.) - at(shape, -14.)).abs();
+        assert_eq!(gap(MapShape::Flat), 0.);
+        assert!(gap(MapShape::Planet) > 1e-3, "the south mirrors the north");
     }
 
     #[test]
