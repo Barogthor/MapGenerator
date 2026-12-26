@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use nalgebra_glm::{vec3, Vec3};
 
 use crate::graph::{MapGraph, PlateEdge};
+use crate::map::MapShape;
 use crate::plates::Plate;
 use BoundaryKind::*;
 
@@ -67,6 +68,15 @@ pub(crate) fn boundaries_between(graph: &MapGraph, plates: &[Plate]) -> Vec<Opti
         for contact in &front {
             let continental = contact.regions.map(|id| graph.regions[id].continental);
             let normal = smooth_normal(&front, contact.middle);
+            let normal = match graph.shape() {
+                MapShape::Flat => normal,
+                // The edges around lie on a sphere: only what touches it here counts.
+                MapShape::Planet => {
+                    let up = contact.middle.normalize();
+                    let level = normal - up * normal.dot(&up);
+                    level.try_normalize(f32::EPSILON).unwrap_or_default()
+                }
+            };
             let sides = interaction(&plates, continental, contact.middle, normal);
             for (id, side) in contact.regions.into_iter().zip(sides) {
                 if boundaries[id] < Some(side) {
@@ -115,7 +125,10 @@ impl Contact {
         Self {
             regions: edge.regions,
             middle: (from + to) / 2.,
-            normal: vec3(along.y, -along.x, 0.),
+            normal: match graph.shape() {
+                MapShape::Flat => vec3(along.y, -along.x, 0.),
+                MapShape::Planet => along.cross(&(from + to).normalize()),
+            },
         }
     }
 }
@@ -147,7 +160,10 @@ fn interaction(
     let [first, second] = plates;
     let velocity = first.velocity_at(point) - second.velocity_at(point);
     let closing = velocity.dot(&normal);
-    let slide = velocity.xy().perp(&normal.xy()).abs();
+    let slide = match first.shape {
+        MapShape::Flat => velocity.xy().perp(&normal.xy()).abs(),
+        MapShape::Planet => velocity.cross(&normal).norm(),
+    };
     let (kinds, intensity) = if closing.abs() <= MIN_CLOSING * slide {
         ([Transform; 2], slide)
     } else if closing > 0. {

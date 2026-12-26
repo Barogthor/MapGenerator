@@ -20,7 +20,7 @@ use crate::{
     Boundary,
 };
 use bracket_noise::prelude::*;
-use nalgebra_glm::Vec2;
+use nalgebra_glm::{Vec2, Vec3};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 use spade::handles::VoronoiVertex::{Inner, Outer};
 
@@ -55,9 +55,20 @@ pub enum MapShape {
     /// A square in the plane, surrounded by the ocean.
     #[default]
     Flat,
-    /// A sphere of radius `PLANET_RADIUS`, without any border: its relief only comes from
-    /// the noise for now, without distance nor reshaping, and no wind blows on it.
+    /// A sphere of radius `PLANET_RADIUS`, without any border: neither distance nor
+    /// reshaping shapes its noise, no wind blows on it and it has no volcano yet.
     Planet,
+}
+
+impl MapShape {
+    /// Reads a `noise: &FastNoise` at a `pos: Vec3`, as a `f32`: in the plane of a flat
+    /// map, in space on a planet, which has no plane to be laid on.
+    pub(crate) fn noise(self, noise: &FastNoise, pos: Vec3) -> f32 {
+        match self {
+            Self::Flat => noise.get_noise(pos.x, pos.y),
+            Self::Planet => noise.get_noise3d(pos.x, pos.y, pos.z),
+        }
+    }
 }
 
 /// Every parameter of a generation, set by the user.
@@ -169,7 +180,7 @@ impl Map {
 
 /// Generates a `Map` from its `MapSettings`. The `Boundary` must stay within
 /// `MAP_HALF_EXTENT` of the origin, the only area surrounded by ghost cells; a planet
-/// ignores it. On a planet, the relief must be `ReliefSource::Noise`.
+/// ignores it. A planet has neither volcano nor hotspot yet, whatever its settings.
 pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     debug_assert!(
         [boundary.top_left(), boundary.bottom_right()]
@@ -205,25 +216,20 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         WINDS.contains(&settings.wind) && WIND_ANGLES.contains(&settings.wind_angle),
         "the wind is out of range"
     );
-    let on_planet = settings.shape == MapShape::Planet;
-    debug_assert!(
-        !on_planet || settings.relief == ReliefSource::Noise,
-        "the plates do not cover a planet yet"
-    );
-    let mut graph = if on_planet {
-        planet_graph(&settings)
-    } else {
-        let mut graph = flat_graph(&boundary, &settings);
-        assign_plates(&mut graph, &settings);
-        assign_boundaries(&mut graph);
-        graph
+    let mut graph = match settings.shape {
+        MapShape::Planet => planet_graph(&settings),
+        MapShape::Flat => flat_graph(&boundary, &settings),
     };
+    assign_plates(&mut graph, &settings);
+    assign_boundaries(&mut graph);
     match settings.relief {
-        ReliefSource::Tectonic if !on_planet => {
-            assign_volcanoes(&mut graph, &settings);
+        ReliefSource::Tectonic => {
+            if settings.shape == MapShape::Flat {
+                assign_volcanoes(&mut graph, &settings);
+            }
             assign_plate_relief(&mut graph, &settings);
         }
-        _ => {
+        ReliefSource::Noise => {
             assign_elevation(&mut graph, &settings);
             assign_water(&mut graph, settings.sea_level);
         }

@@ -3,13 +3,11 @@
 use std::collections::BinaryHeap;
 use std::ops::RangeInclusive;
 
-use bracket_noise::prelude::FastNoise;
-use nalgebra_glm::Vec3;
-
 use crate::graph::MapGraph;
 use crate::map::{average_elevation, fractal_noise, MapSettings, MAP_HALF_EXTENT};
 use crate::rivers::{Drainage, Reached};
 use crate::tectonics::{to_elevation, to_height};
+use bracket_noise::prelude::FastNoise;
 
 /// Strengths of the erosion offered to the user, see `MapSettings::erosion`.
 pub const EROSIONS: RangeInclusive<f32> = 0.0..=2.0;
@@ -48,7 +46,8 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
         if is_land(graph.corners[c].elevation) {
             let pos = graph.corners[c].pos;
             *height = height.max(0.);
-            let rise = rough * roughness(pos, *height, &noise);
+            let rise =
+                rough * roughness(graph.shape().noise(&noise, pos / MAP_HALF_EXTENT), *height);
             // The extinct volcanoes only wear: the irregularities cut into them.
             let on_volcano = volcanoes
                 .iter()
@@ -79,15 +78,15 @@ fn roughness_noise(seed: u64) -> FastNoise {
     noise
 }
 
-/// Irregularity of the land at a `pos: Vec3` and a `height: f32` above the sea, in km. The
-/// valleys branch out around it, instead of running side by side. Null on the coast.
-fn roughness(pos: Vec3, height: f32, noise: &FastNoise) -> f32 {
+/// Irregularity of the land where the `roughness_noise` reads `noise: f32`, at a
+/// `height: f32` above the sea, in km. The valleys branch out around it, instead of running
+/// side by side. Null on the coast.
+fn roughness(noise: f32, height: f32) -> f32 {
     /// Largest irregularity, in km, and height from which it is reached.
     const ROUGHNESS: f32 = 0.8;
     const FULL_HEIGHT: f32 = 1.5;
 
-    let pos = pos / MAP_HALF_EXTENT;
-    ROUGHNESS * noise.get_noise(pos.x, pos.y) * (height / FULL_HEIGHT).min(1.)
+    ROUGHNESS * noise * (height / FULL_HEIGHT).min(1.)
 }
 
 /// One pass: every corner linked to the ocean gets closer to the next one downhill, the

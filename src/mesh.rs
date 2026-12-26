@@ -1021,6 +1021,7 @@ mod tests {
             velocity,
             rotation: 0.01,
             density: 0.,
+            shape: MapShape::Flat,
         };
         let graph = MapGraph {
             plates: vec![

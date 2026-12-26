@@ -8,7 +8,8 @@ use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use crate::{
     graph::{MapGraph, Region},
-    map::{fractal_noise, MapSettings, MAP_HALF_EXTENT},
+    map::{fractal_noise, MapSettings, MapShape, MAP_HALF_EXTENT},
+    sphere::PLANET_RADIUS,
 };
 
 /// Numbers of plates offered to the user, see `MapSettings::plate_count`.
@@ -30,23 +31,36 @@ const PAST_SEED_MASK: u64 = 0x01D0_FA57;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Plate {
     /// Point the plate turns around, in map units: a position in space, of null height
-    /// on a flat map.
+    /// on a flat map, on the sphere of a planet.
     pub center: Vec3,
-    /// Velocity of the center, within the plane of a flat map: only the relative speeds
-    /// matter, 1 being the fastest.
+    /// Velocity of the center, within the plane of a flat map or the one touching a planet
+    /// there: only the relative speeds matter, 1 being the fastest.
     pub velocity: Vec3,
-    /// Angular velocity, counterclockwise: it adds this speed per unit away
-    /// from the center.
+    /// Angular velocity, counterclockwise seen from the sky: it adds this speed per unit
+    /// away from the center.
     pub rotation: f32,
     /// Density of its oceanic crust, in `[0, 1)`: where two oceans meet, the denser one sinks.
     pub density: f32,
+    /// What the plate moves on: it slides on a flat map, and turns around a planet.
+    pub shape: MapShape,
 }
 
 impl Plate {
-    /// Velocity of the plate at a `point: Vec3` of the map, as a `Vec3`.
+    /// Velocity of the plate at a `point: Vec3` of the map, as a `Vec3`. On a planet, the
+    /// plate turns around an axis through the center of the planet: its velocity touches
+    /// the sphere everywhere.
     pub(crate) fn velocity_at(&self, point: Vec3) -> Vec3 {
-        let arm = point - self.center;
-        self.velocity + self.rotation * vec3(-arm.y, arm.x, 0.)
+        match self.shape {
+            MapShape::Flat => {
+                let arm = point - self.center;
+                self.velocity + self.rotation * vec3(-arm.y, arm.x, 0.)
+            }
+            MapShape::Planet => {
+                let drift = self.center.cross(&self.velocity) / self.center.norm_squared();
+                let spin = drift + self.rotation * self.center.normalize();
+                spin.cross(&point)
+            }
+        }
     }
 
     /// Returns the same plate with another movement, drawn from `rng: &mut StdRng`.
@@ -56,8 +70,18 @@ impl Plate {
 
         let direction = rng.random_range(0.0..TAU);
         let speed = rng.random_range(MIN_SPEED..1.0);
+        let heading = match self.shape {
+            MapShape::Flat => vec3(direction.cos(), direction.sin(), 0.),
+            MapShape::Planet => {
+                // Towards the east and the north of the center; any east will do at a pole.
+                let up = self.center.normalize();
+                let east = vec3(0., 0., 1.).cross(&up).try_normalize(f32::EPSILON);
+                let east = east.unwrap_or_else(Vec3::x);
+                east * direction.cos() + up.cross(&east) * direction.sin()
+            }
+        };
         Self {
-            velocity: speed * vec3(direction.cos(), direction.sin(), 0.),
+            velocity: speed * heading,
             rotation: rng.random_range(-MAX_ROTATION..MAX_ROTATION),
             ..self
         }
@@ -80,7 +104,7 @@ pub(crate) fn past_plates(plates: &[Plate], seed: u64, count: usize) -> Vec<Vec<
 pub(crate) fn assign_plates(graph: &mut MapGraph, settings: &MapSettings) {
     // Another stream than that of the sites, which must not depend on the plates.
     let mut rng = StdRng::seed_from_u64(settings.seed ^ SEED_MASK);
-    let warp = Warp::new(&mut rng);
+    let warp = Warp::on(settings.shape, &mut rng);
     let crust_noise = noise(&mut rng, 1.3);
 
     graph.plates = draw_balanced_plates(settings.plate_count, &warp, &mut rng);
@@ -106,20 +130,43 @@ fn noise(rng: &mut StdRng, frequency: f32) -> FastNoise {
 
 /// Deformation of the map, which bends the boundaries of the plates. Gentle and wide:
 /// a stronger one would give them necks and peninsulas.
-struct Warp([FastNoise; 2]);
+struct Warp {
+    plane: [FastNoise; 2],
+    /// Move along the third axis, on a planet only: a flat map stays in its plane.
+    height: Option<FastNoise>,
+}
 
 impl Warp {
     /// Largest move along each axis, in map units.
     const STRENGTH: f32 = 3.5;
 
+    /// Deformation of a flat map.
+    #[cfg(test)]
     fn new(rng: &mut StdRng) -> Self {
-        Self([noise(rng, 1.), noise(rng, 1.)])
+        Self::on(MapShape::Flat, rng)
+    }
+
+    /// Deformation of a map of a given `MapShape`.
+    fn on(shape: MapShape, rng: &mut StdRng) -> Self {
+        Self {
+            plane: [noise(rng, 1.), noise(rng, 1.)],
+            height: (shape == MapShape::Planet).then(|| noise(rng, 1.)),
+        }
+    }
+
+    fn shape(&self) -> MapShape {
+        match self.height {
+            Some(_) => MapShape::Planet,
+            None => MapShape::Flat,
+        }
     }
 
     fn apply(&self, point: Vec3) -> Vec3 {
         let pos = point / MAP_HALF_EXTENT;
-        let [x, y] = self.0.each_ref().map(|n| n.get_noise(pos.x, pos.y));
-        point + Self::STRENGTH * vec3(x, y, 0.)
+        let shape = self.shape();
+        let [x, y] = self.plane.each_ref().map(|n| shape.noise(n, pos));
+        let z = self.height.as_ref().map_or(0., |n| shape.noise(n, pos));
+        point + Self::STRENGTH * vec3(x, y, z)
     }
 
     fn apply_to_sites(&self, graph: &MapGraph) -> Vec<Vec3> {
@@ -144,7 +191,10 @@ fn draw_balanced_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plat
     /// Tighter than on the map, whose cells differ from the sample.
     const SAMPLE_SIZES: RangeInclusive<f32> = 0.35..=2.3;
 
-    let mut sample = sampling_grid();
+    let mut sample = match warp.shape() {
+        MapShape::Flat => sampling_grid(),
+        MapShape::Planet => sampling_sphere(),
+    };
     let sites = warp.apply_to_sites(&sample);
     loop {
         sample.plates = draw_plates(count, warp, rng);
@@ -182,6 +232,27 @@ fn sampling_grid() -> MapGraph {
     }
 }
 
+/// Points spread evenly over a planet, which judge its plates as `sampling_grid` does
+/// those of a flat map: cells without neighbors, as nothing here needs them.
+fn sampling_sphere() -> MapGraph {
+    const COUNT: usize = 4096;
+    /// Turn between two points in a row, which never line up: the golden angle.
+    const TURN: f32 = 2.399_963_2;
+    let regions = (0..COUNT).map(|i| {
+        let z = 1. - (2 * i + 1) as f32 / COUNT as f32;
+        let (sin, cos) = (TURN * i as f32).sin_cos();
+        Region {
+            site: PLANET_RADIUS * vec3((1. - z * z).sqrt() * cos, (1. - z * z).sqrt() * sin, z),
+            in_map: true,
+            ..Region::default()
+        }
+    });
+    MapGraph {
+        regions: regions.collect(),
+        ..MapGraph::default()
+    }
+}
+
 /// Draws `count: usize` plates, whose centers stay apart once deformed: each one
 /// is thus the nearest to the area around it. There is room for `PLATE_COUNTS`,
 /// not for hundreds.
@@ -189,17 +260,30 @@ fn draw_plates(count: usize, warp: &Warp, rng: &mut StdRng) -> Vec<Plate> {
     /// Relative to the side of a square plate of the mean size.
     const MIN_SPACING: f32 = 0.6;
 
+    // A planet is as large as a flat map: its plates are as far apart.
     let min_spacing = MIN_SPACING * 2. * MAP_HALF_EXTENT / (count as f32).sqrt();
+    let shape = warp.shape();
     let mut plates: Vec<Plate> = vec![];
     while plates.len() < count {
-        let mut coordinate = || MAP_HALF_EXTENT * rng.random_range(-1.0..1.0);
-        let center = vec3(coordinate(), coordinate(), 0.);
+        let center = match shape {
+            MapShape::Flat => {
+                let mut coordinate = || MAP_HALF_EXTENT * rng.random_range(-1.0..1.0);
+                vec3(coordinate(), coordinate(), 0.)
+            }
+            // Anywhere on the sphere, whose rings between two heights all have the same area.
+            MapShape::Planet => {
+                let z: f32 = rng.random_range(-1.0..1.0);
+                let (sin, cos) = rng.random_range(0.0..TAU).sin_cos();
+                PLANET_RADIUS * vec3((1. - z * z).sqrt() * cos, (1. - z * z).sqrt() * sin, z)
+            }
+        };
         let spacing = |p: &Plate| (warp.apply(p.center) - warp.apply(center)).norm();
         if plates.iter().any(|plate| spacing(plate) < min_spacing) {
             continue;
         }
         let plate = Plate {
             center,
+            shape,
             ..Plate::default()
         };
         plates.push(plate.moved(rng));
@@ -270,22 +354,28 @@ fn piece_around(regions: &[Region], start: usize, seen: &mut [bool]) -> Vec<usiz
 }
 
 /// Makes a `share: f32` of the cells of the map continental: those with the best
-/// score, away from the frame.
+/// score, away from the frame. A planet has no frame: its noise and the leaning of its
+/// plates alone choose them.
 fn assign_crust(graph: &mut MapGraph, noise: &FastNoise, shore_noise: &FastNoise, share: f32) {
     /// Leaning of the plates: a third is oceanic, a third mixed and a third continental.
     const LEANINGS: [f32; 3] = [-3., 0.05, 0.38];
     /// Weight of the distance to the center of the map.
     const EDGE_WEIGHT: f32 = 1.3;
 
+    let on_planet = graph.shape() == MapShape::Planet;
     let score = |region: &Region| {
         let pos = region.site / MAP_HALF_EXTENT;
-        noise.get_noise(pos.x, pos.y) + LEANINGS[region.plate % LEANINGS.len()]
+        let leaning = LEANINGS[region.plate % LEANINGS.len()];
+        if on_planet {
+            return noise.get_noise3d(pos.x, pos.y, pos.z) + leaning;
+        }
+        noise.get_noise(pos.x, pos.y) + leaning
             - EDGE_WEIGHT * remoteness(pos)
             - shore_penalty(pos, shore_noise)
     };
     let away_from_frame = |region: &Region| {
         let mut corners = region.corners.iter().map(|&c| graph.corners[c].pos);
-        corners.all(|pos| pos.amax() <= MAP_HALF_EXTENT - OCEAN_MARGIN)
+        on_planet || corners.all(|pos| pos.amax() <= MAP_HALF_EXTENT - OCEAN_MARGIN)
     };
     let regions = graph.regions.iter().enumerate();
     let in_map = regions.filter(|(_, region)| region.in_map);

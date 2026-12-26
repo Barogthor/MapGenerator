@@ -10,6 +10,7 @@ use crate::boundaries::PlateBoundary;
 use crate::delaunay::{
     DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
 };
+use crate::map::MapShape;
 use crate::plates::Plate;
 use crate::sphere::{circumcenter, Triangle};
 use crate::volcanoes::Volcano;
@@ -103,6 +104,12 @@ pub struct MapGraph {
 }
 
 impl MapGraph {
+    /// What the cells lie on, as a `MapShape`: that of the plates, flat before they are
+    /// assigned.
+    pub(crate) fn shape(&self) -> MapShape {
+        self.plates.first().map_or(MapShape::Flat, |p| p.shape)
+    }
+
     /// Builds the graph of a `NormalTriangulation`. Regions whose site lies in
     /// the `Boundary` are flagged `in_map`; the fields filled by the later passes
     /// (plates, elevation, water, rivers, moisture, biome, color) keep their default value.
