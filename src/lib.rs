@@ -21,6 +21,7 @@ use view::{biome_label, boundary_color, boundary_label, volcano_color, volcano_l
 pub mod background;
 pub mod camera;
 pub mod edges;
+pub mod globe;
 pub mod mesh;
 pub mod pipeline;
 pub mod relief;
@@ -588,6 +589,7 @@ pub fn show_compass(
 mod tests {
     use super::*;
     use egui::{pos2, vec2, RawInput, Shape};
+    use math::map::MapShape;
 
     /// Shapes drawn by the real interface in a `View`.
     fn shapes(view: View) -> Vec<Shape> {
@@ -915,6 +917,115 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_planet_hides_what_only_a_flat_map_uses() {
+        /// Rows of the settings a planet has no use for, with the choices of the display.
+        const FLAT_ONLY: [&str; 7] = [
+            "Display:",
+            "2D",
+            "3D",
+            "Distance:",
+            "Reshaping:",
+            "Wind:",
+            "Wind to:",
+        ];
+        // Settings whose values are told apart from the default ones, and from each other.
+        let mut state = State::default();
+        state.settings.relief = ReliefSource::Noise;
+        state.settings.wind = 0.37;
+        state.settings.wind_angle = 135.;
+        state.settings.distance_fn = DistanceFn::Squircle;
+        state.settings.reshape_fn = ReshapingFn::Smooth3;
+        state.in_relief = true;
+        let before = state.settings;
+        // The values of the rows of the wind, each on its own row.
+        let on_row = |shapes: &[Shape], label: &str, value: &str| {
+            let row = height(shapes, label).unwrap_or_else(|| panic!("no {label}"));
+            shapes.iter().any(|shape| match shape {
+                Shape::Text(text) if text.galley.text() == value => {
+                    (shape.visual_bounding_rect().center().y - row).abs() < 4.
+                }
+                _ => false,
+            })
+        };
+
+        // A flat map offers both shapes, and everything it uses.
+        let flat = shapes_of(State { ..state });
+        for label in ["Shape:", "Flat", "Planet"].into_iter().chain(FLAT_ONLY) {
+            assert!(height(&flat, label).is_some(), "flat: no {label}");
+        }
+        let (shape, flat_choice) = (height(&flat, "Shape:"), height(&flat, "Flat"));
+        assert!(
+            (shape.unwrap() - flat_choice.unwrap()).abs() < 4.,
+            "not a row"
+        );
+        assert!(on_row(&flat, "Wind:", "37 %") && on_row(&flat, "Wind to:", "135°"));
+
+        // The shape is that of the next map: nothing is generated before the user asks.
+        let state = click(state, "Planet");
+        assert_eq!(state.settings.shape, MapShape::Planet);
+        assert!(!state.regenerate, "the map is generated again");
+        assert_eq!(
+            state.settings,
+            MapSettings {
+                shape: MapShape::Planet,
+                ..before
+            },
+            "another setting has changed"
+        );
+        assert!(state.in_relief, "the display has changed");
+        let planet = shapes_of(State { ..state });
+        for label in FLAT_ONLY {
+            assert_eq!(height(&planet, label), None, "planet: {label}");
+        }
+        // What a planet does use stays, at the same place or above.
+        for label in ["Shape:", "Flat", "Planet", "View:", "Size:", "Sea level:"] {
+            assert!(height(&planet, label).is_some(), "planet: no {label}");
+        }
+        assert!(height(&planet, "Rivers:") < height(&flat, "Rivers:"));
+
+        // The plates do not cover a planet yet: only the noise raises it.
+        let mut tectonic = State { ..state };
+        tectonic.settings.relief = ReliefSource::Tectonic;
+        let shapes = shapes_of(State { ..tectonic });
+        for label in ["Relief:", "Tectonic", "Iterations:", "Erosion:"] {
+            assert_eq!(height(&shapes, label), None, "planet: {label}");
+        }
+        for label in FLAT_ONLY {
+            assert_eq!(height(&shapes, label), None, "planet with plates: {label}");
+        }
+        let tectonic = click(tectonic, "Flat");
+        assert_eq!(tectonic.settings.relief, ReliefSource::Tectonic);
+        let shapes = shapes_of(tectonic);
+        for label in ["Relief:", "Tectonic", "Iterations:", "Wind:", "Display:"] {
+            assert!(height(&shapes, label).is_some(), "back to flat: no {label}");
+        }
+
+        // Back to a flat map, the rows return with their values.
+        let state = click(state, "Flat");
+        assert_eq!(state.settings, before);
+        assert!(state.in_relief && !state.regenerate);
+        let back = shapes_of(State { ..state });
+        for label in FLAT_ONLY {
+            assert_eq!(height(&back, label), height(&flat, label), "{label}");
+        }
+        assert!(on_row(&back, "Wind:", "37 %") && on_row(&back, "Wind to:", "135°"));
+
+        // The compass tells the wind: a planet on display has neither.
+        let on_planet = MapSettings {
+            shape: MapShape::Planet,
+            ..before
+        };
+        assert!(!compass(0., before, before).is_empty());
+        assert!(compass(0., on_planet, on_planet).is_empty());
+        assert!(compass(0., on_planet, before).is_empty());
+        // No wind is to come on the planet asked for either.
+        let tips = arrows(&compass(0., before, on_planet));
+        assert!(tips.len() == 1 && tips[0].1.a() == 255, "{tips:?}");
+        let calm = MapSettings { wind: 0., ..before };
+        assert!(arrows(&compass(0., calm, on_planet)).is_empty());
     }
 
     #[test]

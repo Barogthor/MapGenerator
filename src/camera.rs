@@ -311,13 +311,15 @@ impl OrbitCamera {
 mod tests {
     use super::*;
     use crate::edges::EdgeLines;
-    use crate::mesh::{region_outlines, region_triangles};
+    use crate::globe::tests::PLANETS;
+    use crate::mesh::{region_outlines, region_triangles, MapMesh};
     use crate::relief::relief_mesh;
     use crate::view::View;
-    use crate::{show_window, State};
+    use crate::{outlines_fit, show_window, State};
     use egui::{pos2, vec2, Context, RawInput};
     use math::glm::{vec4, Mat4, Vec3};
     use math::map::{new_map, Map, MapSettings, ReliefSource, TESTED_SIZES};
+    use math::sphere::PLANET_RADIUS;
 
     /// Windows in points: the default one, a smaller one, and the default one
     /// on a screen scaled to 150 %.
@@ -673,5 +675,273 @@ mod tests {
             let right = shift(Vec2::new(0.1, 0.));
             assert!(right.x < -3. && right.y.abs() < 0.5, "{quarter}: {right:?}");
         }
+    }
+
+    /// Radius of a planet whose relief would be the highest everywhere.
+    const HIGHEST: f32 = PLANET_RADIUS + MAX_HEIGHT;
+
+    /// A `PlanetCamera` on its starting view, with its areas.
+    fn globe_camera(window: (f32, f32)) -> (PlanetCamera, Rect, Rect) {
+        let (free, screen) = areas(window);
+        let mut camera = PlanetCamera::default();
+        camera.follow(free, screen);
+        (camera, free, screen)
+    }
+
+    /// Directions spread all around a sphere, `count: usize` of them of length 1.
+    fn directions(count: usize) -> impl Iterator<Item = Vec3> {
+        let golden = PI * (3. - 5f32.sqrt());
+        (0..count).map(move |i| {
+            let z = 1. - 2. * (i as f32 + 0.5) / count as f32;
+            let (sin, cos) = (golden * i as f32).sin_cos();
+            let radius = (1. - z * z).sqrt();
+            vec3(radius * cos, radius * sin, z)
+        })
+    }
+
+    /// Smallest `Rect` of the screen holding a sphere around the center of the planet.
+    fn sphere_on_screen(camera: &PlanetCamera, radius: f32, screen: Rect) -> Rect {
+        let matrix = camera.view_projection().into();
+        let mut drawn = Rect::NOTHING;
+        for direction in directions(4000) {
+            let point = project(&matrix, radius * direction, screen);
+            drawn.extend_with(point.expect("a side of the planet is clipped"));
+        }
+        drawn
+    }
+
+    #[test]
+    fn the_planet_fits_the_window() {
+        for map in [&PLANETS[0], &PLANETS[1], PLANETS.last().unwrap()] {
+            let ground = MapMesh::new(map, View::Biomes, true).ground.vertices;
+            for window in SHAPES {
+                let case = format!("size {}, window {window:?}", map.settings().size);
+                let (camera, free, screen) = globe_camera(window);
+                let matrix = camera.view_projection().into();
+                let mut drawn = Rect::NOTHING;
+                for vertex in &ground {
+                    let point = project(&matrix, vertex.position.into(), screen);
+                    drawn.extend_with(point.unwrap_or_else(|| panic!("{case}: clipped")));
+                }
+                assert!(free.contains_rect(drawn), "{case}: {drawn:?} in {free:?}");
+                // Whatever its relief: even the highest one everywhere fits, and fills the
+                // tightest side of the free area.
+                let summits = sphere_on_screen(&camera, HIGHEST, screen);
+                assert!(free.contains_rect(summits), "{case}: {summits:?}");
+                let filled = (summits.width() / free.width()).max(summits.height() / free.height());
+                assert!(filled > 0.9, "{case}: fills {filled}");
+                // A disc in the middle of the free area: neither stretched nor aside.
+                let sea = sphere_on_screen(&camera, PLANET_RADIUS, screen);
+                let stretch = sea.width() / sea.height();
+                assert!((stretch - 1.).abs() < 0.01, "{case}: {sea:?}");
+                let off_center = sea.center() - free.center();
+                assert!(off_center.length() < 2., "{case}: off by {off_center:?}");
+
+                // The unit is that of the sea right under the camera.
+                let eye = camera.system();
+                let nearest = eye.pos.normalize() * PLANET_RADIUS;
+                let right = eye.front.cross(&eye.up);
+                let point = |p| project(&matrix, p, screen).unwrap();
+                let width = (point(nearest + right / 2.) - point(nearest - right / 2.)).length();
+                let height = (point(nearest + eye.up / 2.) - point(nearest - eye.up / 2.)).length();
+                assert!(
+                    (width / height - 1.).abs() < 1e-2,
+                    "{case}: {width}, {height}"
+                );
+                let unit = camera.pixels_per_unit(screen.height());
+                assert!((width / unit - 1.).abs() < 1e-2, "{case}: {width}, {unit}");
+            }
+        }
+
+        // Until the user moves, the starting view follows the window: it may be resized
+        // while it opens. Then the framing is theirs.
+        let mut camera = PlanetCamera::default();
+        for window in WINDOWS {
+            let (free, screen) = areas(window);
+            camera.follow(free, screen);
+            let summits = sphere_on_screen(&camera, HIGHEST, screen);
+            assert!(free.contains_rect(summits), "{window:?}: {summits:?}");
+        }
+        camera.approach(1.);
+        let chosen = camera.system().pos.norm();
+        let (free, screen) = areas(WINDOWS[0]);
+        camera.follow(free, screen);
+        assert!((camera.system().pos.norm() - chosen).abs() < 1e-3);
+
+        // The outlines hide while the cells are smaller than a few pixels, as on a flat map.
+        let (mut camera, free, screen) = globe_camera(WINDOWS[0]);
+        let whole = camera.pixels_per_unit(screen.height());
+        assert!(outlines_fit(64. / 64., whole), "size 64: {whole}");
+        assert!(!outlines_fit(64. / 512., whole), "size 512: {whole}");
+        camera.approach(1000.);
+        camera.follow(free, screen);
+        let closest = camera.pixels_per_unit(screen.height());
+        assert!(outlines_fit(64. / 512., closest), "size 512: {closest}");
+    }
+
+    #[test]
+    fn the_camera_reaches_every_point_of_the_planet() {
+        let window = WINDOWS[0];
+        let (start, free, screen) = globe_camera(window);
+        let whole = start.system().pos.norm();
+        let at = |camera: &PlanetCamera, point: Vec3| {
+            project(&camera.view_projection().into(), point, screen)
+        };
+        // The gaze always goes through the center of the planet, shown in the middle.
+        let check = |camera: &PlanetCamera, case: &str| {
+            let eye = camera.system();
+            assert!(eye.pos.iter().all(|x| x.is_finite()), "{case}: {eye:?}");
+            let aside = (eye.front + eye.pos.normalize()).norm();
+            assert!(aside < 1e-4, "{case}: looks away from the planet");
+            let tilt = eye.up.dot(&eye.front).abs() + (eye.up.norm() - 1.).abs();
+            assert!(tilt < 1e-4, "{case}: tilted, {eye:?}");
+            let nearest = eye.pos.normalize() * PLANET_RADIUS;
+            let middle = at(camera, nearest);
+            let middle = middle.unwrap_or_else(|| panic!("{case}: surface out of sight"));
+            assert!((middle - free.center()).length() < 1., "{case}: {middle:?}");
+        };
+        check(&start, "start");
+        // Over the equator, the north up.
+        assert!(start.system().up.dot(&Vec3::z()) > 0.999, "north is not up");
+
+        // Dragging moves the surface along with the mouse: to the right, then down.
+        let front = start.system().pos.normalize() * PLANET_RADIUS;
+        let before = at(&start, front).unwrap();
+        for (drag, x, y) in [(Vec2::new(0.1, 0.), 1., 0.), (Vec2::new(0., 0.1), 0., 1.)] {
+            let mut camera = globe_camera(window).0;
+            camera.turn(drag);
+            camera.follow(free, screen);
+            let moved = at(&camera, front).unwrap() - before;
+            let (along, across) = (moved.x * x + moved.y * y, moved.x * y - moved.y * x);
+            assert!(
+                along > 20. && across.abs() < 1.,
+                "{drag:?}: moved by {moved:?}"
+            );
+        }
+
+        // Drags the point of the planet in a direction to the middle of the view, as a user
+        // would: towards the middle, by half a radian at most each time.
+        let reach = |target: Vec3| {
+            let mut camera = globe_camera(window).0;
+            for drags in 0.. {
+                let eye = camera.system();
+                let facing = eye.pos.normalize().dot(&target);
+                if facing > 0.99999 {
+                    break;
+                }
+                assert!(drags < 100, "{target:?}: out of reach");
+                let right = eye.front.cross(&eye.up);
+                let aside = Vec2::new(target.dot(&right), target.dot(&eye.up));
+                // Right behind the planet, any way leads there.
+                let aside = aside.try_normalize(1e-4).unwrap_or(Vec2::x());
+                let angle = facing.clamp(-1., 1.).acos().min(0.5);
+                camera.turn(Vec2::new(-aside.x, aside.y) * angle);
+                camera.follow(free, screen);
+                check(&camera, &format!("towards {target:?}"));
+            }
+            camera
+        };
+        let poles = [Vec3::z(), -Vec3::z()];
+        for target in poles.into_iter().chain(directions(60)) {
+            let camera = reach(target);
+            let shown = at(&camera, target * PLANET_RADIUS).unwrap();
+            let off = shown - free.center();
+            assert!(
+                off.length() < 2.,
+                "{target:?}: shown {off:?} off the middle"
+            );
+            let distance = camera.system().pos.norm();
+            assert!((distance - whole).abs() < 1e-2, "{target:?}: {distance}");
+        }
+        // Over a pole, a drag turns the planet as anywhere else: no direction is locked.
+        for pole in poles {
+            for drag in [(0.1, 0.), (-0.1, 0.), (0., 0.1), (0., -0.1)] {
+                let mut camera = reach(pole);
+                camera.turn(Vec2::new(drag.0, drag.1));
+                check(&camera, &format!("from the pole {pole:?}"));
+                let turned = camera.system().pos.normalize().dot(&pole).acos();
+                assert!((turned - 0.1).abs() < 2e-3, "{pole:?}, {drag:?}: {turned}");
+            }
+        }
+
+        // A long drag goes all the way around the planet, neither stopped nor turned over:
+        // straight up, it passes over both poles.
+        for way in [Vec2::new(0., 1.), Vec2::new(1., 0.), Vec2::new(0.6, 0.8)] {
+            const STEPS: usize = 240;
+            let mut camera = globe_camera(window).0;
+            let first = camera.system();
+            let (mut before, mut farthest) = (camera.system(), 1f32);
+            let (mut north, mut south) = (0f32, 0f32);
+            for _ in 0..STEPS {
+                camera.turn(way * TAU / STEPS as f32);
+                camera.follow(free, screen);
+                check(&camera, &format!("drag {way:?}"));
+                let eye = camera.system();
+                let turned = before.pos.normalize().dot(&eye.pos.normalize());
+                let turned = turned.min(1.).acos();
+                assert!(
+                    (turned - TAU / STEPS as f32).abs() < 2e-3,
+                    "{way:?}: turned by {turned}"
+                );
+                assert!(eye.up.dot(&before.up) > 0.99, "{way:?}: turned over");
+                farthest = farthest.min(eye.pos.normalize().dot(&first.pos.normalize()));
+                north = north.max(eye.pos.normalize().z);
+                south = south.min(eye.pos.normalize().z);
+                before = eye;
+            }
+            assert!(farthest < -0.999, "{way:?}: never behind, {farthest}");
+            if way.x == 0. {
+                assert!(north > 0.999 && south < -0.999, "{north}, {south}");
+            }
+            let back = before.pos.normalize().dot(&first.pos.normalize());
+            assert!(back > 0.9999, "{way:?}: not back, {back}");
+            assert!(before.up.dot(&first.up) > 0.999, "{way:?}: back askew");
+        }
+
+        // The wheel goes from the whole planet down to the surface, never through the
+        // ground: one notch is 0.12 (see `handle_orbit_gestures`).
+        let mut camera = globe_camera(window).0;
+        let mut height = whole;
+        for notch in 0..200 {
+            camera.approach(0.12);
+            camera.follow(free, screen);
+            check(&camera, &format!("notch {notch}"));
+            let eye = camera.system().pos;
+            assert!(eye.norm() <= height + 1e-4, "notch {notch}: backwards");
+            height = eye.norm();
+            assert!(height > HIGHEST + 0.1, "under the ground: {height}");
+            let summit = at(&camera, eye.normalize() * HIGHEST);
+            assert!(summit.is_some(), "notch {notch}: the ground is cut open");
+        }
+        assert!(height < HIGHEST + 1.5, "far from the surface: {height}");
+        assert!(height < 0.5 * whole);
+        camera.approach(1000.);
+        assert!((camera.system().pos.norm() - height).abs() < 1e-3);
+        // At any distance, the surface follows the mouse as fast.
+        let mut shift = |camera: &mut PlanetCamera| {
+            let front = camera.system().pos.normalize() * PLANET_RADIUS;
+            let before = at(camera, front).unwrap();
+            camera.turn(Vec2::new(0.01, 0.));
+            camera.follow(free, screen);
+            (at(camera, front).unwrap() - before).length()
+        };
+        let (close, far) = (shift(&mut camera), shift(&mut globe_camera(window).0));
+        assert!(far > 1., "{far}");
+        assert!((0.5..2.).contains(&(close / far)), "{close}, {far}");
+        for notch in 0..200 {
+            camera.approach(-0.12);
+            camera.follow(free, screen);
+            check(&camera, &format!("notch -{notch}"));
+            let eye = camera.system().pos.norm();
+            assert!(eye >= height - 1e-4, "notch -{notch}: backwards");
+            height = eye;
+        }
+        // Back to the whole planet, and not lost far from it.
+        assert!((whole - 1e-3..2. * whole).contains(&height), "{height}");
+        let summits = sphere_on_screen(&camera, HIGHEST, screen);
+        assert!(screen.contains_rect(summits), "{summits:?}");
+        camera.approach(-1000.);
+        check(&camera, "farthest");
+        assert!((camera.system().pos.norm() - height).abs() < 1e-3);
     }
 }
