@@ -6,6 +6,7 @@ use crate::spade::{InsertionError, Triangulation};
 use crate::{
     biomes::{assign_biomes, assign_moisture, Biome},
     boundaries::assign_boundaries,
+    climate::{assign_temperature, TEMPERATURES, TILTS},
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
     erosion::{cut_volcanic_peaks, erode, EROSIONS},
@@ -115,6 +116,12 @@ pub struct MapSettings {
     /// Direction the wind blows towards, in `WIND_ANGLES`: degrees counterclockwise from
     /// the east.
     pub wind_angle: f32,
+    /// Global temperature, in `TEMPERATURES`: the higher, the warmer every cell. Only used
+    /// on a planet, like `tilt`.
+    pub temperature: f32,
+    /// Angle between the axis of the planet and the perpendicular to its orbit, in `TILTS`:
+    /// degrees. It only changes the climate, neither the cells nor the light of the globe.
+    pub tilt: f32,
 }
 
 impl MapSettings {
@@ -144,6 +151,8 @@ impl Default for MapSettings {
             hotspot_count: 0,
             wind: 0.,
             wind_angle: 0.,
+            temperature: 0.5,
+            tilt: 23.,
         }
     }
 }
@@ -217,6 +226,10 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         WINDS.contains(&settings.wind) && WIND_ANGLES.contains(&settings.wind_angle),
         "the wind is out of range"
     );
+    debug_assert!(
+        TEMPERATURES.contains(&settings.temperature) && TILTS.contains(&settings.tilt),
+        "the climate is out of range"
+    );
     let mut graph = match settings.shape {
         MapShape::Planet => planet_graph(&settings),
         MapShape::Flat => flat_graph(&boundary, &settings),
@@ -234,6 +247,9 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         }
     }
     assign_rivers(&mut graph, settings.seed, settings.river_count);
+    if settings.shape == MapShape::Planet {
+        assign_temperature(&mut graph, &settings);
+    }
     assign_moisture(&mut graph, &settings);
     assign_biomes(&mut graph);
     for region in &mut graph.regions {

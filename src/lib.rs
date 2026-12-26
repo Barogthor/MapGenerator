@@ -7,6 +7,7 @@ use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
 use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
+use math::climate::{FREEZING, TEMPERATURES, TILTS};
 use math::color::PresetColors;
 use math::erosion::EROSIONS;
 use math::map::{DistanceFn, MapSettings, MapShape, ReliefSource, ReshapingFn, MAP_SIZES};
@@ -16,7 +17,10 @@ use math::volcanoes::{HOTSPOT_COUNTS, VOLCANO_SHARES};
 use math::wind::{WINDS, WIND_ANGLES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
-use view::{biome_label, boundary_color, boundary_label, volcano_color, volcano_label, View};
+use view::{
+    biome_label, boundary_color, boundary_label, temperature_color, volcano_color, volcano_label,
+    View,
+};
 
 pub mod background;
 pub mod camera;
@@ -350,7 +354,7 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.end_row();
     ui.add(label("View"));
     ui.horizontal(|ui| {
-        for view in View::ALL {
+        for view in View::offered(state.shown) {
             ui.selectable_value(&mut state.view, view, format!("{view:?}"));
         }
     });
@@ -413,7 +417,7 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         CONTINENT_SHARES,
     ));
     ui.end_row();
-    // No wind blows on a planet.
+    // No wind blows on a planet, and a flat map has no latitudes.
     if flat {
         ui.add(label("Wind"));
         ui.add(percentage_slider(&mut state.settings.wind, WINDS));
@@ -421,6 +425,20 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         ui.add(label("Wind to"));
         ui.add(
             egui::Slider::new(&mut state.settings.wind_angle, WIND_ANGLES)
+                .step_by(1.)
+                .suffix("°"),
+        );
+        ui.end_row();
+    } else {
+        ui.add(label("Temperature"));
+        ui.add(percentage_slider(
+            &mut state.settings.temperature,
+            TEMPERATURES,
+        ));
+        ui.end_row();
+        ui.add(label("Tilt"));
+        ui.add(
+            egui::Slider::new(&mut state.settings.tilt, TILTS)
                 .step_by(1.)
                 .suffix("°"),
         );
@@ -459,6 +477,45 @@ fn show_biome_legend(ui: &mut Ui) {
     });
 }
 
+/// Tells what the colors of the cells stand for in the view of the temperature: a bar from
+/// the coldest to the hottest, with a mark on the freezing point.
+fn show_temperature_legend(ui: &mut Ui) {
+    const BAR: egui::Vec2 = egui::vec2(200., 12.);
+    const STEPS: usize = 50;
+    const MARK: f32 = 6.;
+
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Cold");
+        let (bar, _) = ui.allocate_exact_size(BAR, egui::Sense::hover());
+        let at = |ratio: f32| bar.left() + ratio * bar.width();
+        for step in 0..STEPS {
+            let [from, to] = [step, step + 1].map(|step| step as f32 / STEPS as f32);
+            let color = swatch_color(temperature_color((from + to) / 2.));
+            let step = Rect::from_x_y_ranges(at(from)..=at(to), bar.y_range());
+            ui.painter().rect_filled(step, 0., color);
+        }
+        ui.label("Hot");
+        let mark = egui::pos2(at(FREEZING), bar.bottom());
+        let color = ui.visuals().text_color();
+        let line = [
+            mark - egui::vec2(0., bar.height()),
+            mark + egui::vec2(0., MARK),
+        ];
+        ui.painter()
+            .line_segment(line, egui::Stroke::new(1.5_f32, Color32::BLACK));
+        ui.painter().text(
+            mark + egui::vec2(0., MARK),
+            egui::Align2::CENTER_TOP,
+            "Freezing point",
+            egui::TextStyle::Body.resolve(ui.style()),
+            color,
+        );
+    });
+    // The room of the text painted under the bar.
+    ui.add_space(MARK + ui.text_style_height(&egui::TextStyle::Body));
+}
+
 /// Shows a `color: [f32; 3]` of the map, then its `label: &str`.
 fn show_legend_row(ui: &mut Ui, color: [f32; 3], label: &str) {
     ui.horizontal(|ui| {
@@ -490,8 +547,10 @@ fn work_label(work: Work) -> Option<&'static str> {
     }
 }
 
-/// Runs the interface: returns the `Rect` its panels leave free for the map.
+/// Runs the interface: returns the `Rect` its panels leave free for the map. A view the map
+/// on display does not offer gives way to the default one.
 pub fn show_window(egui: &Context, state: &mut State) -> Rect {
+    state.view = state.view.on(state.shown);
     TopBottomPanel::top("my_top_bar").show(egui, |ui| {
         ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
             // One generation at a time: a click during it would only run it again.
@@ -528,6 +587,7 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
                         show_boundary_legend(ui);
                         show_volcano_legend(ui);
                     }
+                    View::Temperature => show_temperature_legend(ui),
                     View::Elevation => (),
                 }
             });
@@ -802,7 +862,7 @@ mod tests {
 
     #[test]
     fn the_map_switches_between_2d_and_3d_in_every_view() {
-        for view in View::ALL {
+        for view in View::offered(MapShape::Flat) {
             let state = State {
                 view,
                 ..State::default()
@@ -1076,6 +1136,180 @@ mod tests {
         assert!(tips.len() == 1 && tips[0].1.a() == 255, "{tips:?}");
         let calm = MapSettings { wind: 0., ..before };
         assert!(arrows(&compass(0., calm, on_planet)).is_empty());
+    }
+
+    #[test]
+    fn the_planet_offers_its_climate() {
+        const ROWS: [&str; 2] = ["Temperature:", "Tilt:"];
+        const FREEZING_LABEL: &str = "Freezing point";
+        let on_row = |shapes: &[Shape], label: &str, value: &str| {
+            let row = height(shapes, label).unwrap_or_else(|| panic!("no {label}"));
+            shapes.iter().any(|shape| match shape {
+                Shape::Text(text) if text.galley.text() == value => {
+                    (shape.visual_bounding_rect().center().y - row).abs() < 4.
+                }
+                _ => false,
+            })
+        };
+        let mut state = State::default();
+        assert_eq!(state.settings.temperature, 0.5);
+        assert_eq!(state.settings.tilt, 23.);
+        state.settings.temperature = 0.37;
+        state.settings.tilt = 64.;
+        let before = state.settings;
+
+        // A flat map has no climate: neither the rows nor the view.
+        let flat = shapes_of(State { ..state });
+        for label in ROWS.into_iter().chain(["Temperature", FREEZING_LABEL]) {
+            assert_eq!(height(&flat, label), None, "flat: {label}");
+        }
+
+        // A planet asked for: its settings at once, its view once it is on display.
+        let asked = click(state, "Planet");
+        let shapes = shapes_of(State { ..asked });
+        assert!(on_row(&shapes, "Temperature:", "37 %"), "no 37 %");
+        assert!(on_row(&shapes, "Tilt:", "64°"), "no 64°");
+        assert_eq!(height(&shapes, "Temperature"), None, "a flat map is shown");
+        let planet = State {
+            shown: MapShape::Planet,
+            ..asked
+        };
+        let shapes = shapes_of(State { ..planet });
+        assert!(on_row(&shapes, "View:", "Temperature"), "not a view");
+        assert_eq!(height(&shapes, FREEZING_LABEL), None, "another view");
+        let warm = click(planet, "Temperature");
+        assert_eq!(warm.view, View::Temperature);
+        assert!(!warm.regenerate, "the planet is generated again");
+
+        // Its legend: the gradient of the globe from left to right, whose freezing point is
+        // under its own color.
+        let shapes = shapes_of(State { ..warm });
+        let mark = center_of(&shapes, FREEZING_LABEL);
+        assert!((0.0..680.).contains(&mark.y), "out of the window: {mark:?}");
+        let bar: Vec<_> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                Shape::Rect(rect) if (4.0..40.).contains(&(mark.y - rect.rect.center().y)) => {
+                    Some((rect.rect, rect.fill))
+                }
+                _ => None,
+            })
+            .filter(|(rect, _)| rect.width() < 20.)
+            .collect();
+        assert!(bar.len() > 20, "{} colors are not a gradient", bar.len());
+        let (left, right) = (bar[0].0.left(), bar[bar.len() - 1].0.right());
+        assert!(right - left > 100., "from {left} to {right}");
+        for (rect, fill) in &bar {
+            let ratio = (rect.center().x - left) / (right - left);
+            let expected = swatch_color(view::temperature_color(ratio));
+            for (a, b) in fill.to_array().into_iter().zip(expected.to_array()) {
+                assert!(a.abs_diff(b) <= 2, "{fill:?}, not {expected:?} at {ratio}");
+            }
+        }
+        let ratio = (mark.x - left) / (right - left);
+        assert!((ratio - FREEZING).abs() < 0.02, "the mark is at {ratio}");
+        for end in ["Cold", "Hot"] {
+            assert!(height(&shapes, end).is_some(), "no {end}");
+        }
+
+        // The rows hide with a flat map asked for, and come back with their values.
+        let back = click(State { ..warm }, "Flat");
+        let shapes = shapes_of(State { ..back });
+        for label in ROWS {
+            assert_eq!(height(&shapes, label), None, "flat asked for: {label}");
+        }
+        assert_eq!(back.view, View::Temperature, "the planet is still shown");
+        let again = click(State { ..back }, "Planet");
+        assert_eq!(again.settings, warm.settings);
+        let shapes = shapes_of(again);
+        assert!(on_row(&shapes, "Temperature:", "37 %") && on_row(&shapes, "Tilt:", "64°"));
+
+        // Once a flat map is on display, the app shows its biomes.
+        let flat = click(
+            State {
+                shown: MapShape::Flat,
+                ..back
+            },
+            "Size:",
+        );
+        assert_eq!(flat.view, View::Biomes);
+        assert_eq!(flat.settings, before);
+        let shapes = shapes_of(flat);
+        assert_eq!(height(&shapes, "Temperature"), None);
+        assert_eq!(height(&shapes, FREEZING_LABEL), None);
+        assert!(height(&shapes, biome_label(Biome::Taiga)).is_some());
+        // The other views are kept.
+        let plates = click(
+            State {
+                view: View::Plates,
+                ..State::default()
+            },
+            "Size:",
+        );
+        assert_eq!(plates.view, View::Plates);
+    }
+
+    #[test]
+    fn the_planet_offers_its_climate_from_one_end_to_the_other() {
+        /// Drags the slider of the row holding a value by some points, to the end of it.
+        fn drag(mut state: State, value: &str, by: f32) -> State {
+            let context = Context::default();
+            let mut slider = None;
+            for step in 0..7 {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 680.))),
+                    ..RawInput::default()
+                };
+                if let (Some(start), 2..) = (slider, step) {
+                    let to = start + vec2(if step < 4 { 0. } else { by }, 0.);
+                    input.events.push(egui::Event::PointerMoved(to));
+                    if step == 3 || step == 6 {
+                        input.events.push(egui::Event::PointerButton {
+                            pos: to,
+                            button: egui::PointerButton::Primary,
+                            pressed: step == 3,
+                            modifiers: egui::Modifiers::default(),
+                        });
+                    }
+                }
+                let output = context.run(input, |egui| {
+                    show_window(egui, &mut state);
+                });
+                if step < 2 {
+                    // The rail is on the left of its value.
+                    slider = output.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(text) if text.galley.text() == value => {
+                            let text = s.shape.visual_bounding_rect();
+                            Some(text.left_center() - vec2(40., 0.))
+                        }
+                        _ => None,
+                    });
+                }
+            }
+            assert!(slider.is_some(), "no {value}");
+            state
+        }
+
+        let mut state = State {
+            shown: MapShape::Planet,
+            ..State::default()
+        };
+        state.settings.shape = MapShape::Planet;
+        state.settings.temperature = 0.37;
+        state.settings.tilt = 64.;
+        let before = state.settings;
+        for (by, temperature, tilt) in [(-900., 0., 0.), (900., 1., 90.)] {
+            let after = drag(State { ..state }, "37 %", by);
+            let expected = MapSettings {
+                temperature,
+                ..before
+            };
+            assert_eq!(after.settings, expected);
+            let after = drag(State { ..state }, "64°", by);
+            assert_eq!(after.settings, MapSettings { tilt, ..before });
+            // As for the other settings, the map waits for the button.
+            assert!(!after.regenerate, "the planet is generated again");
+        }
     }
 
     #[test]

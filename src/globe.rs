@@ -312,7 +312,7 @@ impl<'a> Globe<'a> {
                 ];
                 self.drape(&shapes.concat())
             }
-            View::Biomes | View::Elevation => self.rivers(cell_side),
+            View::Biomes | View::Elevation | View::Temperature => self.rivers(cell_side),
         }
     }
 

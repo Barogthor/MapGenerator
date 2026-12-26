@@ -4,6 +4,7 @@ pub use rand;
 pub use spade;
 pub mod biomes;
 pub mod boundaries;
+pub mod climate;
 pub mod color;
 pub mod delaunay;
 pub mod erosion;

@@ -160,7 +160,9 @@ pub fn view_layers(edges: &EdgeLines, map: &Map, view: View) -> Vec<VertexColor>
             volcano_marks(map.graph()),
         ]
         .concat(),
-        View::Biomes | View::Elevation => river_triangles(edges, map.cell_side()),
+        View::Biomes | View::Elevation | View::Temperature => {
+            river_triangles(edges, map.cell_side())
+        }
     }
 }
 
