@@ -410,16 +410,15 @@ pub(crate) mod tests {
             planets.into_iter().map(|p| p.join().unwrap()).collect()
         });
         let (mut edges, mut sides, mut held, mut arrows) = (0, 0, 0, 0);
+        let (mut facing, mut crossed) = (0, 0);
         for map in &planets {
             let name = name(map);
             let graph = map.graph();
             let mesh = MapMesh::new(map, View::Plates, true);
             let ground = Surface::new(&mesh.ground.unrolled());
 
-            // Everything lies on the ground and faces the sky, each shape in one colour:
-            // the strips first, the black lines over them, the arrows over everything.
+            // Everything lies on the ground and faces the sky, each shape in one colour.
             assert_eq!(mesh.layers.len() % 3, 0, "{name}");
-            let mut rank = 0;
             for triangle in mesh.layers.chunks(3) {
                 let points = [0, 1, 2].map(|i| position(&triangle[i]));
                 ground.assert_holds(&points, &format!("{name}: plate layer"));
@@ -431,25 +430,29 @@ pub(crate) mod tests {
                 );
                 let color = triangle[0].color;
                 assert!(triangle.iter().all(|vertex| vertex.color == color));
-                let next = match color {
-                    color if color == white => 2,
-                    color if color == black => 1,
-                    color if strip_colors.contains(&color) => 0,
-                    color => panic!("{name}: {color:?} is no colour of the plates"),
-                };
-                assert!(
-                    next >= rank,
-                    "{name}: {color:?} painted under what it covers"
-                );
-                rank = next;
             }
-            let of = |keep: &dyn Fn([f32; 3]) -> bool| -> Vec<VertexColor> {
-                let kept = mesh.layers.iter().filter(|vertex| keep(vertex.color));
-                levelled(&kept.copied().collect::<Vec<_>>())
-            };
-            let lines = of(&|color| color == black);
-            let strips = of(&|color| color != black && color != white);
-            let tips = of(&|color| color == white);
+            // The strips first, the black lines over them, the arrows over everything:
+            // told apart by their place, as the strip of a transform is as white as an
+            // arrow.
+            let is_black = |vertex: &VertexColor| vertex.color == black;
+            let first = mesh.layers.iter().position(is_black);
+            let first = first.unwrap_or_else(|| panic!("{name}: no line between the plates"));
+            let last = mesh.layers.iter().rposition(is_black).unwrap() + 1;
+            let (below, above) = (&mesh.layers[..first], &mesh.layers[last..]);
+            assert!(
+                mesh.layers[first..last].iter().all(is_black),
+                "{name}: lines"
+            );
+            for vertex in below {
+                let color = vertex.color;
+                assert!(
+                    strip_colors.contains(&color),
+                    "{name}: {color:?} under the lines is no kind of boundary"
+                );
+            }
+            assert!(above.iter().all(|v| v.color == white), "{name}: arrows");
+            let lines = levelled(&mesh.layers[first..last]);
+            let (strips, tips) = (levelled(below), levelled(above));
             let covered = |surface: &Surface, point: Vec3| surface.gap(level(point)).abs() < 0.02;
 
             // The straight edges between two plates, and both of their sides.
@@ -487,10 +490,20 @@ pub(crate) mod tests {
                     let region = &graph.regions[id];
                     let kind = region.boundary.expect("a cell by another plate").kind;
                     let inwards = across * across.dot(&(region.site - middle)).signum();
-                    let strip =
-                        &strip_of[BoundaryKind::ALL.iter().position(|&k| k == kind).unwrap()];
+                    let strip_for = |kind: BoundaryKind| {
+                        &strip_of[BoundaryKind::ALL.iter().position(|&k| k == kind).unwrap()]
+                    };
+                    let inside = middle + inwards * (STRIP / 4.);
                     sides += 1;
-                    held += usize::from(covered(strip, middle + inwards * (STRIP / 4.)));
+                    held += usize::from(covered(strip_for(kind), inside));
+                    // Never the kind of the cell of the other side.
+                    for other in edge.regions.into_iter().filter(|&other| other != id) {
+                        let other = graph.regions[other].boundary.expect("a boundary").kind;
+                        if other != kind {
+                            facing += 1;
+                            crossed += usize::from(covered(strip_for(other), inside));
+                        }
+                    }
                 }
             }
             // Nothing of them away from these edges: the corners of a line reach half its
@@ -579,6 +592,12 @@ pub(crate) mod tests {
         );
         // Small cells zigzag within the strip, which thins it here and there.
         assert!(share >= 0.9, "{held} sides of {sides} under their strip");
+        println!("{crossed} sides of {facing} under the strip of the other side");
+        assert!(facing > 2000, "{facing} sides facing another kind");
+        assert!(
+            crossed * 20 <= facing,
+            "{crossed} sides of {facing} under the other strip"
+        );
     }
 
     /// A planet in relief by noise, with many rivers.

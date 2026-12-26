@@ -492,10 +492,16 @@ pub(crate) mod tests {
                 graph.regions.iter().all(|r| r.in_map && r.plate < count),
                 "{settings:?}: a region has no plate"
             );
+            let mean = graph.regions.len() as f32 / count as f32;
             for plate in 0..count {
                 let (reached, total) = reached_and_total(graph, plate, |_| true);
-                assert!(total > 0, "{settings:?}: plate {plate} has no cell");
                 assert_eq!(reached, total, "{settings:?}: plate {plate} is split");
+                // As on a flat map: neither a crumb nor half a world.
+                let size = total as f32 / mean;
+                assert!(
+                    (0.25..=2.5).contains(&size),
+                    "{settings:?}: plate {plate} is {size} times the mean size"
+                );
             }
             // The continents fill their share of a planet without any frame to keep away from.
             let continental = graph.regions.iter().filter(|r| r.continental).count();
