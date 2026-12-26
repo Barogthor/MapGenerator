@@ -16,7 +16,7 @@ use crate::edges::EdgeLines;
 use crate::mesh::{
     edge_corners, outlined_edges, river_width, FanMesh, IndexedMesh, MapColors, MapMesh,
 };
-use crate::relief::{clip, height_above_sea, lit_from, LIGHT};
+use crate::relief::{clip, height_above_sea, lit_from, LIGHT, MAX_HEIGHT};
 use crate::view::{boundary_color, View};
 use crate::VertexColor;
 
@@ -122,6 +122,19 @@ fn light_at(place: Vec3) -> Vec3 {
     east * LIGHT[0] + north * LIGHT[1] + up * LIGHT[2]
 }
 
+/// Height of the land above the sea on a globe, as a `f32` in map units, from its
+/// `elevation: f32` and the `sea_level: f32` of the map. The plains are about as high as on a
+/// flat map and the summits much lower: they would break the outline of the planet.
+fn height_on_globe(elevation: f32, sea_level: f32) -> f32 {
+    /// Height of the highest elevation, in map units: `MAX_HEIGHT` on a flat map.
+    const SUMMIT: f32 = 1.7;
+    /// The lower, the sooner the heights level off towards `SUMMIT`.
+    const SOFTNESS: f32 = 0.75;
+
+    let above = height_above_sea(elevation, sea_level) / MAX_HEIGHT;
+    SUMMIT * above * (1. + SOFTNESS) / (above + SOFTNESS)
+}
+
 /// A planet in relief: the land raised away from its center, a single height per site and
 /// per corner, from which those of the points between two corners follow.
 struct Globe<'a> {
@@ -144,7 +157,7 @@ impl<'a> Globe<'a> {
     fn new(edges: EdgeLines<'a>, sea_level: f32) -> Self {
         let graph = edges.graph();
         let raised = |place: Vec3, elevation: f32| {
-            place * (1. + height_above_sea(elevation, sea_level) / place.norm())
+            place * (1. + height_on_globe(elevation, sea_level) / place.norm())
         };
         let sites = graph.regions.iter().map(|region| match region.water {
             true => region.site,
@@ -995,6 +1008,52 @@ pub(crate) mod tests {
         assert!((normal - Vec3::z()).norm() < 1e-6, "{normal:?}");
     }
 
+    /// Height of the land drawn on a globe, from its share of the way between the sea and
+    /// the highest elevation.
+    fn softened(above: f32) -> f32 {
+        let above = above.clamp(0., 1.);
+        1.7 * 1.75 * above / (above + 0.75)
+    }
+
+    #[test]
+    fn the_summits_are_softened_on_the_globe() {
+        let maps = std::thread::scope(|scope| {
+            let maps = [1, 2, 3].map(|seed| scope.spawn(move || plate_planet(seed, 128)));
+            maps.map(|map| map.join().unwrap())
+        });
+        // Height of each land if it followed its elevation, as on a flat map, then as drawn.
+        let mut heights = vec![];
+        for map in &maps {
+            let sea_level = map.settings().sea_level;
+            let mesh = MapMesh::new(map, View::Biomes, true);
+            for (region, site) in map.graph().regions.iter().zip(&mesh.sites) {
+                if !region.water {
+                    let above = (region.elevation - sea_level) / (1. - sea_level);
+                    heights.push((
+                        MAX_HEIGHT * above.clamp(0., 1.),
+                        position(site).norm() - PLANET_RADIUS,
+                    ));
+                }
+            }
+        }
+        heights.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (highest, drawn) = heights[heights.len() - 1];
+        let (plain, drawn_plain) = heights[heights.len() / 2];
+        println!("plain {plain} drawn {drawn_plain}, highest {highest} drawn {drawn}");
+        assert!(highest > 2.5, "no high mountain: {highest}");
+        assert!(drawn < 1.75, "a summit still stands at {drawn}");
+        assert!(
+            drawn / drawn_plain < 8.,
+            "{drawn} over plains at {drawn_plain}"
+        );
+        // The plains stay about as high, and what is higher is still drawn higher.
+        for &(height, drawn) in heights.iter().filter(|(height, _)| *height < 0.5) {
+            assert!((drawn - height).abs() < 0.08, "{height} drawn at {drawn}");
+        }
+        let order = heights.windows(2).all(|pair| pair[1].1 >= pair[0].1 - 1e-4);
+        assert!(order, "a higher land is drawn lower");
+    }
+
     #[test]
     fn the_globe_is_closed_and_faces_outwards() {
         let mut raised = 0;
@@ -1019,7 +1078,7 @@ pub(crate) mod tests {
                 }
                 if !region.water {
                     let above = (region.elevation - sea_level) / (1. - sea_level);
-                    let expected = PLANET_RADIUS + MAX_HEIGHT * above.clamp(0., 1.);
+                    let expected = PLANET_RADIUS + softened(above);
                     let radius = site.norm();
                     assert!(
                         (radius - expected).abs() < 1e-3,
@@ -1037,7 +1096,7 @@ pub(crate) mod tests {
                 let above = (corner.elevation - sea_level) / (1. - sea_level);
                 let expected = match touches.any(|region| region.water) {
                     true => PLANET_RADIUS,
-                    false => PLANET_RADIUS + MAX_HEIGHT * above.clamp(0., 1.),
+                    false => PLANET_RADIUS + softened(above),
                 };
                 let radius = line[0].norm();
                 assert!(
@@ -1302,7 +1361,7 @@ pub(crate) mod tests {
 
         // A plateau all around the planet keeps its color, both poles included.
         let plateau = ground_of(&|_| 0.8);
-        let height = PLANET_RADIUS + 0.6 * MAX_HEIGHT;
+        let height = PLANET_RADIUS + softened(0.6);
         for vertex in &plateau {
             let radius = position(vertex).norm();
             assert!((radius - height).abs() < 1e-3, "plateau at {radius}");
@@ -1341,13 +1400,16 @@ pub(crate) mod tests {
             );
             let east = Vec3::z().cross(&spot).normalize();
             let north = spot.cross(&east);
+            // Elevation drawn at a height, the inverse of `softened`: the slopes are even ones
+            // on the globe, of 0.3 per map unit.
+            let drawn_at = |height: f32| 0.5 + 0.375 * height / (1.7 * 1.75 - height);
             // A slope around the spot, going down towards `towards`: turned to it.
             let slope = |towards: Vec3| {
                 let vertices = ground_of(&|place: Vec3| {
                     let offset = (place.normalize() - spot) * PLANET_RADIUS;
                     match offset.norm() < 4. {
-                        true => (0.75 - 0.05 * offset.dot(&towards)).clamp(0.55, 0.95),
-                        false => 0.75,
+                        true => drawn_at((0.85 - 0.3 * offset.dot(&towards)).clamp(0., 1.7)),
+                        false => drawn_at(0.85),
                     }
                 });
                 brightness(&vertices, spot)
