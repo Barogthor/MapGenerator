@@ -32,6 +32,27 @@ pub enum Biome {
 }
 
 impl Biome {
+    /// Every biome: the water, then the land from low to high, and what the volcanoes leave.
+    pub const ALL: [Self; 17] = [
+        Self::Ocean,
+        Self::Lake,
+        Self::Beach,
+        Self::SubtropicalDesert,
+        Self::TropicalSeasonalForest,
+        Self::TropicalRainForest,
+        Self::Grassland,
+        Self::TemperateDesert,
+        Self::TemperateDeciduousForest,
+        Self::TemperateRainForest,
+        Self::Shrubland,
+        Self::Taiga,
+        Self::Tundra,
+        Self::Snow,
+        Self::Bare,
+        Self::Scorched,
+        Self::Lava,
+    ];
+
     /// Returns the `RGB` color of the biome. That of the ocean is its
     /// lightest shade, at the sea level.
     pub fn color(self) -> RGB {
@@ -453,13 +474,13 @@ mod tests {
         .collect()
     }
 
-    /// Mean of the `salt_moistures` of five maps, by distance rounded to a map unit.
+    /// Mean of the `salt_moistures` of six maps, by distance rounded to a map unit.
     fn moisture_by_distance(size: u32, step: usize) -> [f32; 16] {
         let mut sums = [(0., 0); 16];
         // One thread per map: the largest ones are slow to generate.
         std::thread::scope(|scope| {
-            let maps =
-                [1, 2, 3, 4, 5].map(|seed| scope.spawn(move || salt_moistures(size, seed, step)));
+            let maps = [1, 2, 3, 4, 5, 6]
+                .map(|seed| scope.spawn(move || salt_moistures(size, seed, step)));
             for (distance, moisture) in maps.into_iter().flat_map(|map| map.join().unwrap()) {
                 if let Some((sum, count)) = sums.get_mut(distance.round() as usize) {
                     *sum += moisture;

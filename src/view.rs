@@ -83,6 +83,29 @@ pub fn boundary_color(kind: BoundaryKind) -> [f32; 3] {
     }
 }
 
+/// Name of a `Biome`, in a few words: the `&str` of the legend.
+pub fn biome_label(biome: Biome) -> &'static str {
+    match biome {
+        Biome::Ocean => "Ocean",
+        Biome::Lake => "Lake, river",
+        Biome::Beach => "Beach",
+        Biome::Snow => "Snow",
+        Biome::Tundra => "Tundra",
+        Biome::Bare => "Bare rock",
+        Biome::Scorched => "Scorched rock",
+        Biome::Taiga => "Taiga",
+        Biome::Shrubland => "Shrubland",
+        Biome::TemperateDesert => "Temperate desert",
+        Biome::TemperateRainForest => "Temperate forest",
+        Biome::TemperateDeciduousForest => "Deciduous forest",
+        Biome::Grassland => "Grassland",
+        Biome::TropicalRainForest => "Tropical forest",
+        Biome::TropicalSeasonalForest => "Seasonal forest",
+        Biome::SubtropicalDesert => "Subtropical desert",
+        Biome::Lava => "Lava",
+    }
+}
+
 /// What a `BoundaryKind` stands for, in a few words: the `&str` of the legend.
 pub fn boundary_label(kind: BoundaryKind) -> &'static str {
     match kind {
