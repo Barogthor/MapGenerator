@@ -428,7 +428,7 @@ mod tests {
     use crate::boundaries::{assign_boundaries, tests::two_plates};
     use crate::graph::Region;
     use crate::map::{MapSettings, ReliefSource, TESTED_SIZES};
-    use crate::plates::tests::{check_all, generate, small};
+    use crate::plates::tests::{check_all, generate, planet, small};
     use crate::plates::Plate;
 
     fn tectonic(seed: u64) -> MapSettings {
@@ -617,6 +617,146 @@ mod tests {
                 assert!((mean - reference).abs() < 0.06, "{sizes:?}");
             }
         }
+    }
+
+    /// A planet cut in two along the meridian where x is null: a continent on the side of
+    /// the negative x, going over the ocean of the other side at a speed of 1.
+    fn planet_coast(seed: u64, size: u32) -> MapGraph {
+        let mut graph = generate(MapSettings {
+            size,
+            ..planet(seed)
+        });
+        for region in &mut graph.regions {
+            region.plate = usize::from(region.site.x > 0.);
+            region.continental = region.plate == 0;
+        }
+        for id in 0..graph.regions.len() {
+            let region = &graph.regions[id];
+            let mut around = region.neighbors.iter().map(|&j| &graph.regions[j]);
+            let kind = [Cordillera, Trench][region.plate];
+            graph.regions[id].boundary =
+                around
+                    .any(|other| other.plate != region.plate)
+                    .then_some(PlateBoundary {
+                        kind,
+                        intensity: 1.,
+                    });
+        }
+        graph
+    }
+
+    #[test]
+    fn ranges_and_trenches_follow_the_boundaries_of_a_planet() {
+        let on_planet = |settings: MapSettings| MapSettings {
+            shape: crate::map::MapShape::Planet,
+            ..settings
+        };
+        // The noise is read in space: the relief of the north is not that of the south
+        // seen in a mirror, as it is when the height of a place is left out.
+        let mut quiet = generate(planet(1));
+        for region in &mut quiet.regions {
+            region.plate = 0;
+            region.continental = true;
+            region.boundary = None;
+        }
+        assign_tectonic_elevation(&mut quiet, &on_planet(one_epoch(1)));
+        let north = quiet.regions.iter().filter(|r| r.site.z > 4.);
+        let pairs: Vec<_> = north
+            .map(|region| {
+                let mirror = vec3(region.site.x, region.site.y, -region.site.z);
+                let distance = |r: &&Region| (r.site - mirror).norm_squared();
+                let south = quiet.regions.iter();
+                let south = south.min_by(|a, b| distance(a).total_cmp(&distance(b)));
+                (region.elevation, south.unwrap().elevation)
+            })
+            .collect();
+        let count = pairs.len() as f32;
+        assert!(count > 1000., "{count} cells in the north");
+        let means = pairs.iter().fold((0., 0.), |m, p| (m.0 + p.0, m.1 + p.1));
+        let means = (means.0 / count, means.1 / count);
+        let moment = |of: fn((f32, f32)) -> f32| {
+            let centered = pairs.iter().map(|p| of((p.0 - means.0, p.1 - means.1)));
+            centered.sum::<f32>() / count
+        };
+        let (north, south) = (moment(|p| p.0 * p.0), moment(|p| p.1 * p.1));
+        assert!(north.sqrt() > 0.005, "the plains are flat: {north}");
+        let likeness = moment(|p| p.0 * p.1) / (north * south).sqrt();
+        assert!(likeness < 0.5, "the south mirrors the north: {likeness}");
+
+        // A range along the coast and a trench before it, as far from it at both sizes.
+        let slices = [-14.0..-8., -4.0..-1., 0.5..2.0, 6.0..12.];
+        let sizes = [64, 128].map(|size| {
+            // The noises even out over a few seeds.
+            let mut means = [0.; 4];
+            for seed in 1..=4 {
+                let mut graph = planet_coast(seed, size);
+                assign_tectonic_elevation(&mut graph, &on_planet(one_epoch(seed)));
+                for (mean, range) in means.iter_mut().zip(slices.clone()) {
+                    let cells = graph.regions.iter().filter(|r| range.contains(&r.site.x));
+                    let elevations: Vec<_> = cells.map(|r| r.elevation).collect();
+                    assert!(elevations.len() > 100, "{} cells", elevations.len());
+                    *mean += elevations.iter().sum::<f32>() / elevations.len() as f32 / 4.;
+                }
+            }
+            println!("size {size}: plain, range, trench, floor {means:?}");
+            let [plain, range, trench, floor] = means;
+            assert!(range > plain + 0.15, "size {size}: {means:?}");
+            assert!((0.5..0.6).contains(&plain), "size {size}: {means:?}");
+            assert!(trench < floor - 0.05, "size {size}: {means:?}");
+            assert!(floor < 0.3, "size {size}: {means:?}");
+            means
+        });
+        for (mean, reference) in sizes[1].iter().zip(sizes[0]) {
+            assert!((mean - reference).abs() < 0.06, "{sizes:?}");
+        }
+
+        // On the planets as they are generated: the same relief along the same boundaries
+        // as on the flat maps, between the bounds of the elevations.
+        const INSIDE: f32 = 6.;
+        const GAP: f32 = 0.05;
+        let cases: Vec<_> = (1..=20).map(|seed| on_planet(tectonic(seed))).collect();
+        let maps = check_all(&cases, |settings, graph| {
+            let seed = settings.seed;
+            for corner in &graph.corners {
+                let elevation = corner.elevation;
+                assert!((0. ..=1.).contains(&elevation), "seed {seed}: {elevation}");
+            }
+            let mut cells = vec![];
+            for region in &graph.regions {
+                let elevation = region.elevation;
+                assert!((0. ..=1.).contains(&elevation), "seed {seed}: {elevation}");
+                if let Some((kind, distance)) = nearest_boundary(graph, region) {
+                    cells.push((region.continental, kind, distance, elevation));
+                }
+            }
+            cells
+        });
+        let cells: Vec<_> = maps.into_iter().flatten().collect();
+        let inside = |land| {
+            let cells = cells.iter().filter(|c| c.0 == land && c.2 > INSIDE);
+            mean(cells.map(|c| c.3))
+        };
+        let (continent, sea_floor) = (inside(true), inside(false));
+        assert!(
+            continent > 0.5 && sea_floor < 0.5 - 2. * GAP,
+            "{continent}, {sea_floor}"
+        );
+        let along = |kind: BoundaryKind, reach: f32| {
+            let land = matches!(kind, Collision | Cordillera | Rift);
+            let near = cells
+                .iter()
+                .filter(|c| c.0 == land && c.1 == kind && c.2 <= reach);
+            mean(near.map(|c| c.3))
+        };
+        let (collision, cordillera) = (along(Collision, 2.), along(Cordillera, 3.));
+        let trench = along(Trench, 0.);
+        println!(
+            "continent {continent}, collision {collision}, cordillera {cordillera}, \
+             sea floor {sea_floor}, trench {trench}"
+        );
+        assert!(collision > continent + GAP, "{collision}, {continent}");
+        assert!(cordillera > continent + GAP, "{cordillera}, {continent}");
+        assert!(trench < sea_floor - GAP, "{trench}, {sea_floor}");
     }
 
     /// Elevation of the middle of a vertical boundary between two continents, where the

@@ -330,8 +330,10 @@ pub(crate) mod tests {
     use std::sync::LazyLock;
 
     use math::biomes::FRESH_WATER_COLOR;
+    use math::boundaries::BoundaryKind;
+    use math::color::PresetColors;
     use math::glm::{Vec2, Vec3};
-    use math::map::{new_map, Map, MapSettings, MapShape};
+    use math::map::{new_map, Map, MapSettings, MapShape, ReliefSource};
     use math::sphere::PLANET_RADIUS;
     use math::Boundary;
 
@@ -339,8 +341,245 @@ pub(crate) mod tests {
     use crate::edges::EdgeLines;
     use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
-    use crate::view::View;
+    use crate::view::{boundary_color, View};
     use crate::VertexColor;
+
+    /// A planet as the app generates it: raised by its plates, then worn by the water.
+    fn plate_planet(seed: u64, size: u32) -> Map {
+        let settings = MapSettings {
+            seed,
+            size,
+            shape: MapShape::Planet,
+            relief: ReliefSource::Tectonic,
+            erosion: 1.,
+            volcano_share: 0.5,
+            hotspot_count: 3,
+            wind: 0.7,
+            ..MapSettings::default()
+        };
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        new_map(boundary, settings)
+    }
+
+    /// A point of the planet, brought back on its sphere along its radius.
+    fn level(point: Vec3) -> Vec3 {
+        point.normalize() * PLANET_RADIUS
+    }
+
+    /// Triangles brought back on the sphere of the planet: what they cover, seen from above.
+    fn levelled(vertices: &[VertexColor]) -> Vec<VertexColor> {
+        let level = |v: &VertexColor| {
+            let point = level(position(v));
+            VertexColor::new(point.x, point.y, point.z, v.color)
+        };
+        vertices.iter().map(level).collect()
+    }
+
+    /// Distance from a point to the straight line between two others.
+    fn away(point: Vec3, [from, to]: [Vec3; 2]) -> f32 {
+        let along = to - from;
+        let share = (point - from).dot(&along) / along.norm_squared().max(f32::MIN_POSITIVE);
+        (point - from - along * share.clamp(0., 1.)).norm()
+    }
+
+    #[test]
+    fn the_plates_show_on_the_globe() {
+        /// Width of the black line between two plates and of the strips along it, length
+        /// of the fastest arrow and half the width of its base for each unit of length:
+        /// those of a flat map.
+        const LINE: f32 = 0.3;
+        const STRIP: f32 = 0.6;
+        const ARROW: f32 = 6.;
+        const HALF_BASE: f32 = 0.15;
+        let (black, white): ([f32; 3], [f32; 3]) =
+            (PresetColors::BLACK.into(), PresetColors::WHITE.into());
+        let strip_colors = BoundaryKind::ALL.map(boundary_color);
+
+        // Whatever raises a planet, it has plates to show.
+        let noise = MapMesh::new(&PLANETS[0], View::Plates, true);
+        assert!(
+            !noise.layers.is_empty(),
+            "nothing of the plates of a planet"
+        );
+
+        let planets = (1..=20).map(|seed| (seed, 64)).chain([(1, 128)]);
+        let planets: Vec<Map> = std::thread::scope(|scope| {
+            let planets: Vec<_> = planets
+                .map(|(seed, size)| scope.spawn(move || plate_planet(seed, size)))
+                .collect();
+            planets.into_iter().map(|p| p.join().unwrap()).collect()
+        });
+        let (mut edges, mut sides, mut held, mut arrows) = (0, 0, 0, 0);
+        for map in &planets {
+            let name = name(map);
+            let graph = map.graph();
+            let mesh = MapMesh::new(map, View::Plates, true);
+            let ground = Surface::new(&mesh.ground.unrolled());
+
+            // Everything lies on the ground and faces the sky, each shape in one colour:
+            // the strips first, the black lines over them, the arrows over everything.
+            assert_eq!(mesh.layers.len() % 3, 0, "{name}");
+            let mut rank = 0;
+            for triangle in mesh.layers.chunks(3) {
+                let points = [0, 1, 2].map(|i| position(&triangle[i]));
+                ground.assert_holds(&points, &format!("{name}: plate layer"));
+                let [a, b, c] = points;
+                let outwards = (b - a).cross(&(c - a)).dot(&(a + b + c).normalize()) / 2.;
+                assert!(
+                    outwards > -1e-5,
+                    "{name}: seen from inside the planet, {outwards} at {a:?}"
+                );
+                let color = triangle[0].color;
+                assert!(triangle.iter().all(|vertex| vertex.color == color));
+                let next = match color {
+                    color if color == white => 2,
+                    color if color == black => 1,
+                    color if strip_colors.contains(&color) => 0,
+                    color => panic!("{name}: {color:?} is no colour of the plates"),
+                };
+                assert!(
+                    next >= rank,
+                    "{name}: {color:?} painted under what it covers"
+                );
+                rank = next;
+            }
+            let of = |keep: &dyn Fn([f32; 3]) -> bool| -> Vec<VertexColor> {
+                let kept = mesh.layers.iter().filter(|vertex| keep(vertex.color));
+                levelled(&kept.copied().collect::<Vec<_>>())
+            };
+            let lines = of(&|color| color == black);
+            let strips = of(&|color| color != black && color != white);
+            let tips = of(&|color| color == white);
+            let covered = |surface: &Surface, point: Vec3| surface.gap(level(point)).abs() < 0.02;
+
+            // The straight edges between two plates, and both of their sides.
+            let ends_of = |corners: [usize; 2]| corners.map(|id| graph.corners[id].pos);
+            let chords: Vec<[Vec3; 2]> = graph.plate_edges().map(|e| ends_of(e.corners)).collect();
+            assert!(chords.len() > 300, "{name}: {} edges", chords.len());
+            let line = Surface::new(&lines);
+            let strip_of = strip_colors.map(|color| {
+                let same: Vec<_> = strips
+                    .iter()
+                    .filter(|v| v.color == color)
+                    .copied()
+                    .collect();
+                Surface::new(&same)
+            });
+            for edge in graph.plate_edges() {
+                let [from, to] = ends_of(edge.corners);
+                let middle = (from + to) / 2.;
+                let along = (to - from).normalize();
+                let across = along.cross(&middle.normalize());
+                // The black line: all along the straight edge, at its whole width, which
+                // a line following the irregular edge of the cells would leave.
+                for share in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                    let point = from + (to - from) * share;
+                    for side in [-0.4, 0., 0.4] {
+                        assert!(
+                            covered(&line, point + across * (side * LINE)),
+                            "{name}: no line at {point:?}, {side} of its width aside"
+                        );
+                    }
+                }
+                edges += 1;
+                // The strips: on each side, the kind of the boundary of its cell.
+                for id in edge.regions {
+                    let region = &graph.regions[id];
+                    let kind = region.boundary.expect("a cell by another plate").kind;
+                    let inwards = across * across.dot(&(region.site - middle)).signum();
+                    let strip =
+                        &strip_of[BoundaryKind::ALL.iter().position(|&k| k == kind).unwrap()];
+                    sides += 1;
+                    held += usize::from(covered(strip, middle + inwards * (STRIP / 4.)));
+                }
+            }
+            // Nothing of them away from these edges: the corners of a line reach half its
+            // width past both ends, and a strip is as deep as wide.
+            let far = |vertices: &[VertexColor]| {
+                let far = vertices.iter().map(|vertex| {
+                    let point = position(vertex);
+                    let nearest = chords.iter().map(|&chord| away(point, chord));
+                    nearest.fold(f32::MAX, f32::min)
+                });
+                far.fold(0., f32::max)
+            };
+            let (line_reach, strip_reach) = (far(&lines), far(&strips));
+            assert!(
+                line_reach < LINE / 2. * 2f32.sqrt() + 0.02,
+                "{name}: a line {line_reach} away from the edges"
+            );
+            assert!(
+                strip_reach < STRIP + 0.03,
+                "{name}: a strip {strip_reach} away from the edges"
+            );
+
+            // The arrows: one per plate, from its centre, the way it goes there, which
+            // touches the planet: the flat arrow of the plane touching the planet at the
+            // centre, seen from the centre of the planet.
+            assert_eq!(graph.plates.len(), 12, "{name}");
+            let arrow = Surface::new(&tips);
+            for plate in &graph.plates {
+                let (center, velocity) = (plate.center, plate.velocity);
+                let up = center.normalize();
+                let speed = velocity.norm();
+                assert!(speed > 0.1, "{name}: a still plate");
+                assert!(
+                    velocity.dot(&up).abs() < 1e-3,
+                    "{name}: an arrow in the sky"
+                );
+                for share in [0.05, 0.5, 0.9] {
+                    let point = center + velocity * (ARROW * share);
+                    assert!(
+                        covered(&arrow, point),
+                        "{name}: no arrow {share} of the way from {center:?}"
+                    );
+                }
+                arrows += 1;
+            }
+            for vertex in &tips {
+                let point = position(vertex);
+                let on_an_arrow = graph.plates.iter().any(|plate| {
+                    let (center, velocity) = (plate.center, plate.velocity);
+                    let (up, speed) = (center.normalize(), velocity.norm());
+                    let ahead = velocity / speed;
+                    // Where the plane touching the planet at the centre is seen there.
+                    let seen = point * (PLANET_RADIUS / point.dot(&up).max(1.));
+                    let (along, aside) = ((seen - center).dot(&ahead), up.cross(&ahead));
+                    let length = ARROW * speed;
+                    let width = HALF_BASE * (length - along);
+                    (-0.03..=length + 0.03).contains(&along)
+                        && (seen - center).dot(&aside).abs() <= width + 0.03
+                });
+                assert!(
+                    on_an_arrow,
+                    "{name}: white away from any arrow at {point:?}"
+                );
+            }
+
+            // Another view of the same globe: its colours alone bring the same plates.
+            let colors = MapColors::new(map, View::Plates, true);
+            let raw = |vertices: &[VertexColor]| -> Vec<_> {
+                vertices.iter().map(|v| (v.position, v.color)).collect()
+            };
+            assert!(raw(&colors.layers) == raw(&mesh.layers), "{name}: colours");
+            assert_eq!(colors.ground.len(), mesh.ground.vertices.len(), "{name}");
+            // The other views keep their rivers, and nothing of the plates.
+            let rivers = MapMesh::new(map, View::Biomes, true).layers;
+            let water: [f32; 3] = FRESH_WATER_COLOR.into();
+            assert!(!rivers.is_empty(), "{name}: no river");
+            assert!(rivers.iter().all(|vertex| vertex.color == water), "{name}");
+        }
+        let share = held as f32 / sides as f32;
+        println!(
+            "{edges} edges, {arrows} arrows, {held} sides of {sides} under their strip: {share:.4}"
+        );
+        assert!(
+            edges > 8000 && arrows == 21 * 12,
+            "{edges} edges, {arrows} arrows"
+        );
+        // Small cells zigzag within the strip, which thins it here and there.
+        assert!(share >= 0.9, "{held} sides of {sides} under their strip");
+    }
 
     /// A planet in relief by noise, with many rivers.
     pub(crate) fn planet(seed: u64, size: u32) -> Map {

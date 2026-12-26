@@ -332,7 +332,7 @@ fn rounded_distance(pos: Vec3) -> f32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::map::{new_map, TESTED_SIZES};
+    use crate::map::{new_map, MapShape, ReliefSource, TESTED_SIZES};
     use crate::Boundary;
     use nalgebra_glm::Vec2;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -351,6 +351,28 @@ pub(crate) mod tests {
             seed,
             size: 64,
             ..MapSettings::default()
+        }
+    }
+
+    /// Default settings of a planet at size 64.
+    pub(crate) fn planet(seed: u64) -> MapSettings {
+        MapSettings {
+            shape: MapShape::Planet,
+            ..small(seed)
+        }
+    }
+
+    /// Settings a planet is generated from when the app starts, at a given size: see
+    /// `State::default` in the main crate.
+    pub(crate) fn app_planet(seed: u64, size: u32) -> MapSettings {
+        MapSettings {
+            size,
+            relief: ReliefSource::Tectonic,
+            erosion: 1.,
+            volcano_share: 0.5,
+            hotspot_count: 3,
+            wind: 0.7,
+            ..planet(seed)
         }
     }
 
@@ -445,6 +467,66 @@ pub(crate) mod tests {
                 assert_eq!(reached, total, "{settings:?}: plate {plate}, with ghosts");
             }
         });
+    }
+
+    #[test]
+    fn plates_cover_the_planet() {
+        let mut cases = vec![];
+        for seed in 1..=20 {
+            for plate_count in [4, 12, 24] {
+                cases.push(MapSettings {
+                    plate_count,
+                    ..planet(seed)
+                });
+            }
+        }
+        cases.extend((1..=3).map(|seed| MapSettings {
+            size: 128,
+            plate_count: 24,
+            ..planet(seed)
+        }));
+        check_all(&cases, |settings, graph| {
+            let count = settings.plate_count;
+            assert_eq!(graph.plates.len(), count, "{settings:?}");
+            assert!(
+                graph.regions.iter().all(|r| r.in_map && r.plate < count),
+                "{settings:?}: a region has no plate"
+            );
+            for plate in 0..count {
+                let (reached, total) = reached_and_total(graph, plate, |_| true);
+                assert!(total > 0, "{settings:?}: plate {plate} has no cell");
+                assert_eq!(reached, total, "{settings:?}: plate {plate} is split");
+            }
+            // The continents fill their share of a planet without any frame to keep away from.
+            let continental = graph.regions.iter().filter(|r| r.continental).count();
+            let share = continental as f32 / graph.regions.len() as f32;
+            assert!(
+                (share - settings.continent_share).abs() <= 0.01,
+                "{settings:?}: {share} of continent"
+            );
+        });
+
+        // As the app generates them: from 20 to 45 % of land out of the water.
+        for size in [64, 128] {
+            let cases: Vec<_> = (1..=20).map(|seed| app_planet(seed, size)).collect();
+            let lands = check_all(&cases, |_, graph| {
+                let land = graph.regions.iter().filter(|r| !r.water).count();
+                land as f32 / graph.regions.len() as f32
+            });
+            let (low, high) = lands
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(low, high), &land| {
+                    (low.min(land), high.max(land))
+                });
+            let mean = lands.iter().sum::<f32>() / lands.len() as f32;
+            println!("size {size}: land from {low:.3} to {high:.3}, {mean:.3} on average");
+            for (seed, land) in (1..).zip(lands) {
+                assert!(
+                    (0.2..=0.45).contains(&land),
+                    "seed {seed}, size {size}: {land} of land"
+                );
+            }
+        }
     }
 
     #[test]

@@ -1044,12 +1044,12 @@ mod tests {
         let rivers = [&planet, &flat].map(|shapes| height(shapes, "Rivers:").expect("no Rivers:"));
         assert!(rivers[0] < rivers[1], "{rivers:?}");
 
-        // The plates do not cover a planet yet: only the noise raises it.
+        // The plates raise a planet too: their settings stay, those of a flat map do not.
         let mut tectonic = on_display(&state, MapShape::Planet);
         tectonic.settings.relief = ReliefSource::Tectonic;
         let shapes = shapes_of(State { ..tectonic });
         for label in ["Relief:", "Tectonic", "Iterations:", "Erosion:"] {
-            assert_eq!(height(&shapes, label), None, "planet: {label}");
+            assert!(height(&shapes, label).is_some(), "planet: no {label}");
         }
         for label in FLAT_ONLY {
             assert_eq!(height(&shapes, label), None, "planet with plates: {label}");
@@ -1092,6 +1092,70 @@ mod tests {
         assert!(tips.len() == 1 && tips[0].1.a() == 255, "{tips:?}");
         let calm = MapSettings { wind: 0., ..before };
         assert!(arrows(&compass(0., calm, on_planet)).is_empty());
+    }
+
+    #[test]
+    fn the_plates_show_on_the_globe_from_the_settings() {
+        /// Rows of the plates on a planet, in their order.
+        const ROWS: [&str; 4] = ["Relief:", "Iterations:", "Epochs:", "Erosion:"];
+        // The planet of the app: raised by its plates as soon as it is asked for.
+        let mut state = State {
+            view: View::Plates,
+            ..State::default()
+        };
+        assert_eq!(state.settings.relief, ReliefSource::Tectonic);
+        state.settings.shape = MapShape::Planet;
+        state.settings.erosion = 1.7;
+        assert_eq!(state.next_settings(), state.settings);
+        state.shown = MapShape::Planet;
+
+        let planet = shapes_of(State { ..state });
+        let rows = ROWS.map(|label| {
+            height(&planet, label).unwrap_or_else(|| panic!("planet with plates: no {label}"))
+        });
+        let size = height(&planet, "Size:").expect("no Size:");
+        let sea = height(&planet, "Sea level:").expect("no Sea level:");
+        assert!(size < rows[0] && rows[3] < sea, "{size}, {rows:?}, {sea}");
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
+        for choice in ["Tectonic", "Noise"] {
+            let row = height(&planet, choice).unwrap_or_else(|| panic!("no {choice}"));
+            assert!((row - rows[0]).abs() < 4., "{choice} is not a relief");
+        }
+        let erosion = height(&planet, "170 %").expect("the erosion is not told");
+        assert!((erosion - rows[3]).abs() < 4., "170 % is on another row");
+        // Neither volcano nor hotspot on a planet yet, nor anything of a flat map.
+        let flat_only = ["Volcanoes:", "Hotspots:", "Distance:", "Reshaping:"];
+        for label in flat_only.into_iter().chain(["Wind:", "Display:"]) {
+            assert_eq!(height(&planet, label), None, "planet with plates: {label}");
+        }
+        // The legend of the boundaries tells what the globe shows.
+        for kind in BoundaryKind::ALL {
+            let label = boundary_label(kind);
+            assert!(height(&planet, label).is_some(), "no legend for {kind:?}");
+        }
+
+        // The noise still raises a planet, without the settings of the plates.
+        let noise = click(State { ..state }, "Noise");
+        assert_eq!(noise.settings.relief, ReliefSource::Noise);
+        assert_eq!(noise.next_settings().relief, ReliefSource::Noise);
+        assert!(!noise.regenerate, "the planet is generated again");
+        let shapes = shapes_of(State { ..noise });
+        assert!(height(&shapes, "Relief:").is_some(), "noise: no Relief:");
+        for label in ROWS[1..].iter().copied().chain(flat_only) {
+            assert_eq!(height(&shapes, label), None, "planet from noise: {label}");
+        }
+        let back = click(noise, "Tectonic");
+        assert_eq!(back.settings, state.settings);
+
+        // A flat map keeps its volcanoes.
+        let flat = click(State { ..state }, "Flat");
+        let shapes = shapes_of(State {
+            shown: MapShape::Flat,
+            ..flat
+        });
+        for label in ROWS.into_iter().chain(["Volcanoes:", "Hotspots:"]) {
+            assert!(height(&shapes, label).is_some(), "flat: no {label}");
+        }
     }
 
     #[test]

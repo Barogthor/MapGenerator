@@ -179,7 +179,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::graph::Region;
     use crate::map::{MapSettings, TESTED_SIZES};
-    use crate::plates::tests::{check_all, generate, small};
+    use crate::plates::past_plates;
+    use crate::plates::tests::{check_all, generate, planet, small};
+    use crate::sphere::PLANET_RADIUS;
 
     /// Splits the cells of a real map between two plates, by the line through the
     /// origin that `across: Vec3`, a unit vector, crosses from plate 0 to plate 1.
@@ -446,6 +448,132 @@ pub(crate) mod tests {
             let count = cells.filter(|&&k| k == kind).count();
             assert!(count > 100, "{count} cells of {kind:?}");
         }
+        assert!(pairs > 10_000, "{pairs} pairs");
+        assert!(share >= 0.85, "{share} of the neighbors agree");
+    }
+
+    #[test]
+    fn plates_turn_around_the_planet() {
+        let cases: Vec<_> = (1..=20).map(planet).collect();
+        // Sides of the edges between two plates whose kind tells how both plates move
+        // there, out of all of them: getting closer, moving apart, sliding.
+        let sides = check_all(&cases, |settings, graph| {
+            let seed = settings.seed;
+            assert_eq!(graph.plates.len(), 12, "seed {seed}");
+            // The movements of today and those of the past: rotations around the planet.
+            let past = past_plates(&graph.plates, seed, 4);
+            for plates in past.iter().chain([&graph.plates]) {
+                for plate in plates {
+                    let case = format!("seed {seed}: {plate:?}");
+                    let center = plate.center;
+                    assert!((center.norm() - PLANET_RADIUS).abs() < 1e-3, "{case}");
+                    let speed = plate.velocity_at(center).norm();
+                    assert!((0.1..=1.0001).contains(&speed), "{case}: speed {speed}");
+                    let gap = (plate.velocity_at(center) - plate.velocity).norm();
+                    assert!(gap < 1e-4, "{case}: {gap} off its velocity");
+                    let places: Vec<_> = graph.regions.iter().map(|r| r.site).collect();
+                    let mut fastest = 0f32;
+                    for (i, &place) in places.iter().enumerate() {
+                        let velocity = plate.velocity_at(place);
+                        let rising = velocity.dot(&place.normalize());
+                        assert!(
+                            rising.abs() < 1e-4,
+                            "{case}: leaves the planet by {rising} at {place:?}"
+                        );
+                        fastest = fastest.max(velocity.norm());
+                        // A plate is rigid: no two of its points get closer.
+                        let other = places[(31 * i + 7) % places.len()];
+                        let closing = (plate.velocity_at(other) - velocity).dot(&(other - place));
+                        assert!(closing.abs() < 2e-3, "{case}: bends by {closing}");
+                    }
+                    // Turning on itself never outruns its drift by far.
+                    assert!(fastest >= speed && fastest < 1.5, "{case}: {fastest}");
+                }
+            }
+
+            let mut sides = [[0usize; 2]; 3];
+            for edge in graph.plate_edges() {
+                let [first, second] = edge.regions.map(|id| &graph.regions[id]);
+                let [from, to] = edge.corners.map(|id| graph.corners[id].pos);
+                let middle = (from + to) / 2.;
+                let up = middle.normalize();
+                let across = second.site - first.site;
+                let across = (across - up * across.dot(&up)).normalize();
+                let [a, b] = [first, second].map(|r| graph.plates[r.plate].velocity_at(middle));
+                let closing = (a - b).dot(&across);
+                let slide = ((a - b) - across * closing).norm();
+                for region in [first, second] {
+                    let kind = region.boundary.expect("a cell by another plate").kind;
+                    let (class, follows) = match kind {
+                        Collision | Cordillera | Arc | Trench => (0, closing > 0.),
+                        Ridge | Rift => (1, closing < 0.),
+                        Transform => (2, closing.abs() < slide),
+                    };
+                    sides[class][0] += usize::from(follows);
+                    sides[class][1] += 1;
+                }
+            }
+            sides
+        });
+        // The zigzag of the cells and the other plates around blur a few of them.
+        let names = ["getting closer", "moving apart", "sliding"];
+        for (class, (name, least)) in names.into_iter().zip([0.75, 0.75, 0.6]).enumerate() {
+            let [follow, all] = [0, 1].map(|i| sides.iter().map(|s| s[class][i]).sum::<usize>());
+            let share = follow as f32 / all as f32;
+            println!("{name}: {follow} sides of {all}, {share:.3}");
+            assert!(all > 2000, "{all} sides {name}");
+            assert!(share >= least, "{name}: {share} of {all} sides");
+        }
+    }
+
+    #[test]
+    fn every_kind_of_boundary_appears_on_planets() {
+        let cases: Vec<_> = (1..=20).map(planet).collect();
+        let checks = check_all(&cases, |settings, graph| {
+            let seed = settings.seed;
+            // Neighbors of the same plate: pairs, and those of the same kind.
+            let (mut pairs, mut same) = (0, 0);
+            let mut kinds = vec![];
+            for (region, PlateBoundary { kind, intensity }) in boundary_cells(graph) {
+                let case = format!("seed {seed}: {kind:?} at {:?}", region.site);
+                assert!(intensity.is_finite() && intensity >= 0., "{case}");
+                if kind != Transform {
+                    let continental = matches!(kind, Collision | Cordillera | Rift);
+                    assert_eq!(region.continental, continental, "{case}");
+                }
+                let other_side: Vec<_> = across(graph, region).collect();
+                let faces = |kinds: &[BoundaryKind]| {
+                    let mut facing = other_side.iter().filter_map(|r| r.boundary);
+                    facing.any(|boundary| kinds.contains(&boundary.kind))
+                };
+                match kind {
+                    Arc | Cordillera => assert!(faces(&[Trench]), "{case}: no trench"),
+                    Collision => assert!(faces(&[Collision]), "{case}: alone"),
+                    Trench => assert!(faces(&[Arc, Cordillera, Collision, Trench]), "{case}"),
+                    Ridge | Rift => assert!(faces(&[Ridge, Rift]), "{case}: alone"),
+                    Transform => {}
+                }
+                for &j in &region.neighbors {
+                    let neighbor = &graph.regions[j];
+                    if neighbor.plate == region.plate {
+                        if let Some(boundary) = neighbor.boundary {
+                            pairs += 1;
+                            same += usize::from(boundary.kind == kind);
+                        }
+                    }
+                }
+                kinds.push(kind);
+            }
+            (pairs, same, kinds)
+        });
+        for kind in BoundaryKind::ALL {
+            let cells = checks.iter().flat_map(|check| &check.2);
+            let count = cells.filter(|&&k| k == kind).count();
+            println!("{kind:?}: {count} cells");
+            assert!(count > 100, "{count} cells of {kind:?}");
+        }
+        let (pairs, same) = checks.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let share = same as f32 / pairs as f32;
         assert!(pairs > 10_000, "{pairs} pairs");
         assert!(share >= 0.85, "{share} of the neighbors agree");
     }

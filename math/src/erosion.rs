@@ -207,7 +207,7 @@ mod tests {
     use super::*;
     use crate::boundaries::BoundaryKind::{self, *};
     use crate::graph::Region;
-    use crate::map::{ReliefSource, TESTED_SIZES};
+    use crate::map::{MapShape, ReliefSource, TESTED_SIZES};
     use crate::plates::tests::{check_all, generate, small};
     use crate::water::assign_water;
 
@@ -265,6 +265,78 @@ mod tests {
         let banks: Vec<_> = rivers.into_iter().flat_map(|r| r.3).collect();
         let bank = mean(&banks);
         assert!(bank > 0.01, "banks {bank} over the rivers");
+    }
+
+    #[test]
+    fn the_waters_flow_on_an_eroded_planet() {
+        let cases: Vec<_> = (1..=20)
+            .map(|seed| MapSettings {
+                shape: MapShape::Planet,
+                ..eroded(seed, 1.)
+            })
+            .collect();
+        let flags = |g: &MapGraph| {
+            let flags = g.regions.iter().map(|r| (r.water, r.ocean, r.coast));
+            flags.collect::<Vec<_>>()
+        };
+        let planets = check_all(&cases, |settings, graph| {
+            let seed = settings.seed;
+            let sea = settings.sea_level;
+            // The same planet, had nothing worn it.
+            let before = generate(MapSettings {
+                erosion: 0.,
+                ..*settings
+            });
+            assert!(flags(graph) == flags(&before), "seed {seed}: seas moved");
+            assert!(
+                graph.regions.iter().any(|r| r.ocean),
+                "seed {seed}: no ocean"
+            );
+            assert!(
+                graph.regions.iter().any(|r| r.coast),
+                "seed {seed}: no coast"
+            );
+            let mut carved = 0;
+            for (old, new) in before.corners.iter().zip(&graph.corners) {
+                let case = format!("seed {seed}, {:?}", new.pos);
+                if old.elevation < sea {
+                    assert_eq!(new.elevation, old.elevation, "{case}: the bottom moved");
+                } else {
+                    assert!((sea..=1.).contains(&new.elevation), "{case}");
+                    carved += usize::from(new.elevation < old.elevation);
+                }
+            }
+            let (mut climbs, mut stretches, mut arrived) = (0, 0, 0);
+            for (c, corner) in graph.corners.iter().enumerate() {
+                if corner.river_flow == 0 {
+                    continue;
+                }
+                match corner.downhill {
+                    Some(next) => {
+                        stretches += 1;
+                        climbs += usize::from(graph.corners[next].elevation > corner.elevation);
+                    }
+                    None => {
+                        assert!(graph.touches(c, |r| r.ocean), "seed {seed}: a lost river");
+                        arrived += corner.river_flow as usize;
+                    }
+                }
+            }
+            assert_eq!(arrived, settings.river_count, "seed {seed}");
+            (climbs, stretches, carved)
+        });
+        let [climbs, stretches, carved] =
+            [0, 1, 2].map(|i| planets.iter().map(|p| [p.0, p.1, p.2][i]).sum::<usize>());
+        let share = climbs as f32 / stretches as f32;
+        println!("{climbs} stretches of {stretches} climb: {share:.4}; {carved} corners carved");
+        let worst = planets.iter().map(|p| p.0 as f32 / p.1.max(1) as f32);
+        println!("at worst on a planet: {:.4}", worst.fold(0., f32::max));
+        assert!(stretches > 1000, "{stretches} stretches only");
+        assert!(
+            climbs * 100 <= 12 * stretches,
+            "{climbs} stretches of {stretches} climb"
+        );
+        assert!(carved > 10_000, "{carved} corners carved only");
     }
 
     #[test]

@@ -341,10 +341,11 @@ mod tests {
         asked.regenerate = true;
         assert_eq!(asked.settings.relief, ReliefSource::Tectonic);
         let job = Job::next(&mut asked, &flat, (View::Biomes, false)).unwrap();
-        // The plates do not cover a planet yet: the worker is given the noise.
+        // The plates cover a planet: the worker is given the relief of the interface.
         let settings = job.settings.expect("no generation");
         assert_eq!(settings.shape, MapShape::Planet);
-        assert_eq!(settings.relief, ReliefSource::Noise);
+        assert_eq!(settings.relief, ReliefSource::Tectonic);
+        assert_eq!(settings, asked.settings);
         assert_eq!(
             asked.settings.relief,
             ReliefSource::Tectonic,

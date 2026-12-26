@@ -204,13 +204,27 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "the plates do not cover a planet yet")]
-    fn the_plates_are_refused_on_a_planet() {
-        generate(MapSettings {
+    fn the_plates_raise_a_planet_without_any_volcano() {
+        let tectonic = MapSettings {
             relief: crate::map::ReliefSource::Tectonic,
+            erosion: 1.,
             ..settings(1, 64)
+        };
+        let raised = generate(tectonic);
+        assert_eq!(raised.plates.len(), 12);
+        let noise = planet(1, 64);
+        let differ = raised.corners.iter().zip(&noise.corners);
+        let differ = differ.filter(|(a, b)| a.elevation != b.elevation).count();
+        assert!(differ > 7_900, "{differ} corners raised by the plates");
+        assert_complete(&raised, "plates");
+        // Volcanoes and hotspots wait for their own story: their settings leave no trace.
+        let volcanic = generate(MapSettings {
+            volcano_share: 1.,
+            hotspot_count: 3,
+            ..tectonic
         });
+        assert!(volcanic.volcanoes.is_empty(), "{:?}", volcanic.volcanoes);
+        assert!(volcanic == raised, "the volcanoes changed the planet");
     }
 
     #[test]
