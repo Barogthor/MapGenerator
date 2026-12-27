@@ -1498,6 +1498,90 @@ mod tests {
         assert!(thawed > 10_000 && warmed > 10_000, "{thawed}, {warmed}");
     }
 
+    /// The planets of the app under a sunlight and a tilt, with their settings.
+    fn planets_in_the_sun(sunlight: f32, tilt: f32) -> Vec<(MapSettings, MapGraph)> {
+        let planets = PLANETS.iter().map(|(settings, graph)| {
+            let settings = MapSettings {
+                sunlight,
+                tilt,
+                ..*settings
+            };
+            (settings, under(graph, settings))
+        });
+        planets.collect()
+    }
+
+    #[test]
+    fn more_sunlight_never_cools_a_cell() {
+        let (mut thawed, mut warmed) = (0, 0);
+        for tilt in [0., 23., 55., 90.] {
+            let mut colder = planets_in_the_sun(0.5, tilt);
+            for step in 6..=15 {
+                let warmer = planets_in_the_sun(step as f32 / 10., tilt);
+                for ((settings, cold), (_, warm)) in colder.iter().zip(&warmer) {
+                    let case = format!("seed {}, {tilt}°, step {step}", settings.seed);
+                    for (cold, warm) in cold.regions.iter().zip(&warm.regions) {
+                        assert!(warm.temperature > cold.temperature, "{case}: {cold:?}");
+                        if warm.biome == Ice {
+                            assert_eq!(cold.biome, Ice, "{case}: {cold:?}");
+                        }
+                        if warm.water {
+                            thawed += usize::from(warm.biome != cold.biome);
+                            continue;
+                        }
+                        let zones = [cold, warm].map(|r| design_row(r.temperature));
+                        assert!(zones[1] >= zones[0], "{case}: {cold:?}, {warm:?}");
+                        warmed += usize::from(zones[1] > zones[0]);
+                        // The biomes tell these zones, but those of the volcanoes.
+                        for (region, zone) in [(cold, zones[0]), (warm, zones[1])] {
+                            if let Some((coldest, warmest)) = possible_rows(region) {
+                                let told = (coldest..=warmest).contains(&zone);
+                                assert!(told, "{case}: {region:?}");
+                            }
+                        }
+                    }
+                }
+                colder = warmer;
+            }
+        }
+        println!("AC-21: {thawed} thaws, {warmed} lands in a warmer zone");
+        assert!(thawed > 10_000 && warmed > 10_000, "{thawed}, {warmed}");
+    }
+
+    #[test]
+    fn the_sunlight_moves_the_ice() {
+        /// Latitudes of the ocean of a planet, the frozen one then the open one.
+        fn ocean(graph: &MapGraph) -> [Vec<f32>; 2] {
+            let ocean = graph.regions.iter().filter(|r| r.ocean);
+            let (ice, open): (Vec<_>, Vec<_>) = ocean.partition(|r| r.biome == Ice);
+            [ice, open].map(|cells| cells.into_iter().map(latitude).collect())
+        }
+        for (sunlight, all_frozen) in [(0.5, true), (1.5, false)] {
+            for (settings, graph) in planets_in_the_sun(sunlight, 23.) {
+                let [ice, open] = ocean(&graph).map(|cells| cells.len());
+                let case = format!("seed {}, {sunlight}: {ice}, {open}", settings.seed);
+                assert!(ice + open > 1000, "{case}");
+                assert_eq!(if all_frozen { open } else { ice }, 0, "{case}");
+            }
+        }
+        // In between, the ice comes down from the poles to about the same latitude everywhere.
+        for (sunlight, edge) in [(0.8, 48. ..=54.), (1., 62. ..=68.)] {
+            let (mut lowest_ice, mut highest_open) = (90_f32, 0_f32);
+            for (settings, graph) in planets_in_the_sun(sunlight, 23.) {
+                let [ice, open] = ocean(&graph);
+                let ice = ice.into_iter().fold(90., f32::min);
+                let open = open.into_iter().fold(0., f32::max);
+                let case = format!("seed {}, {sunlight}: {ice}, {open}", settings.seed);
+                assert!(edge.contains(&ice) && edge.contains(&open), "{case}");
+                lowest_ice = lowest_ice.min(ice);
+                highest_open = highest_open.max(open);
+            }
+            println!(
+                "AC-23: at {sunlight}, ice from {lowest_ice:.1}°, water to {highest_open:.1}°"
+            );
+        }
+    }
+
     /// Settings of the app for a planet, with a share of the wind.
     fn windy_planet(seed: u64, wind: f32) -> MapSettings {
         MapSettings {

@@ -501,6 +501,23 @@ mod tests {
     }
 
     #[test]
+    fn the_planet_offers_its_sunlight_to_the_next_generation() {
+        let mut asked = state(View::Temperature, false);
+        asked.settings = MapSettings {
+            shape: MapShape::Planet,
+            sunlight: 0.5,
+            ..MapSettings::default()
+        };
+        asked.regenerate = true;
+        let job = Job::next(&mut asked, &map(), (View::Biomes, false)).unwrap();
+        let built = run(&mut Worker::default(), job);
+        assert_eq!(built.map.settings().sunlight, 0.5);
+        // Its equator is frozen, unlike that of any planet in full sunlight.
+        let mut regions = built.map.graph().regions.iter();
+        assert!(regions.all(|r| r.temperature < math::climate::FREEZING));
+    }
+
+    #[test]
     fn the_interface_asks_for_one_job_at_a_time() {
         let map = map();
         let drawn = (View::Biomes, false);

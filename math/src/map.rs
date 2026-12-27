@@ -6,7 +6,7 @@ use crate::spade::{InsertionError, Triangulation};
 use crate::{
     biomes::{assign_biomes, assign_moisture, Biome},
     boundaries::assign_boundaries,
-    climate::{assign_temperature, TEMPERATURES, TILTS},
+    climate::{assign_temperature, SUNLIGHTS, TEMPERATURES, TILTS},
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
     erosion::{cut_volcanic_peaks, erode, EROSIONS},
@@ -121,6 +121,10 @@ pub struct MapSettings {
     /// Angle between the axis of the planet and the perpendicular to its orbit, in `TILTS`:
     /// degrees. It only changes the climate, neither the cells nor the light of the globe.
     pub tilt: f32,
+    /// Share of the light of the Sun the planet gets from its star, in `SUNLIGHTS`: the higher,
+    /// the warmer every cell, and the wider the gap between the equator and the poles. Only
+    /// used on a planet.
+    pub sunlight: f32,
 }
 
 impl MapSettings {
@@ -152,6 +156,7 @@ impl Default for MapSettings {
             wind_angle: 0.,
             temperature: 0.5,
             tilt: 23.,
+            sunlight: 1.,
         }
     }
 }
@@ -226,7 +231,9 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         "the wind is out of range"
     );
     debug_assert!(
-        TEMPERATURES.contains(&settings.temperature) && TILTS.contains(&settings.tilt),
+        TEMPERATURES.contains(&settings.temperature)
+            && TILTS.contains(&settings.tilt)
+            && SUNLIGHTS.contains(&settings.sunlight),
         "the climate is out of range"
     );
     let mut graph = match settings.shape {

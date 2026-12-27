@@ -1,5 +1,6 @@
 //! Climate of a planet: the temperature of its cells, from their latitude, their height
-//! above the sea, the tilt of the axis and the global temperature. Its axis is that of z.
+//! above the sea, the sunlight, the tilt of the axis and the global temperature. Its axis is
+//! that of z.
 
 use std::ops::RangeInclusive;
 
@@ -12,18 +13,25 @@ pub const TEMPERATURES: RangeInclusive<f32> = 0.0..=1.0;
 /// Tilts of the axis offered to the user, in degrees, see `MapSettings::tilt`.
 pub const TILTS: RangeInclusive<f32> = 0.0..=90.0;
 
+/// Shares of the light of the Sun offered to the user, see `MapSettings::sunlight`.
+pub const SUNLIGHTS: RangeInclusive<f32> = 0.5..=1.5;
+
+/// Temperatures of the cells of a planet, at any height and with any setting of its climate:
+/// from 0 to 1 in full sunlight, and a little beyond with less or more of it.
+pub const TEMPERATURE_SCALE: RangeInclusive<f32> = -0.1..=1.2;
+
 /// Temperature under which the water freezes, on the scale of `Region::temperature`: at sea
 /// level with the default settings, that of a latitude of about 65°.
 pub const FREEZING: f32 = 0.64;
 
-// Even the most extreme climates stay between 0 and 1 without being cut, for an elevation up
-// to 1 and any sea level: warming the planet or climbing always changes the temperature. The
-// clamp of `temperature` is only a guard, which these climates never reach.
+// Even the most extreme climates stay on `TEMPERATURE_SCALE` without being cut, for an
+// elevation up to 1 and any sea level: warming the planet or climbing always changes the
+// temperature.
 
 /// Temperature without any sun nor global temperature, at sea level.
 const COLDEST: f32 = 0.32;
 
-/// Temperature brought by the mean insolation of the planet.
+/// Temperature brought by the mean insolation of the planet, in full sunlight.
 const SUN: f32 = 0.28;
 
 /// Temperature between both ends of the global temperature.
@@ -50,12 +58,12 @@ pub(crate) fn sin_latitude(region: &Region) -> f32 {
     region.site.z / region.site.norm()
 }
 
-/// Temperature of a place, as a `f32` in `[0, 1]`, from the sine of its latitude and its
+/// Temperature of a place, as a `f32` in `TEMPERATURE_SCALE`, from the sine of its latitude and its
 /// `height: f32` above the sea, in units of elevation.
 fn temperature(sin_latitude: f32, height: f32, settings: &MapSettings) -> f32 {
-    let sun = SUN * insolation(sin_latitude, settings.tilt);
+    let sun = SUN * settings.sunlight * insolation(sin_latitude, settings.tilt);
     let sea_level = COLDEST + sun + GLOBAL * settings.temperature;
-    (sea_level - LAPSE * height).clamp(0., 1.)
+    sea_level - LAPSE * height
 }
 
 /// Sets the temperature of every region of the `MapGraph` of a planet whose elevation and
@@ -260,6 +268,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn full_sunlight_changes_no_temperature() {
+        // The temperature before the sunlight was a setting, whose clamp cut no climate.
+        let former = |sin_latitude: f32, height: f32, settings: &MapSettings| {
+            let sun = SUN * insolation(sin_latitude, settings.tilt);
+            let sea_level = COLDEST + sun + GLOBAL * settings.temperature;
+            let uncut = sea_level - LAPSE * height;
+            assert_eq!(uncut.to_bits(), uncut.clamp(0., 1.).to_bits(), "{uncut}");
+            uncut
+        };
+        let (mut lowest, mut highest) = (f32::MAX, f32::MIN);
+        for tilt in 0..=90 {
+            for global in 0..=20 {
+                let settings = MapSettings {
+                    tilt: tilt as f32,
+                    temperature: global as f32 / 20.,
+                    ..settings(1)
+                };
+                for (latitude, height) in (0..=20).flat_map(|i| (0..=20).map(move |j| (i, j))) {
+                    let (sin_latitude, height) = (latitude as f32 / 20., height as f32 / 20.);
+                    let expected = former(sin_latitude, height, &settings);
+                    let actual = temperature(sin_latitude, height, &settings);
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "{settings:?}");
+                    (lowest, highest) = (lowest.min(actual), highest.max(actual));
+                }
+            }
+        }
+        println!("AC-20: climates from {lowest:.4} to {highest:.4}");
+        for (settings, graph) in PLANETS.iter() {
+            for region in &graph.regions {
+                assert!((0. ..=1.).contains(&region.elevation), "{region:?}");
+                let expected = former(sin_latitude(region), height(region), settings);
+                assert_eq!(region.temperature.to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
     fn the_generation_reads_both_settings_of_the_climate() {
         let (first, graph) = &PLANETS[0];
         let other = MapSettings {
@@ -270,6 +315,42 @@ pub(crate) mod tests {
         let generated = generate(other);
         assert!(generated == under(graph, other), "more than the climate");
         assert!(generated != *graph, "the settings change nothing");
+    }
+
+    #[test]
+    fn the_generation_reads_the_sunlight() {
+        assert_eq!(MapSettings::default().sunlight, 1.);
+        assert_eq!(SUNLIGHTS, 0.5..=1.5);
+        let (first, graph) = &PLANETS[0];
+        let other = MapSettings {
+            sunlight: 0.8,
+            ..*first
+        };
+        let generated = generate(other);
+        assert!(generated == under(graph, other), "more than the climate");
+        assert!(generated != *graph, "the sunlight changes nothing");
+
+        // A flat map has no star.
+        let flat = |sunlight| {
+            generate(MapSettings {
+                shape: MapShape::Flat,
+                sunlight,
+                ..settings(1)
+            })
+        };
+        let map = flat(1.);
+        for sunlight in [0.5, 1.5] {
+            assert!(map == flat(sunlight), "{sunlight} changed a flat map");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the climate is out of range")]
+    fn the_generation_refuses_a_sunlight_out_of_range() {
+        generate(MapSettings {
+            sunlight: 1.6,
+            ..settings(1)
+        });
     }
 
     #[test]
@@ -432,5 +513,88 @@ pub(crate) mod tests {
             margin_min = margin_min.min(FREEZING - warmest);
         }
         println!("AC-6: margins {margin_max:.3} at the highest, {margin_min:.3} at the lowest");
+    }
+
+    #[test]
+    fn the_sunlight_widens_the_gap_between_the_equator_and_the_poles() {
+        let (mut widest, mut errors) = (vec![], vec![]);
+        for (settings, graph) in PLANETS.iter() {
+            let seed = settings.seed;
+            assert_eq!(settings.tilt, 23.);
+            let gap = |sunlight, temperature| {
+                let settings = MapSettings {
+                    sunlight,
+                    temperature,
+                    ..*settings
+                };
+                -poles_minus_equator(&under(graph, settings))
+            };
+            let full = gap(1., 0.5);
+            assert!((0.17..0.2).contains(&full), "seed {seed}: {full}");
+            for step in 5..=15 {
+                let sunlight = step as f32 / 10.;
+                let actual = gap(sunlight, 0.5);
+                let error = (actual - sunlight * full).abs();
+                assert!(error < 0.005, "seed {seed}, {sunlight}: {actual}, {full}");
+                errors.push(error);
+            }
+            widest.push([gap(0.5, 0.5), full, gap(1.5, 0.5)]);
+            // The global temperature warms the poles as much as the equator.
+            for temperature in [0., 0.25, 0.75, 1.] {
+                let actual = gap(1., temperature);
+                assert!(
+                    (actual - full).abs() < 1e-4,
+                    "seed {seed}: {actual}, {full}"
+                );
+            }
+        }
+        println!("AC-22: gaps of seed 1 at 50, 100, 150 %: {:.4?}", widest[0]);
+        println!("AC-22: farthest from the share: {:.5}", warmest(errors));
+    }
+
+    #[test]
+    fn no_climate_is_cut() {
+        let (mut lowest, mut highest) = (f32::MAX, f32::MIN);
+        for sunlight in [0.5, 1., 1.5] {
+            for (global, tilt) in [0., 0.5, 1.]
+                .map(|t| [0., 23., 90.].map(|a| (t, a)))
+                .concat()
+            {
+                let extreme = MapSettings {
+                    sunlight,
+                    temperature: global,
+                    tilt,
+                    ..settings(1)
+                };
+                for sin_latitude in (0..=20).map(|i| i as f32 / 20.) {
+                    let heights = (0..=100).map(|i| i as f32 / 100.);
+                    let heights = heights.map(|height| temperature(sin_latitude, height, &extreme));
+                    let heights: Vec<_> = heights.collect();
+                    let case = format!("{sunlight}, {global}, {tilt}°, {sin_latitude}");
+                    assert!(heights.is_sorted_by(|a, b| a > b), "{case}: {heights:?}");
+                    let (summit, sea) = (heights[100], heights[0]);
+                    for end in [summit, sea] {
+                        assert!(TEMPERATURE_SCALE.contains(&end), "{case}: {end}");
+                    }
+                    (lowest, highest) = (lowest.min(summit), highest.max(sea));
+                }
+            }
+        }
+        println!("AC-24: climates from {lowest:.4} to {highest:.4}");
+        // Worked out by hand, on the poles then on the equator of an axis without any tilt.
+        assert!((lowest + 0.0475).abs() < 1e-5, "{lowest}");
+        assert!((highest - 1.151_25).abs() < 1e-5, "{highest}");
+
+        // The cells of a planet are not cut either.
+        for (settings, graph) in PLANETS.iter() {
+            let settings = MapSettings {
+                sunlight: 1.5,
+                temperature: 1.,
+                ..*settings
+            };
+            let hottest = under(graph, settings);
+            let hottest = warmest(hottest.regions.iter().map(|r| r.temperature));
+            assert!(hottest > 1.05, "seed {}: {hottest}", settings.seed);
+        }
     }
 }

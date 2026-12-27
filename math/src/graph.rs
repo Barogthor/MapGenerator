@@ -48,8 +48,8 @@ pub struct Region {
     pub ocean: bool,
     /// `true` for land next to the ocean.
     pub coast: bool,
-    /// From the coldest (0) to the warmest (1), see `climate::FREEZING`. Always 0 on a
-    /// flat map, which has no climate.
+    /// From the coldest to the warmest, in `climate::TEMPERATURE_SCALE`, see
+    /// `climate::FREEZING`. Always 0 on a flat map, which has no climate.
     pub temperature: f32,
     /// Mean moisture of the corners.
     pub moisture: f32,

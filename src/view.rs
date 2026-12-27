@@ -4,7 +4,7 @@ use std::f32::consts::TAU;
 
 use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
-use math::climate::FREEZING;
+use math::climate::{FREEZING, TEMPERATURE_SCALE};
 use math::graph::Region;
 use math::map::{MapSettings, MapShape};
 
@@ -79,10 +79,11 @@ fn elevation_color(region: &Region, sea_level: f32) -> [f32; 3] {
     }
 }
 
-/// Color of a `temperature: f32` from 0 to 1, as a `[f32; 3]`: from violet to blue under the
-/// freezing point, white on it, then from yellow to red.
+/// Color of a `temperature: f32` in `TEMPERATURE_SCALE`, as a `[f32; 3]`: from violet to blue
+/// under the freezing point, white on it, then from yellow to red, and to magenta over 1.
 pub fn temperature_color(temperature: f32) -> [f32; 3] {
-    const STOPS: [(f32, [f32; 3]); 7] = [
+    const STOPS: [(f32, [f32; 3]); 9] = [
+        (*TEMPERATURE_SCALE.start(), [0.06, 0., 0.16]),
         (0., [0.16, 0.06, 0.36]),
         (0.35, [0.1, 0.25, 0.75]),
         (0.55, [0.35, 0.65, 0.95]),
@@ -90,6 +91,7 @@ pub fn temperature_color(temperature: f32) -> [f32; 3] {
         (0.72, [1., 0.85, 0.4]),
         (0.82, [0.9, 0.4, 0.1]),
         (1., [0.45, 0., 0.05]),
+        (*TEMPERATURE_SCALE.end(), [0.7, 0., 0.4]),
     ];
     let next = STOPS.partition_point(|&(stop, _)| stop < temperature);
     let next = next.clamp(1, STOPS.len() - 1);
@@ -334,6 +336,39 @@ mod tests {
             View::Temperature.color(&region, &MapSettings::default()),
             temperature_color(0.7)
         );
+    }
+
+    #[test]
+    fn the_temperature_view_covers_every_climate() {
+        let (coldest, hottest) = (*TEMPERATURE_SCALE.start(), *TEMPERATURE_SCALE.end());
+        assert_eq!((coldest, hottest), (-0.1, 1.2));
+        // The same gradient as from 0 to 1, over the whole scale: no color comes back.
+        let steps = ((hottest - coldest) * 100.).round() as usize;
+        let at = |step: usize| temperature_color(coldest + step as f32 / 100.);
+        let colors: Vec<_> = (0..=steps).map(at).collect();
+        for (i, color) in colors.iter().enumerate() {
+            assert!(color.iter().all(|c| (0.0..=1.0).contains(c)), "{color:?}");
+            if let Some(next) = colors.get(i + 1) {
+                let gap = distance(*color, *next);
+                assert!(gap > 0.01 && gap < 0.1, "{gap} at step {i}");
+            }
+            for (j, other) in colors.iter().enumerate().skip(i + 10) {
+                assert!(distance(*color, *other) > 0.1, "step {i} looks like {j}");
+            }
+        }
+        // The colors of the climates of a planet in full sunlight have not moved.
+        for (temperature, color) in [
+            (0., [0.16, 0.06, 0.36]),
+            (0.35, [0.1, 0.25, 0.75]),
+            (0.55, [0.35, 0.65, 0.95]),
+            (FREEZING, [0.95, 0.97, 0.97]),
+            (0.72, [1., 0.85, 0.4]),
+            (0.82, [0.9, 0.4, 0.1]),
+            (1., [0.45, 0., 0.05]),
+        ] {
+            let gap = distance(temperature_color(temperature), color);
+            assert!(gap < 1e-5, "{gap} at {temperature}");
+        }
     }
 
     #[test]
