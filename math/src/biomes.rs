@@ -393,6 +393,24 @@ mod tests {
     const LAKE: usize = 2;
     const GHOST: usize = 3;
 
+    /// Results of a check on each case, all run at once: the planets are long to generate.
+    fn each<T: Send, R: Send>(
+        cases: impl IntoIterator<Item = T>,
+        check: impl Fn(T) -> R + Sync,
+    ) -> Vec<R> {
+        std::thread::scope(|scope| {
+            let check = &check;
+            let threads = cases
+                .into_iter()
+                .map(|case| scope.spawn(move || check(case)));
+            let threads: Vec<_> = threads.collect();
+            let results = threads.into_iter().map(|thread| thread.join());
+            // The failure of a case is that of the test, with its message.
+            let results = results.map(|r| r.unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            results.collect()
+        })
+    }
+
     fn graph(settings: MapSettings) -> MapGraph {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
         new_map(boundary, settings).graph().clone()
@@ -1183,8 +1201,8 @@ mod tests {
     #[test]
     fn the_frozen_mountains_are_snowy_and_the_dry_plains_and_plateaus_of_tundra() {
         for (size, seeds) in [(64, 1..=20), (128, 1..=8), (192, 1..=2)] {
-            let (mut mountains, mut snowy, mut high_plains, mut plains) = (0, 0, 0, 0);
-            for seed in seeds {
+            let counts = each(seeds, |seed| {
+                let (mut mountains, mut snowy, mut high_plains, mut plains) = (0, 0, 0, 0);
                 let settings = MapSettings {
                     size,
                     ..windy_planet(seed, 0.7)
@@ -1205,7 +1223,12 @@ mod tests {
                     }
                     snowy += usize::from(region.biome == Snow);
                 }
-            }
+                [mountains, snowy, high_plains, plains]
+            });
+            let [mountains, snowy, high_plains, plains] =
+                counts.iter().fold([0; 4], |sum, count| {
+                    std::array::from_fn(|i| sum[i] + count[i])
+                });
             println!("Size {size}: {mountains} dry frozen cells of mountain, {snowy} of snow, {plains} of tundra, {high_plains} of them high");
             assert!(mountains > 50 && plains > 200, "{mountains}, {plains}");
             assert!(high_plains > 20, "{high_plains}");
@@ -1608,8 +1631,7 @@ mod tests {
 
     #[test]
     fn frozen_water_gives_no_rain() {
-        let mut lakes = 0;
-        for seed in SEEDS {
+        let lakes = each(SEEDS, |seed| {
             let frozen = |wind| {
                 graph(MapSettings {
                     temperature: 0.,
@@ -1645,14 +1667,72 @@ mod tests {
                 let below = land.iter().filter(|&&m| m < mild.corners[c].moisture);
                 assert!(below.count() >= drier, "seed {seed}: a dry shore");
             }
-            lakes += usize::from(!shores.is_empty());
-        }
+            usize::from(!shores.is_empty())
+        });
+        let lakes: usize = lakes.iter().sum();
         assert!(lakes > 5, "only {lakes} planets with a lake");
     }
 
     #[test]
+    fn frozen_water_gives_no_rain_along_the_rivers_either() {
+        // Frozen by the cold of a tilted planet, then by a weak sun alone.
+        let cold = |seed| MapSettings {
+            temperature: 0.,
+            tilt: 55.,
+            ..windy_planet(seed, 1.)
+        };
+        let dim = |seed| MapSettings {
+            sunlight: 0.5,
+            ..windy_planet(seed, 1.)
+        };
+        let cases = (1..=5).flat_map(|seed| [("cold", cold(seed)), ("dim", dim(seed))]);
+        let rivers = each(cases, |(case, settings)| {
+            let graph = graph(settings);
+            let case = format!("{case}, seed {}", settings.seed);
+            let mut water = graph.regions.iter().filter(|r| r.water);
+            assert!(water.all(|r| r.biome == Ice), "{case}: open water");
+            let dry = land_moistures(&graph).iter().all(|&m| m == 0.);
+            assert!(dry, "{case}: the frozen water wets the land");
+            assert!(land_regions(&graph).iter().all(|r| r.moisture == 0.));
+            let land = land_corners(&graph).into_iter();
+            land.filter(|&c| graph.corners[c].river_flow > 0).count()
+        });
+        assert!(rivers.iter().all(|&r| r > 0), "no river: {rivers:?}");
+    }
+
+    #[test]
+    fn a_drowned_planet_has_a_climate() {
+        // Under the sun of the app, then frozen, with all the wind: the highest summits
+        // alone stay out of the water.
+        let cases = [1., 0.5].map(|sunlight| MapSettings {
+            sea_level: 1.,
+            sunlight,
+            ..windy_planet(1, 1.)
+        });
+        each(cases, |settings| {
+            let graph = graph(settings);
+            let sunlight = settings.sunlight;
+            let land = land_regions(&graph).len();
+            assert!(land <= 3, "{sunlight}: {land} cells of land");
+            for region in &graph.regions {
+                assert!(region.temperature.is_finite(), "{sunlight}: {region:?}");
+                assert!(region.moisture.is_finite(), "{sunlight}: {region:?}");
+                let water = [Ocean, Ice].contains(&region.biome);
+                assert!(water != region.is_land(), "{sunlight}: {region:?}");
+            }
+            assert!(moistures(&graph).iter().all(|m| m.is_finite()));
+            let ice = graph.regions.iter().filter(|r| r.biome == Ice).count();
+            let water = graph.regions.len() - land;
+            assert!(
+                ice > 0 && (ice == water) == (sunlight == 0.5),
+                "{sunlight}: {ice} cells of ice for {water} of water"
+            );
+        });
+    }
+
+    #[test]
     fn no_wind_keeps_the_moisture_of_a_planet() {
-        for seed in SEEDS {
+        each(SEEDS, |seed| {
             let [calm, mild, strong] = [0., 0.3, 1.].map(|wind| graph(windy_planet(seed, wind)));
             // The fresh water alone, ranked over the land, and left as it is over the sea.
             let mut expected = raw_moisture(&calm, 1.);
@@ -1678,7 +1758,7 @@ mod tests {
                 0.01 < mild && mild < strong,
                 "seed {seed}: {mild}, {strong}"
             );
-        }
+        });
     }
 
     #[test]
@@ -1739,7 +1819,7 @@ mod tests {
 
     #[test]
     fn the_fresh_water_ranks_the_land_of_a_planet_without_rain() {
-        for seed in 1..=3 {
+        each(1..=3, |seed| {
             // A wide belt of ice, too far across for any moisture at this size.
             let settings = MapSettings {
                 size: 192,
@@ -1762,6 +1842,6 @@ mod tests {
             assert!(fresh.is_sorted(), "seed {seed}: ranked by their ids");
             assert!(fresh[0] < fresh[fresh.len() - 1], "seed {seed}");
             assert_spread_evenly(&graph, &format!("seed {seed}"));
-        }
+        });
     }
 }
