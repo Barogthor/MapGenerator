@@ -82,9 +82,8 @@ fn elevation_color(region: &Region, sea_level: f32) -> [f32; 3] {
 /// Color of a `temperature: f32` in `TEMPERATURE_SCALE`, as a `[f32; 3]`: from violet to blue
 /// under the freezing point, white on it, then from yellow to red, and to magenta over 1.
 pub fn temperature_color(temperature: f32) -> [f32; 3] {
-    const STOPS: [(f32, [f32; 3]); 9] = [
-        (*TEMPERATURE_SCALE.start(), [0.06, 0., 0.16]),
-        (0., [0.16, 0.06, 0.36]),
+    const STOPS: [(f32, [f32; 3]); 8] = [
+        (*TEMPERATURE_SCALE.start(), [0.16, 0.06, 0.36]),
         (0.35, [0.1, 0.25, 0.75]),
         (0.55, [0.35, 0.65, 0.95]),
         (FREEZING, [0.95, 0.97, 0.97]),
@@ -302,7 +301,8 @@ mod tests {
 
     #[test]
     fn the_planet_offers_its_climate_from_cold_to_hot() {
-        let colors: Vec<_> = (0..=100)
+        // From the coldest of the scale, at 10 %.
+        let colors: Vec<_> = (10..=100)
             .map(|i| temperature_color(i as f32 / 100.))
             .collect();
         for (i, color) in colors.iter().enumerate() {
@@ -310,10 +310,10 @@ mod tests {
             // A gradient: no step stands out, and no color comes back.
             if let Some(next) = colors.get(i + 1) {
                 let gap = distance(*color, *next);
-                assert!(gap > 0. && gap < 0.1, "{gap} at {i} %");
+                assert!(gap > 0. && gap < 0.1, "{gap} at step {i}");
             }
             for (j, other) in colors.iter().enumerate().skip(i + 10) {
-                assert!(distance(*color, *other) > 0.1, "{i} % looks like {j} %");
+                assert!(distance(*color, *other) > 0.1, "step {i} looks like {j}");
             }
         }
         // Blue under the freezing point, red over it, and light in between.
@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn the_temperature_view_covers_every_climate() {
         let (coldest, hottest) = (*TEMPERATURE_SCALE.start(), *TEMPERATURE_SCALE.end());
-        assert_eq!((coldest, hottest), (-0.1, 1.2));
+        assert_eq!((coldest, hottest), (0.1, 1.2));
         // The same gradient as from 0 to 1, over the whole scale: no color comes back.
         let steps = ((hottest - coldest) * 100.).round() as usize;
         let at = |step: usize| temperature_color(coldest + step as f32 / 100.);
@@ -356,9 +356,9 @@ mod tests {
                 assert!(distance(*color, *other) > 0.1, "step {i} looks like {j}");
             }
         }
-        // The colors of the climates of a planet in full sunlight have not moved.
+        // The colors of the gradient, from the coldest climate.
         for (temperature, color) in [
-            (0., [0.16, 0.06, 0.36]),
+            (coldest, [0.16, 0.06, 0.36]),
             (0.35, [0.1, 0.25, 0.75]),
             (0.55, [0.35, 0.65, 0.95]),
             (FREEZING, [0.95, 0.97, 0.97]),
