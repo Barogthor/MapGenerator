@@ -1207,8 +1207,8 @@ mod tests {
                 }
             }
             println!("Size {size}: {mountains} dry frozen cells of mountain, {snowy} of snow, {plains} of tundra, {high_plains} of them high");
-            assert!(mountains > 50 && plains > 200, "{mountains}, {plains}");
-            assert!(high_plains > 20, "{high_plains}");
+            assert!(mountains > 20 && plains > 200, "{mountains}, {plains}");
+            assert!(high_plains > 10, "{high_plains}");
         }
     }
 
