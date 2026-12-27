@@ -146,6 +146,11 @@ pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
     let mut land: Vec<_> = (0..moisture.len())
         .filter(|&c| graph.touches(c, Region::is_land))
         .collect();
+    if settings.shape == MapShape::Planet {
+        // Far behind the ice, no rain falls at all: the sort of the ranks is stable, and
+        // leaves that land in the order of the fresh water instead of that of the ids.
+        land.sort_by(|&a, &b| moisture[a].total_cmp(&moisture[b]));
+    }
     if settings.wind > 0. {
         let rain = match settings.shape {
             MapShape::Flat => rainfall(graph, settings.wind_angle, settings.sea_level),
@@ -1479,6 +1484,34 @@ mod tests {
                 rain[0] < rain[rain.len() / 2],
                 "sea level {sea_level}: no rain"
             );
+        }
+    }
+
+    #[test]
+    fn the_fresh_water_ranks_the_land_of_a_planet_without_rain() {
+        for seed in 1..=3 {
+            // A wide belt of ice, too far across for any moisture at this size.
+            let settings = MapSettings {
+                size: 192,
+                temperature: 0.,
+                tilt: 90.,
+                ..windy_planet(seed, 1.)
+            };
+            let graph = graph(settings);
+            let rain = planet_rainfall(&graph, settings.sea_level);
+            let mut dry = land_corners(&graph);
+            dry.retain(|&c| corner_rain(&graph, &rain, c) == 0.);
+            assert!(dry.len() > 5_000, "seed {seed}: {}", dry.len());
+            dry.sort_by(|&a, &b| {
+                graph.corners[a]
+                    .moisture
+                    .total_cmp(&graph.corners[b].moisture)
+            });
+            let fresh = raw_moisture(&graph, settings.cell_side());
+            let fresh: Vec<_> = dry.iter().map(|&c| fresh[c]).collect();
+            assert!(fresh.is_sorted(), "seed {seed}: ranked by their ids");
+            assert!(fresh[0] < fresh[fresh.len() - 1], "seed {seed}");
+            assert_spread_evenly(&graph, &format!("seed {seed}"));
         }
     }
 }
