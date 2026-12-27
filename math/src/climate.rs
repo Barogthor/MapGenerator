@@ -17,7 +17,7 @@ pub const TILTS: RangeInclusive<f32> = 0.0..=90.0;
 pub const SUNLIGHTS: RangeInclusive<f32> = 0.5..=1.5;
 
 /// Temperatures of the cells of a planet, at any height and with any setting of its climate:
-/// from 0 to 1 in full sunlight, and a little beyond with less or more of it.
+/// they stay well inside it, from 0.12 on the coldest summit to 1.15 on the warmest sea.
 pub const TEMPERATURE_SCALE: RangeInclusive<f32> = -0.1..=1.2;
 
 /// Temperature under which the water freezes, on the scale of `Region::temperature`: at sea
@@ -38,7 +38,7 @@ const SUN: f32 = 0.28;
 const GLOBAL: f32 = 0.28;
 
 /// Temperature lost per unit of elevation above the sea.
-const LAPSE: f32 = 0.42;
+const LAPSE: f32 = 0.25;
 
 /// Insolation over the year, as a `f32` whose mean over the planet is 1, from the sine of
 /// the latitude and the `tilt: f32` of the axis in degrees. This is the usual approximation
@@ -469,10 +469,12 @@ pub(crate) mod tests {
             let heights: Vec<_> = heights.collect();
             assert!(heights.is_sorted_by(|a, b| a > b), "{heights:?}");
         }
-        // A summit of elevation 1, over a sea level of 0.5, at the equator.
-        let summit = temperature(0., 1. - defaults.sea_level, &defaults);
-        println!("AC-5: summit of the equator at {summit:.3}, freezing {FREEZING}");
-        assert!(summit < FREEZING, "{summit}");
+        // A summit of elevation 1, over a sea level of 0.5, at 45°: frozen over an open sea.
+        let sin_latitude = 0.5_f32.sqrt();
+        let summit = temperature(sin_latitude, 1. - defaults.sea_level, &defaults);
+        let sea = temperature(sin_latitude, 0., &defaults);
+        println!("AC-5: summit of 45° at {summit:.3}, sea at {sea:.3}, freezing {FREEZING}");
+        assert!(summit < FREEZING && FREEZING < sea, "{summit}, {sea}");
 
         let mut pairs = 0;
         for (settings, graph) in PLANETS.iter() {
@@ -492,11 +494,11 @@ pub(crate) mod tests {
         println!("AC-5: {pairs} pairs of lands compared");
         assert!(pairs > 1000, "{pairs} pairs");
 
-        // The summit of a real planet, moved to the equator.
+        // The summit of a real planet, moved to 45°.
         let mut graph = PLANETS[0].1.clone();
         let id = graph.regions.iter().position(|r| r.is_land()).unwrap();
-        let radius = graph.regions[id].site.norm();
-        graph.regions[id].site = nalgebra_glm::vec3(radius, 0., 0.);
+        let side = graph.regions[id].site.norm() * sin_latitude;
+        graph.regions[id].site = nalgebra_glm::vec3(side, 0., side);
         graph.regions[id].elevation = 1.;
         let summit = under(&graph, defaults).regions[id].temperature;
         assert!(summit > 0. && summit < FREEZING, "{summit}");
@@ -603,7 +605,7 @@ pub(crate) mod tests {
         }
         println!("AC-24: climates from {lowest:.4} to {highest:.4}");
         // Worked out by hand, on the poles then on the equator of an axis without any tilt.
-        assert!((lowest + 0.0475).abs() < 1e-5, "{lowest}");
+        assert!((lowest - 0.1225).abs() < 1e-5, "{lowest}");
         assert!((highest - 1.151_25).abs() < 1e-5, "{highest}");
 
         // The cells of a planet are not cut either.
