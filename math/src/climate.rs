@@ -17,15 +17,15 @@ pub const TILTS: RangeInclusive<f32> = 0.0..=90.0;
 pub const SUNLIGHTS: RangeInclusive<f32> = 0.5..=1.5;
 
 /// Temperatures of the cells of a planet, at any height and with any setting of its climate:
-/// they stay well inside it, from 0.12 on the coldest summit to 1.15 on the warmest sea.
-pub const TEMPERATURE_SCALE: RangeInclusive<f32> = -0.1..=1.2;
+/// they stay inside it, from 0.12 on the coldest summit to 1.15 on the warmest sea.
+pub const TEMPERATURE_SCALE: RangeInclusive<f32> = 0.1..=1.2;
 
 /// Temperature under which the water freezes, on the scale of `Region::temperature`: at sea
 /// level with the default settings, that of a latitude of about 65°.
 pub const FREEZING: f32 = 0.64;
 
 // Even the most extreme climates stay on `TEMPERATURE_SCALE` without being cut, for an
-// elevation up to 1 and any sea level: warming the planet or climbing always changes the
+// elevation up to 1 and any sea level from 0 to 1: warming the planet or climbing always changes the
 // temperature.
 
 /// Temperature without any sun nor global temperature, at sea level.

@@ -1261,15 +1261,17 @@ mod tests {
         assert!(bar.len() > 20, "{} colors are not a gradient", bar.len());
         let (left, right) = (bar[0].0.left(), bar[bar.len() - 1].0.right());
         assert!(right - left > 100., "from {left} to {right}");
+        let coldest = *TEMPERATURE_SCALE.start();
+        let range = TEMPERATURE_SCALE.end() - coldest;
         for (rect, fill) in &bar {
             let ratio = (rect.center().x - left) / (right - left);
-            let expected = swatch_color(view::temperature_color(1.3 * ratio - 0.1));
+            let expected = swatch_color(view::temperature_color(coldest + range * ratio));
             for (a, b) in fill.to_array().into_iter().zip(expected.to_array()) {
                 assert!(a.abs_diff(b) <= 2, "{fill:?}, not {expected:?} at {ratio}");
             }
         }
         let ratio = (mark.x - left) / (right - left);
-        let marked = 1.3 * ratio - 0.1;
+        let marked = coldest + range * ratio;
         assert!((marked - FREEZING).abs() < 0.02, "the mark is at {marked}");
         for end in ["Cold", "Hot"] {
             assert!(height(&shapes, end).is_some(), "no {end}");
@@ -1413,15 +1415,15 @@ mod tests {
         let (first, last) = (bar[0], bar[bar.len() - 1]);
         let (left, width) = (first.0.left(), last.0.right() - first.0.left());
         // Its ends have the colors of both ends of the scale, but for half a step.
-        for (temperature, (_, fill)) in [(-0.1, first), (1.2, last)] {
+        for (temperature, (_, fill)) in [(0.1, first), (1.2, last)] {
             let expected = swatch_color(temperature_color(temperature));
             for (a, b) in fill.to_array().into_iter().zip(expected.to_array()) {
                 assert!(a.abs_diff(b) <= 8, "{fill:?}, not {expected:?}");
             }
         }
-        // The freezing point, at 0.64 on a scale from -0.1 to 1.2.
+        // The freezing point, at 0.64 on a scale from 0.1 to 1.2.
         let ratio = (mark.x - left) / width;
-        assert!((ratio - 0.569_23).abs() < 0.005, "the mark is at {ratio}");
+        assert!((ratio - 0.490_91).abs() < 0.005, "the mark is at {ratio}");
         assert!(mark.x > left && mark.x < left + width);
     }
 
