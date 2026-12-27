@@ -13,7 +13,7 @@ use math::glm::{Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::Map;
 use math::sphere::PLANET_RADIUS;
-use math::wind::planet_wind;
+use math::wind::PlanetWinds;
 
 use crate::edges::EdgeLines;
 use crate::mesh::{
@@ -52,7 +52,7 @@ pub fn globe_mesh(map: &Map, view: View) -> MapMesh {
         sites: globe.sites(),
         outlines: globe.outlines(),
         winds: match map.settings().wind > 0. {
-            true => globe.drape(&wind_arrows()),
+            true => globe.drape(&wind_arrows(&PlanetWinds::new(map.settings()))),
             false => vec![],
         },
     }
@@ -70,8 +70,8 @@ pub fn globe_colors(map: &Map, view: View) -> MapColors {
 
 /// Draws the wind of a planet: `WIND_ARROWS` arrows of the same length, as `Facet`s in the
 /// planes touching the planet at their middles, where each one points the way of the
-/// `planet_wind`. White over a dark background a little wider, they show on any color.
-fn wind_arrows() -> Vec<Facet> {
+/// `PlanetWinds`. White over a dark background a little wider, they show on any color.
+fn wind_arrows(winds: &PlanetWinds) -> Vec<Facet> {
     /// Sizes of an arrow, in map units: its whole length, that of its head, half the widths
     /// of its shaft and of the base of its head, and the width of the background around it.
     const LENGTH: f32 = 1.8;
@@ -96,7 +96,7 @@ fn wind_arrows() -> Vec<Facet> {
         let radius = (1. - height * height).sqrt();
         let up = Vec3::new(radius * cos, radius * sin, height);
         // Around their places, the arrows of two winds facing each other do not meet.
-        let along = planet_wind(up);
+        let along = winds.at(up);
         let side = up.cross(&along);
         let at = move |x: f32, y: f32| up * PLANET_RADIUS + along * (x - LENGTH / 2.) + side * y;
         shapes.into_iter().flat_map(move |(margin, point, color)| {
@@ -673,6 +673,7 @@ pub(crate) mod tests {
     use math::map::{new_map, Map, MapSettings, MapShape, ReliefSource};
     use math::sphere::PLANET_RADIUS;
     use math::volcanoes::Volcano;
+    use math::wind::PlanetWinds;
     use math::Boundary;
 
     use super::Globe;
@@ -1559,7 +1560,7 @@ pub(crate) mod tests {
     }
 
     /// Planets with the settings of the app, of seeds 1 to 20 at size 64, then one of each
-    /// other tested size, with the arrows of their wind.
+    /// other tested size, with the arrows of their wind: that of the bands alone.
     static WINDY: LazyLock<Vec<(Map, MapMesh)>> = LazyLock::new(|| {
         let planets = (1..=20).map(|seed| (seed, 64)).chain([(1, 128), (1, 192)]);
         std::thread::scope(|scope| {
@@ -1568,6 +1569,7 @@ pub(crate) mod tests {
                     seed,
                     size,
                     shape: MapShape::Planet,
+                    local_wind_count: 0,
                     ..State::default().settings
                 };
                 assert_eq!(settings.wind, 0.7);
@@ -1728,6 +1730,44 @@ pub(crate) mod tests {
         }
         println!("{followed} arrows with the wind, {between} between two bands");
         assert!(followed > 8000 && between < 100, "{followed}, {between}");
+    }
+
+    #[test]
+    fn the_arrows_follow_the_local_winds() {
+        for (seed, count) in [(1, 1), (1, 6), (4, 6), (7, 12)] {
+            let settings = MapSettings {
+                seed,
+                size: 64,
+                shape: MapShape::Planet,
+                local_wind_count: count,
+                ..State::default().settings
+            };
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let map = new_map(boundary, settings);
+            let mesh = MapMesh::new(&map, View::Biomes, true);
+            let name = format!("{}, {count} local winds", name(&map));
+            // Those which carry the rain of this planet.
+            let winds = PlanetWinds::new(&settings);
+            let arrows = wind_arrows(&mesh.winds, &name);
+            assert_eq!(arrows.len(), 400, "{name}");
+            let mut turned = 0;
+            for arrow in &arrows {
+                let middle = level(arrow.tail + arrow.tip);
+                let latitude = middle.normalize().z.asin().to_degrees();
+                let limits = [-60f32, -30., 0., 30., 60.];
+                if limits.iter().any(|limit| (latitude - limit).abs() < 0.1) {
+                    continue;
+                }
+                let along = (arrow.tip - arrow.tail).normalize();
+                let off = along.dot(&winds.at(middle));
+                assert!(off > 0.999, "{name}: {off} at {middle:?}");
+                turned += usize::from(along.dot(&design_wind(middle)) < 0.9);
+            }
+            println!("{name}: {turned} arrows turned aside");
+            // A zone of 40° around each center is an eighth of the planet at most.
+            let most = count * arrows.len() / 8;
+            assert!((10..=most).contains(&turned), "{name}: {turned} turned");
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::climate::FREEZING;
 use crate::color::RGB;
 use crate::graph::{MapGraph, Region};
 use crate::map::{MapSettings, MapShape};
-use crate::wind::{planet_rainfall, rainfall};
+use crate::wind::{planet_rainfall, rainfall, PlanetWinds};
 
 /// Kind of terrain of a region.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -161,7 +161,9 @@ pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
     if settings.wind > 0. {
         let rain = match settings.shape {
             MapShape::Flat => rainfall(graph, settings.wind_angle, settings.sea_level),
-            MapShape::Planet => planet_rainfall(graph, settings.sea_level),
+            MapShape::Planet => {
+                planet_rainfall(graph, settings.sea_level, &PlanetWinds::new(settings))
+            }
         };
         let rain: Vec<_> = land.iter().map(|&c| corner_rain(graph, &rain, c)).collect();
         let fresh: Vec<_> = land.iter().map(|&c| moisture[c]).collect();
@@ -1698,7 +1700,7 @@ mod tests {
             let case = format!("sea level {sea_level}, sunlight {sunlight}");
             let land = land_regions(&graph).len();
             assert_eq!(land, summits, "{case}");
-            let rain = planet_rainfall(&graph, sea_level);
+            let rain = planet_rainfall(&graph, sea_level, &PlanetWinds::default());
             assert!(rain.iter().all(|r| r.is_finite()), "{case}: {rain:?}");
             for region in &graph.regions {
                 assert!(region.temperature.is_finite(), "{case}: {region:?}");
@@ -1784,7 +1786,7 @@ mod tests {
             };
             let graph = graph(settings);
             // The elevations are final: the rain is that of the generation.
-            let rain = planet_rainfall(&graph, sea_level);
+            let rain = planet_rainfall(&graph, sea_level, &PlanetWinds::default());
             let mut land = land_corners(&graph);
             land.sort_by(|&a, &b| {
                 graph.corners[a]
@@ -1814,7 +1816,7 @@ mod tests {
                 ..windy_planet(seed, 1.)
             };
             let graph = graph(settings);
-            let rain = planet_rainfall(&graph, settings.sea_level);
+            let rain = planet_rainfall(&graph, settings.sea_level, &PlanetWinds::default());
             let mut dry = land_corners(&graph);
             dry.retain(|&c| corner_rain(&graph, &rain, c) == 0.);
             assert!(dry.len() > 5_000, "seed {seed}: {}", dry.len());

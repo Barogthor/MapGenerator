@@ -14,7 +14,7 @@ use math::map::{DistanceFn, MapSettings, MapShape, ReliefSource, ReshapingFn, MA
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use math::tectonics::{EPOCHS, ITERATIONS};
 use math::volcanoes::{HOTSPOT_COUNTS, VOLCANO_SHARES};
-use math::wind::{WINDS, WIND_ANGLES};
+use math::wind::{LOCAL_WIND_COUNTS, WINDS, WIND_ANGLES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use view::{
@@ -167,6 +167,7 @@ impl Default for State {
                 volcano_share: 0.5,
                 hotspot_count: 3,
                 wind: 0.7,
+                local_wind_count: 6,
                 ..MapSettings::default()
             },
             shown: MapShape::Flat,
@@ -438,6 +439,12 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         );
         ui.end_row();
     } else {
+        ui.add(label("Local winds"));
+        ui.add(egui::Slider::new(
+            &mut state.settings.local_wind_count,
+            LOCAL_WIND_COUNTS,
+        ));
+        ui.end_row();
         ui.add(label("Sunlight"));
         ui.add(percentage_slider(&mut state.settings.sunlight, SUNLIGHTS));
         ui.end_row();
@@ -1209,6 +1216,52 @@ mod tests {
     }
 
     #[test]
+    fn the_planet_offers_its_local_winds() {
+        const ROW: &str = "Local winds:";
+        let on_row = |shapes: &[Shape], value: &str| {
+            let row = height(shapes, ROW).unwrap_or_else(|| panic!("no {ROW}"));
+            shapes.iter().any(|shape| match shape {
+                Shape::Text(text) if text.galley.text() == value => {
+                    (shape.visual_bounding_rect().center().y - row).abs() < 4.
+                }
+                _ => false,
+            })
+        };
+        assert_eq!(State::default().settings.local_wind_count, 6);
+        assert_eq!(LOCAL_WIND_COUNTS, 0..=12);
+
+        // No more than what the map takes.
+        let mut beyond = State::default();
+        beyond.settings.local_wind_count = 99;
+        let beyond = click(beyond, "Planet");
+        assert_eq!(beyond.settings.local_wind_count, 12);
+
+        // As soon as a planet is asked for, whatever is on display.
+        for shown in [MapShape::Flat, MapShape::Planet] {
+            for count in [0, 6, 12] {
+                let mut state = State {
+                    shown,
+                    ..State::default()
+                };
+                state.settings.local_wind_count = count;
+                let case = format!("{shown:?} shown, {count} winds");
+                let flat = shapes_of(State { ..state });
+                assert_eq!(height(&flat, ROW), None, "{case}: on a flat map");
+                let asked = click(state, "Planet");
+                assert!(!asked.regenerate, "{case}: generated again");
+                let shapes = shapes_of(State { ..asked });
+                assert!(on_row(&shapes, &count.to_string()), "{case}");
+                // Hidden on a flat map, it keeps its value.
+                let back = click(asked, "Flat");
+                assert_eq!(height(&shapes_of(State { ..back }), ROW), None, "{case}");
+                let again = click(back, "Planet");
+                assert_eq!(again.settings.local_wind_count, count, "{case}");
+                assert!(on_row(&shapes_of(again), &count.to_string()), "{case}");
+            }
+        }
+    }
+
+    #[test]
     fn the_planet_offers_its_arrows() {
         use background::Job;
         use mesh::MapMesh;
@@ -1450,7 +1503,15 @@ mod tests {
                 state.settings.relief = relief;
                 let shapes = shapes_of(state);
                 let case = format!("{relief:?}, {view:?}, {shown:?}");
-                let rows = ["Rivers:", "Plates:", "Wind:", ROW, "Temperature:", "Tilt:"];
+                let rows = [
+                    "Rivers:",
+                    "Plates:",
+                    "Wind:",
+                    "Local winds:",
+                    ROW,
+                    "Temperature:",
+                    "Tilt:",
+                ];
                 let rows = rows.map(|label| height(&shapes, label).expect(label));
                 let step = rows[1] - rows[0];
                 for pair in rows[2..].windows(2) {

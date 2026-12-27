@@ -101,11 +101,12 @@ fn measure_wind(settings: MapSettings, passes: usize) {
     let [windy, calm] = &times;
     let ratios = ratios(windy, calm);
     println!(
-        "size {}, {:?} with a wind of {} over none: generation {ratios:.2?}, median {:.2}, \
+        "size {}, {:?} with a wind of {} and {} local ones over none: generation {ratios:.2?}, median {:.2}, \
          of the medians {:.2} ({:.0} ms over {:.0} ms)",
         settings.size,
         settings.shape,
         settings.wind,
+        settings.local_wind_count,
         median(&ratios),
         median(windy) / median(calm),
         median(windy),
