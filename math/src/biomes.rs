@@ -1606,6 +1606,16 @@ mod tests {
         assert_close(&actual, &expected, case);
     }
 
+    /// Checks that all the water of a planet is frozen, and that none of its land is wet.
+    fn assert_frozen_and_dry(graph: &MapGraph, case: &str) {
+        let mut water = graph.regions.iter().filter(|r| r.water);
+        assert!(water.all(|r| r.biome == Ice), "{case}: open water");
+        let dry = land_moistures(graph).iter().all(|&m| m == 0.);
+        assert!(dry, "{case}: the ice wets the land");
+        let mut land = land_regions(graph).into_iter();
+        assert!(land.all(|r| r.moisture == 0.), "{case}: a wet region");
+    }
+
     #[test]
     fn frozen_water_gives_no_rain() {
         let mut lakes = 0;
@@ -1618,12 +1628,7 @@ mod tests {
                     ..windy_planet(seed, wind)
                 })
             };
-            let windy = frozen(1.);
-            let mut water = windy.regions.iter().filter(|r| r.water);
-            assert!(water.all(|r| r.biome == Ice), "seed {seed}: open water");
-            let dry = land_moistures(&windy).iter().all(|&m| m == 0.);
-            assert!(dry, "seed {seed}: the ice wets the land");
-            assert!(land_regions(&windy).iter().all(|r| r.moisture == 0.));
+            assert_frozen_and_dry(&frozen(1.), &format!("seed {seed}"));
             // The same planet gets rain once its water is open.
             let open = graph(MapSettings {
                 river_count: 0,
@@ -1648,6 +1653,67 @@ mod tests {
             lakes += usize::from(!shores.is_empty());
         }
         assert!(lakes > 5, "only {lakes} planets with a lake");
+    }
+
+    #[test]
+    fn frozen_water_gives_no_rain_along_the_rivers_either() {
+        // Frozen by the cold of a tilted planet, then by a weak sun alone.
+        let cold = |seed| MapSettings {
+            temperature: 0.,
+            tilt: 55.,
+            ..windy_planet(seed, 1.)
+        };
+        let dim = |seed| MapSettings {
+            sunlight: 0.5,
+            ..windy_planet(seed, 1.)
+        };
+        let cases = (1..=5).flat_map(|seed| [("cold", cold(seed)), ("dim", dim(seed))]);
+        for (case, settings) in cases {
+            let graph = graph(settings);
+            let case = format!("{case}, seed {}", settings.seed);
+            assert_frozen_and_dry(&graph, &case);
+            // Under less wind the rivers wet the land, as much as without any wind.
+            let [mild, calm] =
+                [0.7, 0.].map(|wind| under(&graph, MapSettings { wind, ..settings }));
+            assert_eq!(moistures(&mild), moistures(&calm), "{case}");
+            assert_spread_evenly(&mild, &case);
+            let mut land = land_corners(&graph).into_iter();
+            let river = land.any(|c| graph.corners[c].river_flow > 0);
+            assert!(river, "{case}: no river");
+        }
+    }
+
+    #[test]
+    fn a_drowned_planet_has_a_climate() {
+        // With all the wind. At the highest sea level of the app the summit of the planet
+        // stays out of the water, under its sun then frozen; nothing does any higher.
+        let cases = [(1., 1., 1), (1., 0.5, 1), (1.01, 1., 0)];
+        for (sea_level, sunlight, summits) in cases {
+            let settings = MapSettings {
+                sea_level,
+                sunlight,
+                ..windy_planet(1, 1.)
+            };
+            let graph = graph(settings);
+            let case = format!("sea level {sea_level}, sunlight {sunlight}");
+            let land = land_regions(&graph).len();
+            assert_eq!(land, summits, "{case}");
+            let rain = planet_rainfall(&graph, sea_level);
+            assert!(rain.iter().all(|r| r.is_finite()), "{case}: {rain:?}");
+            for region in &graph.regions {
+                assert!(region.temperature.is_finite(), "{case}: {region:?}");
+                let water = [Ocean, Lake, Ice].contains(&region.biome);
+                assert_eq!(water, region.water, "{case}: {region:?}");
+            }
+            let moistures = moistures(&graph);
+            assert!(moistures.iter().all(|m| (0. ..=1.).contains(m)), "{case}");
+            let ice = graph.regions.iter().filter(|r| r.biome == Ice).count();
+            let water = graph.regions.len() - land;
+            assert!(
+                ice > 0 && (ice == water) == (sunlight == 0.5),
+                "{case}: {ice} cells of ice for {water} of water"
+            );
+        }
     }
 
     #[test]

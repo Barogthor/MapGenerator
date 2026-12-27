@@ -355,6 +355,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the climate is out of range")]
+    fn the_generation_refuses_a_temperature_out_of_range() {
+        generate(MapSettings {
+            temperature: 1.1,
+            ..settings(1)
+        });
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the climate is out of range")]
+    fn the_generation_refuses_a_tilt_out_of_range() {
+        generate(MapSettings {
+            tilt: 91.,
+            ..settings(1)
+        });
+    }
+
+    #[test]
     fn the_heights_start_from_the_sea_level() {
         let (first, graph) = &PLANETS[0];
         let land = graph.regions.iter().position(|r| r.is_land()).unwrap();
