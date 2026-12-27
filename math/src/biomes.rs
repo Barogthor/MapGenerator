@@ -233,10 +233,11 @@ fn raw_moisture(graph: &MapGraph, cell_side: f32) -> Vec<f32> {
     moisture
 }
 
-/// Sets the `biome` of every region of a `MapGraph` whose elevation, water and
-/// moisture are assigned, and the temperature too when its `MapSettings` ask for a planet: the zone
+/// Sets the `biome` of every region of a `MapGraph` whose elevation, water and moisture are
+/// assigned, from its `MapSettings`. On a planet, whose temperature is assigned too, the zone
 /// of the land comes from it instead of the elevation, the frozen land is never of rock but
-/// of snow on the mountains, however dry, and the cold water is ice. Ghost land, which is never drawn, is left as it is.
+/// of snow on the mountains, however dry, and the cold water is ice. Ghost land, which is
+/// never drawn, is left as it is.
 pub fn assign_biomes(graph: &mut MapGraph, settings: &MapSettings) {
     let on_planet = settings.shape == MapShape::Planet;
     let land = graph.regions.iter().filter(|region| region.is_land());
@@ -283,8 +284,8 @@ pub fn assign_biomes(graph: &mut MapGraph, settings: &MapSettings) {
     cover_volcanoes(graph);
 }
 
-/// Tells which regions lie on a mountain: a land high above another one nearby, or far below
-/// it. A plateau is not one, but on its edges.
+/// Tells which regions lie on a mountain: where the land within `MOUNTAIN_REACH` spans more
+/// than `MOUNTAIN_RELIEF`. A plateau is not one, but on its edges.
 fn mountains(graph: &MapGraph, cell_side: f32) -> Vec<bool> {
     let steps = (MOUNTAIN_REACH / cell_side).round() as usize;
     // Lowest and highest land around each region, one more cell away at each step. The water
@@ -1257,9 +1258,18 @@ mod tests {
         assert_eq!(dry_row(&gentle, 0., &planet(64)), [Tundra; 16]);
         let shore = dry_row(&[plateau, plateau, deep, deep], 0., &planet(64));
         assert_eq!(shore, [Tundra, Tundra, Ice, Ice]);
-        // The mountains are only snowy under the frost, and only on a planet.
-        assert!(!dry_row(&cliff, FREEZING, &planet(64)).contains(&Snow));
-        assert!(!dry_row(&cliff, 0., &seeded(1)).contains(&Snow));
+        // Right around the difference of elevation that makes a mountain.
+        for (height, expected) in [(0.19, Tundra), (0.21, Snow)] {
+            let step = [plain, Some(0.55 + height)];
+            assert_eq!(dry_row(&step, 0., &planet(64)), [expected; 2], "{height}");
+        }
+        // The mountains only change the biomes under the frost, and only on a planet.
+        assert_eq!(
+            dry_row(&cliff, FREEZING, &planet(64)),
+            [TemperateDesert; 16]
+        );
+        let flat = [[SubtropicalDesert; 8], [TemperateDesert; 8]].concat();
+        assert_eq!(dry_row(&cliff, 0., &seeded(1)), flat);
     }
 
     #[test]
