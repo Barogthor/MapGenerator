@@ -6,7 +6,7 @@ use crate::climate::FREEZING;
 use crate::color::RGB;
 use crate::graph::{MapGraph, Region};
 use crate::map::{MapSettings, MapShape};
-use crate::wind::rainfall;
+use crate::wind::{planet_rainfall, rainfall};
 
 /// Kind of terrain of a region.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,17 +138,19 @@ const TEMPERATURE_ZONES: [f32; 3] = [0.75, 0.7, FREEZING];
 const MOISTURE_DECAY: f32 = 0.9;
 
 /// Sets the `moisture` of every corner and region of a `MapGraph` whose water
-/// and rivers are assigned, from its `MapSettings`. With fresh water or wind, the
-/// corners of the land are spread evenly over `[0, 1]`, so that any map has as much
-/// dry land as wet land. The wind does not blow on a planet.
+/// and rivers are assigned, and the temperature too on a planet, from its `MapSettings`.
+/// With fresh water or rain, the corners of the land are spread evenly over `[0, 1]`, so
+/// that any map has as much dry land as wet land.
 pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
     let mut moisture = raw_moisture(graph, settings.cell_side());
     let mut land: Vec<_> = (0..moisture.len())
         .filter(|&c| graph.touches(c, Region::is_land))
         .collect();
-    // A wind blowing one way has no meaning around a planet.
-    if settings.wind > 0. && settings.shape == MapShape::Flat {
-        let rain = rainfall(graph, settings.wind_angle, settings.sea_level);
+    if settings.wind > 0. {
+        let rain = match settings.shape {
+            MapShape::Flat => rainfall(graph, settings.wind_angle, settings.sea_level),
+            MapShape::Planet => planet_rainfall(graph, settings.sea_level),
+        };
         let rain: Vec<_> = land.iter().map(|&c| corner_rain(graph, &rain, c)).collect();
         let fresh: Vec<_> = land.iter().map(|&c| moisture[c]).collect();
         // Rain and distance to the fresh water have no common scale: their ranks do.
@@ -157,8 +159,9 @@ pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
             moisture[c] = settings.wind * rain[i] + (1. - settings.wind) * fresh[i];
         }
     }
-    // Ranking a map without any moisture would make some of its land wet.
-    if moisture.iter().any(|&m| m > 0.) {
+    // Ranking a land without any moisture would make some of it wet: a strong wind from a
+    // frozen ocean leaves none, whatever the lakes.
+    if land.iter().any(|&c| moisture[c] > 0.) {
         // The sort is stable: equally wet corners stay ordered by id.
         land.sort_by(|&a, &b| moisture[a].total_cmp(&moisture[b]));
         let last = land.len().saturating_sub(1).max(1) as f32;
@@ -1065,17 +1068,25 @@ mod tests {
 
     #[test]
     fn the_biomes_of_a_planet_follow_its_temperature() {
-        let mut snowy_shores = 0;
+        let (mut snowy_shores, mut frozen_shores) = (0, 0);
         for (settings, graph) in PLANETS.iter() {
             let case = format!("seed {}", settings.seed);
             let rows = check_land_of_a_planet(graph, &case);
             assert!(rows.iter().all(|&count| count > 20), "{case}: {rows:?}");
-            let snow = |region: &&Region| region.biome == Snow;
+            // The wind off the ice leaves these shores dry, of tundra: the snow needs none.
             let low = graph.regions.iter().filter(|r| height(r) < 0.02);
+            let frozen = |region: &&Region| [Snow, Tundra].contains(&region.biome);
+            frozen_shores += usize::from(low.filter(frozen).count() > 0);
+            let calm = self::graph(windy_planet(settings.seed, 0.));
+            check_land_of_a_planet(&calm, &format!("{case}, no wind"));
+            let snow = |region: &&Region| region.biome == Snow;
+            let low = calm.regions.iter().filter(|r| height(r) < 0.02);
             snowy_shores += usize::from(low.filter(snow).count() > 0);
         }
         // The cold of the poles goes down to the shore, on the planets with a low land there.
-        println!("AC-8: snow at sea level on {snowy_shores} planets of 20");
+        println!("AC-8: snow at sea level on {snowy_shores} planets of 20 without wind");
+        println!("AC-8: snow or tundra at sea level on {frozen_shores} planets of 20");
+        assert_eq!(frozen_shores, 20);
         assert!(snowy_shores >= 10, "{snowy_shores} planets");
         for (temperature, tilt) in [(0., 23.), (1., 23.), (0.5, 0.), (0.2, 90.), (0.5, 90.)] {
             for (settings, graph) in planets_under(temperature, tilt) {
@@ -1313,5 +1324,159 @@ mod tests {
         }
         println!("AC-11: {thawed} thaws, {warmed} lands in a warmer zone");
         assert!(thawed > 10_000 && warmed > 10_000, "{thawed}, {warmed}");
+    }
+
+    /// Settings of the app for a planet, with a share of the wind.
+    fn windy_planet(seed: u64, wind: f32) -> MapSettings {
+        MapSettings {
+            wind,
+            ..PLANETS[seed as usize - 1].0
+        }
+    }
+
+    /// Moistures of the corners of the land of a planet.
+    fn land_moistures(graph: &MapGraph) -> Vec<f32> {
+        let land = land_corners(graph).into_iter();
+        land.map(|c| graph.corners[c].moisture).collect()
+    }
+
+    /// Checks that the corners of the land are spread evenly between 0 and 1.
+    fn assert_spread_evenly(graph: &MapGraph, case: &str) {
+        let mut actual = land_moistures(graph);
+        actual.sort_by(f32::total_cmp);
+        let last = (actual.len() - 1) as f32;
+        let expected: Vec<_> = (0..actual.len()).map(|rank| rank as f32 / last).collect();
+        assert_close(&actual, &expected, case);
+    }
+
+    #[test]
+    fn frozen_water_gives_no_rain() {
+        let mut lakes = 0;
+        for seed in SEEDS {
+            let frozen = |wind| {
+                graph(MapSettings {
+                    temperature: 0.,
+                    tilt: 55.,
+                    river_count: 0,
+                    ..windy_planet(seed, wind)
+                })
+            };
+            let windy = frozen(1.);
+            let mut water = windy.regions.iter().filter(|r| r.water);
+            assert!(water.all(|r| r.biome == Ice), "seed {seed}: open water");
+            let dry = land_moistures(&windy).iter().all(|&m| m == 0.);
+            assert!(dry, "seed {seed}: the ice wets the land");
+            assert!(land_regions(&windy).iter().all(|r| r.moisture == 0.));
+            // The same planet gets rain once its water is open.
+            let open = graph(MapSettings {
+                river_count: 0,
+                ..windy_planet(seed, 1.)
+            });
+            assert_spread_evenly(&open, &format!("seed {seed}"));
+
+            // A frozen lake still wets its shores, as much as without any wind.
+            let (mild, calm) = (frozen(0.7), frozen(0.));
+            assert_eq!(moistures(&mild), moistures(&calm), "seed {seed}");
+            let shores = land_corners(&mild).into_iter();
+            let shores: Vec<_> = shores.filter(|&c| touches(&mild, c, is_lake)).collect();
+            let wettest = shores.iter().map(|&c| mild.corners[c].moisture);
+            let wettest = wettest.fold(0., f32::max);
+            assert_eq!(wettest == 1., !shores.is_empty(), "seed {seed}: {wettest}");
+            let land = land_moistures(&mild);
+            let drier = land.len() - shores.len();
+            for &c in &shores {
+                let below = land.iter().filter(|&&m| m < mild.corners[c].moisture);
+                assert!(below.count() >= drier, "seed {seed}: a dry shore");
+            }
+            lakes += usize::from(!shores.is_empty());
+        }
+        assert!(lakes > 5, "only {lakes} planets with a lake");
+    }
+
+    #[test]
+    fn no_wind_keeps_the_moisture_of_a_planet() {
+        for seed in SEEDS {
+            let [calm, mild, strong] = [0., 0.3, 1.].map(|wind| graph(windy_planet(seed, wind)));
+            // The fresh water alone, ranked over the land, and left as it is over the sea.
+            let mut expected = raw_moisture(&calm, 1.);
+            let mut land = land_corners(&calm);
+            land.sort_by(|&a, &b| expected[a].total_cmp(&expected[b]));
+            let last = (land.len() - 1) as f32;
+            for (rank, c) in land.into_iter().enumerate() {
+                expected[c] = rank as f32 / last;
+            }
+            assert_eq!(moistures(&calm), expected, "seed {seed}");
+
+            for (graph, wind) in [(&calm, 0.), (&mild, 0.3), (&strong, 1.)] {
+                assert_spread_evenly(graph, &format!("seed {seed}, wind {wind}"));
+            }
+            // The stronger the wind, the farther from that moisture.
+            let gap = |windy: &MapGraph| {
+                let gaps = calm.regions.iter().zip(&windy.regions);
+                let gaps = gaps.map(|(a, b)| (a.moisture - b.moisture).abs());
+                gaps.sum::<f32>() / calm.regions.len() as f32
+            };
+            let (mild, strong) = (gap(&mild), gap(&strong));
+            assert!(
+                0.01 < mild && mild < strong,
+                "seed {seed}: {mild}, {strong}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_seed_alone_decides_the_climate() {
+        let climate = |graph: &MapGraph| {
+            let regions = graph.regions.iter();
+            let regions = regions.map(|r| (r.temperature, r.moisture, r.biome));
+            (regions.collect::<Vec<_>>(), moistures(graph))
+        };
+        let mut seen = vec![];
+        for seed in [1, 2, 3, 12345] {
+            // The rain is the only moisture: without it, there would be none to compare.
+            let settings = MapSettings {
+                river_count: 0,
+                seed,
+                ..windy_planet(1, 1.)
+            };
+            let [first, again] = std::thread::scope(|scope| {
+                let twice = [(); 2].map(|()| scope.spawn(|| climate(&graph(settings))));
+                twice.map(|thread| thread.join().unwrap())
+            });
+            assert!(first == again, "seed {seed}");
+            let wet = first.0.iter().filter(|r| r.1 > 0.5).count();
+            assert!(wet > 200, "seed {seed}: {wet} wet regions");
+            assert!(!seen.contains(&first), "seed {seed}: the seed is ignored");
+            seen.push(first);
+        }
+    }
+
+    #[test]
+    fn the_moisture_of_a_planet_follows_its_rain_above_its_sea_level() {
+        for sea_level in [0.4, 0.5, 0.6] {
+            let settings = MapSettings {
+                sea_level,
+                river_count: 0,
+                ..windy_planet(1, 1.)
+            };
+            let graph = graph(settings);
+            // The elevations are final: the rain is that of the generation.
+            let rain = planet_rainfall(&graph, sea_level);
+            let mut land = land_corners(&graph);
+            land.sort_by(|&a, &b| {
+                graph.corners[a]
+                    .moisture
+                    .total_cmp(&graph.corners[b].moisture)
+            });
+            let rain: Vec<_> = land
+                .iter()
+                .map(|&c| corner_rain(&graph, &rain, c))
+                .collect();
+            assert!(rain.is_sorted(), "sea level {sea_level}");
+            assert!(
+                rain[0] < rain[rain.len() / 2],
+                "sea level {sea_level}: no rain"
+            );
+        }
     }
 }

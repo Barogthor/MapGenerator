@@ -417,11 +417,11 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         CONTINENT_SHARES,
     ));
     ui.end_row();
-    // No wind blows on a planet, and a flat map has no latitudes.
+    ui.add(label("Wind"));
+    ui.add(percentage_slider(&mut state.settings.wind, WINDS));
+    ui.end_row();
+    // The latitudes decide the direction of the wind on a planet, and a flat map has none.
     if flat {
-        ui.add(label("Wind"));
-        ui.add(percentage_slider(&mut state.settings.wind, WINDS));
-        ui.end_row();
         ui.add(label("Wind to"));
         ui.add(
             egui::Slider::new(&mut state.settings.wind_angle, WIND_ANGLES)
@@ -621,7 +621,7 @@ fn compass_direction(angle: f32, heading: f32) -> egui::Vec2 {
 /// with the `heading: f32` of the gaze, in radians clockwise from the north: 0 from above.
 /// Its arrow follows the wind of the `drawn: &MapSettings` of the map, when it has one; a
 /// faint one shows that of the `next: &MapSettings` generation while it differs. A planet
-/// has neither wind nor compass.
+/// has no compass: its winds blow in every direction.
 pub fn show_compass(
     egui: &Context,
     free: Rect,
@@ -1017,13 +1017,12 @@ mod tests {
     #[test]
     fn the_planet_hides_what_only_a_flat_map_uses() {
         /// Rows of the settings a planet has no use for, with the choices of the display.
-        const FLAT_ONLY: [&str; 7] = [
+        const FLAT_ONLY: [&str; 6] = [
             "Display:",
             "2D",
             "3D",
             "Distance:",
             "Reshaping:",
-            "Wind:",
             "Wind to:",
         ];
         // Settings whose values are told apart from the default ones, and from each other.
@@ -1048,7 +1047,8 @@ mod tests {
 
         // A flat map offers both shapes, and everything it uses.
         let flat = shapes_of(State { ..state });
-        for label in ["Shape:", "Flat", "Planet"].into_iter().chain(FLAT_ONLY) {
+        let offered = ["Shape:", "Flat", "Planet", "Wind:"];
+        for label in offered.into_iter().chain(FLAT_ONLY) {
             assert!(height(&flat, label).is_some(), "flat: no {label}");
         }
         let (shape, flat_choice) = (height(&flat, "Shape:"), height(&flat, "Flat"));
@@ -1136,7 +1136,7 @@ mod tests {
         }
         assert!(on_row(&back, "Wind:", "37 %") && on_row(&back, "Wind to:", "135°"));
 
-        // The compass tells the wind: a planet on display has neither.
+        // The compass tells the direction of the wind, which a planet does not have.
         let on_planet = MapSettings {
             shape: MapShape::Planet,
             ..before
@@ -1144,11 +1144,53 @@ mod tests {
         assert!(!compass(0., before, before).is_empty());
         assert!(compass(0., on_planet, on_planet).is_empty());
         assert!(compass(0., on_planet, before).is_empty());
-        // No wind is to come on the planet asked for either.
+        // Nor does the wind to come on the planet asked for.
         let tips = arrows(&compass(0., before, on_planet));
         assert!(tips.len() == 1 && tips[0].1.a() == 255, "{tips:?}");
         let calm = MapSettings { wind: 0., ..before };
         assert!(arrows(&compass(0., calm, on_planet)).is_empty());
+    }
+
+    #[test]
+    fn the_planet_offers_its_wind() {
+        let on_row = |shapes: &[Shape], label: &str, value: &str| {
+            let row = height(shapes, label).unwrap_or_else(|| panic!("no {label}"));
+            shapes.iter().any(|shape| match shape {
+                Shape::Text(text) if text.galley.text() == value => {
+                    (shape.visual_bounding_rect().center().y - row).abs() < 4.
+                }
+                _ => false,
+            })
+        };
+        for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
+            for (wind, percentage) in [(0., "0 %"), (0.37, "37 %"), (1., "100 %")] {
+                let mut state = State {
+                    shown: MapShape::Planet,
+                    ..State::default()
+                };
+                state.settings.shape = MapShape::Planet;
+                state.settings.relief = relief;
+                state.settings.wind = wind;
+                state.settings.wind_angle = 135.;
+                let settings = state.settings;
+                let planet = shapes_of(State { ..state });
+                let case = format!("{relief:?}, {percentage}");
+                assert!(on_row(&planet, "Wind:", percentage), "{case}");
+                // With the settings of the climate, in the window, and without a direction.
+                let rows = ["Continents:", "Wind:", "Temperature:", "Tilt:"];
+                let rows = rows.map(|label| height(&planet, label).expect(label));
+                assert!(rows.is_sorted_by(|a, b| a < b), "{case}: {rows:?}");
+                assert!(rows[3] < 680., "{case}: {rows:?}");
+                assert_eq!(height(&planet, "Wind to:"), None, "{case}");
+                assert!(compass(0., settings, settings).is_empty(), "{case}");
+                // The same wind on a flat map, then back on the planet.
+                let flat = click(state, "Flat");
+                let shapes = shapes_of(State { ..flat });
+                assert!(on_row(&shapes, "Wind:", percentage), "{case}");
+                assert!(on_row(&shapes, "Wind to:", "135°"), "{case}");
+                assert_eq!(click(flat, "Planet").settings, settings, "{case}");
+            }
+        }
     }
 
     #[test]
@@ -1371,7 +1413,7 @@ mod tests {
         assert!((share - volcanoes[0]).abs() < 4., "50 % is on another row");
         // Nothing of what only a flat map uses.
         let flat_only = ["Distance:", "Reshaping:"];
-        for label in flat_only.into_iter().chain(["Wind:", "Display:"]) {
+        for label in flat_only.into_iter().chain(["Wind to:", "Display:"]) {
             assert_eq!(height(&planet, label), None, "planet with plates: {label}");
         }
         // The legend of the boundaries tells what the globe shows.

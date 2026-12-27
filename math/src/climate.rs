@@ -3,7 +3,7 @@
 
 use std::ops::RangeInclusive;
 
-use crate::graph::MapGraph;
+use crate::graph::{MapGraph, Region};
 use crate::map::MapSettings;
 
 /// Global temperatures offered to the user, see `MapSettings::temperature`.
@@ -44,6 +44,12 @@ fn insolation(sin_latitude: f32, tilt: f32) -> f32 {
     1. - 0.625 * tilt * legendre(sin_latitude.powi(2))
 }
 
+/// Returns the sine of the latitude of a `Region` of a planet, as a `f32`: negative in the
+/// south.
+pub(crate) fn sin_latitude(region: &Region) -> f32 {
+    region.site.z / region.site.norm()
+}
+
 /// Temperature of a place, as a `f32` in `[0, 1]`, from the sine of its latitude and its
 /// `height: f32` above the sea, in units of elevation.
 fn temperature(sin_latitude: f32, height: f32, settings: &MapSettings) -> f32 {
@@ -61,23 +67,21 @@ pub(crate) fn assign_temperature(graph: &mut MapGraph, settings: &MapSettings) {
         } else {
             (region.elevation - settings.sea_level).max(0.)
         };
-        let sin_latitude = region.site.z / region.site.norm();
-        region.temperature = temperature(sin_latitude, height, settings);
+        region.temperature = temperature(sin_latitude(region), height, settings);
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::biomes::assign_biomes;
-    use crate::graph::Region;
+    use crate::biomes::{assign_biomes, assign_moisture};
     use crate::map::{new_map, region_color, MapShape, ReliefSource};
     use crate::Boundary;
     use nalgebra_glm::Vec2;
     use std::sync::LazyLock;
 
     /// Settings of the app, for a planet of size 64.
-    fn settings(seed: u64) -> MapSettings {
+    pub(crate) fn settings(seed: u64) -> MapSettings {
         MapSettings {
             seed,
             shape: MapShape::Planet,
@@ -90,7 +94,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn generate(settings: MapSettings) -> MapGraph {
+    pub(crate) fn generate(settings: MapSettings) -> MapGraph {
         let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
         new_map(boundary, settings).graph().clone()
     }
@@ -105,11 +109,12 @@ pub(crate) mod tests {
         })
     });
 
-    /// The same planet under another climate: only the temperature is assigned again, then
-    /// the biomes and their colors.
+    /// The same planet under another climate: only the temperature is assigned again, then the
+    /// moisture, as the ice gives no rain, the biomes and their colors.
     pub(crate) fn under(graph: &MapGraph, settings: MapSettings) -> MapGraph {
         let mut graph = graph.clone();
         assign_temperature(&mut graph, &settings);
+        assign_moisture(&mut graph, &settings);
         assign_biomes(&mut graph, settings.shape);
         for region in &mut graph.regions {
             region.color = region_color(region, settings.sea_level).into();

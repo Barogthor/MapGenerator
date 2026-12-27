@@ -57,7 +57,7 @@ pub enum MapShape {
     #[default]
     Flat,
     /// A sphere of radius `PLANET_RADIUS`, without any border: neither distance nor
-    /// reshaping shapes its noise, and no wind blows on it.
+    /// reshaping shapes its noise, and its winds blow in bands of latitude.
     Planet,
 }
 
@@ -110,11 +110,10 @@ pub struct MapSettings {
     pub hotspot_count: usize,
     /// Share of the moisture brought by the rain of the prevailing wind, in `WINDS`; the
     /// rest spreads from the lakes and the rivers. Null, there is no wind; without fresh
-    /// water, any other share gives the same map, since the rain is the only moisture. No
-    /// wind blows on a planet.
+    /// water, any other share gives the same map, since the rain is the only moisture.
     pub wind: f32,
     /// Direction the wind blows towards, in `WIND_ANGLES`: degrees counterclockwise from
-    /// the east.
+    /// the east. Not used on a planet, whose latitudes decide it.
     pub wind_angle: f32,
     /// Global temperature, in `TEMPERATURES`: the higher, the warmer every cell. Only used
     /// on a planet, like `tilt`.
