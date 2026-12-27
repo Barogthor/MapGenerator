@@ -25,7 +25,7 @@ pub const TEMPERATURE_SCALE: RangeInclusive<f32> = 0.1..=1.2;
 pub const FREEZING: f32 = 0.64;
 
 // Even the most extreme climates stay on `TEMPERATURE_SCALE` without being cut, for an
-// elevation up to 1 and any sea level: warming the planet or climbing always changes the
+// elevation up to 1 and any sea level from 0 to 1: warming the planet or climbing always changes the
 // temperature.
 
 /// Temperature without any sun nor global temperature, at sea level.

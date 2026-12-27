@@ -321,7 +321,7 @@ mod tests {
         assert!(b > r + 0.1, "the ice is not blue");
         let [r, _, b] = temperature_color(FREEZING + 0.1);
         assert!(r > b + 0.1, "the heat is not red");
-        for other in [0., 1.] {
+        for other in [*TEMPERATURE_SCALE.start(), 1.] {
             let gap = luminance(temperature_color(FREEZING)) - luminance(temperature_color(other));
             assert!(gap > 1., "the freezing point is lost: {gap}");
         }
@@ -342,7 +342,7 @@ mod tests {
     fn the_temperature_view_covers_every_climate() {
         let (coldest, hottest) = (*TEMPERATURE_SCALE.start(), *TEMPERATURE_SCALE.end());
         assert_eq!((coldest, hottest), (0.1, 1.2));
-        // The same gradient as from 0 to 1, over the whole scale: no color comes back.
+        // A gradient over the whole scale: no step stands out, and no color comes back.
         let steps = ((hottest - coldest) * 100.).round() as usize;
         let at = |step: usize| temperature_color(coldest + step as f32 / 100.);
         let colors: Vec<_> = (0..=steps).map(at).collect();
