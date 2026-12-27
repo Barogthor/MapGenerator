@@ -209,6 +209,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
                 mesh.layers.len(),
                 mesh.sites.len(),
                 mesh.outlines.vertices.len(),
+                mesh.winds.len(),
             ];
             let indices = [mesh.ground.indices.len(), mesh.outlines.indices.len()];
             let bytes = vertices.iter().sum::<usize>() * size_of::<VertexColor>()
@@ -256,7 +257,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
             println!(
                 "{name} {view:?}: mesh {built:.0?}, upload {uploaded:.0?} (view only: {colors_built:.0?} \
                  and {colors_uploaded:.0?}), frame {:.1?}; vertices: \
-                 ground {} (+{} indices), layers {}, sites {}, outlines {} (+{} indices): {} MB",
+                 ground {} (+{} indices), layers {}, sites {}, outlines {} (+{} indices), winds {}: {} MB",
                 frames[frames.len() / 2],
                 vertices[0],
                 indices[0],
@@ -264,6 +265,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
                 vertices[2],
                 vertices[3],
                 indices[1],
+                vertices[4],
                 bytes / 1_000_000,
             );
         }

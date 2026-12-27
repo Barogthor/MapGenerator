@@ -92,7 +92,7 @@ const PASSES: usize = 15;
 /// Returns the direction the wind of a planet blows towards at a `site: Vec3`, as a unit
 /// `Vec3` tangent to the sphere: as much along the parallel as along the meridian, to the
 /// east and the pole between 30° and 60°, to the west and the equator elsewhere.
-fn planet_wind(site: Vec3) -> Vec3 {
+pub fn planet_wind(site: Vec3) -> Vec3 {
     let up = site.normalize();
     // The very poles have no east: any direction leads away from them.
     let east = vec3(-up.y, up.x, 0.).try_normalize(0.);

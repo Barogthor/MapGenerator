@@ -129,6 +129,9 @@ pub struct State {
     pub show_sites: bool,
     /// Whether the edges of the cells and the frame of the map are drawn.
     pub show_outlines: bool,
+    /// Whether the arrows of the wind are drawn over a planet: kept while a flat map, which
+    /// has none, is shown.
+    pub show_winds: bool,
     /// What the colors of the map stand for.
     pub view: View,
     /// Whether the map is shown in relief (3D) or from above (2D).
@@ -152,6 +155,7 @@ impl Default for State {
             quit: false,
             show_sites: false,
             show_outlines: true,
+            show_winds: false,
             view: View::default(),
             in_relief: false,
             regenerate: false,
@@ -346,11 +350,15 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Background"));
     ui.color_edit_button_rgba_unmultiplied(&mut state.background_color);
     ui.end_row();
-    ui.add(label("Show sites"));
-    ui.checkbox(&mut state.show_sites, "");
-    ui.end_row();
-    ui.add(label("Outlines"));
-    ui.checkbox(&mut state.show_outlines, "");
+    // On a single row: the legends have no room left for another one.
+    ui.add(label("Show"));
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut state.show_sites, "Sites");
+        ui.checkbox(&mut state.show_outlines, "Outlines");
+        if state.shown == MapShape::Planet {
+            ui.checkbox(&mut state.show_winds, "Winds");
+        }
+    });
     ui.end_row();
     ui.add(label("View"));
     ui.horizontal(|ui| {
@@ -1198,6 +1206,84 @@ mod tests {
                 assert_eq!(click(flat, "Planet").settings, settings, "{case}");
             }
         }
+    }
+
+    #[test]
+    fn the_planet_offers_its_arrows() {
+        use background::Job;
+        use mesh::MapMesh;
+        use std::sync::Arc;
+
+        // Only once a planet is on display, whatever the shape asked for.
+        for shape in [MapShape::Flat, MapShape::Planet] {
+            for (shown, offered) in [(MapShape::Flat, false), (MapShape::Planet, true)] {
+                let mut state = State {
+                    shown,
+                    ..State::default()
+                };
+                state.settings.shape = shape;
+                assert!(!state.show_winds, "shown before the user asks");
+                let shapes = shapes_of(state);
+                let case = format!("{shown:?} shown, {shape:?} asked for");
+                assert_eq!(height(&shapes, "Winds").is_some(), offered, "{case}");
+                // All on one row, which leaves the others their room.
+                let row = height(&shapes, "Show:").expect("no Show:");
+                let boxes = ["Sites", "Outlines", "Winds"];
+                for label in &boxes[..if offered { 3 } else { 2 }] {
+                    let on = height(&shapes, label).unwrap_or_else(|| panic!("{case}: no {label}"));
+                    assert!((on - row).abs() < 4., "{case}: {label} on another row");
+                }
+            }
+        }
+
+        // The box, and nothing else: the planet on display already has its arrows.
+        let settings = MapSettings {
+            shape: MapShape::Planet,
+            size: 64,
+            ..State::default().settings
+        };
+        let boundary = math::Boundary::from_top_left(math::glm::vec2(-32., 32.), 64., 64.);
+        let planet = Arc::new(math::map::new_map(boundary, settings));
+        let planet_shown = || State {
+            shown: MapShape::Planet,
+            settings,
+            ..State::default()
+        };
+        let mut ticked = click(planet_shown(), "Winds");
+        assert!(ticked.show_winds && !ticked.regenerate);
+        assert!(ticked.show_outlines && !ticked.show_sites);
+        assert_eq!(ticked.settings, settings);
+        let drawn = (ticked.view, ticked.in_relief);
+        let job = Job::next(&mut ticked, &planet, drawn);
+        assert!(job.is_none(), "the worker is asked for the arrows");
+        // The same ones in every view: switching it leaves them on the graphics card.
+        let arrows = |view| -> Vec<_> {
+            let winds = MapMesh::new(&planet, view, false).winds;
+            winds.iter().map(|v| (v.position, v.color)).collect()
+        };
+        let biomes = arrows(View::Biomes);
+        assert!(!biomes.is_empty(), "no arrow");
+        for view in View::offered(MapShape::Planet) {
+            assert!(arrows(view) == biomes, "other arrows in {view:?}");
+        }
+        // The other boxes are still their own.
+        let sites = click(planet_shown(), "Sites");
+        assert!(sites.show_sites && sites.show_outlines && !sites.show_winds);
+        let outlines = click(planet_shown(), "Outlines");
+        assert!(!outlines.show_outlines && !outlines.show_sites && !outlines.show_winds);
+
+        // Its value stays while a flat map is shown, then it is unticked the same way.
+        let flat = State {
+            shown: MapShape::Flat,
+            ..ticked
+        };
+        let flat = click(click(flat, "Flat"), "Planet");
+        assert!(flat.show_winds, "the value is lost");
+        let back = State {
+            shown: MapShape::Planet,
+            ..flat
+        };
+        assert!(!click(back, "Winds").show_winds);
     }
 
     #[test]
