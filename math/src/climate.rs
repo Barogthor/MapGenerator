@@ -115,7 +115,7 @@ pub(crate) mod tests {
         let mut graph = graph.clone();
         assign_temperature(&mut graph, &settings);
         assign_moisture(&mut graph, &settings);
-        assign_biomes(&mut graph, settings.shape);
+        assign_biomes(&mut graph, &settings);
         for region in &mut graph.regions {
             region.color = region_color(region, settings.sea_level).into();
         }

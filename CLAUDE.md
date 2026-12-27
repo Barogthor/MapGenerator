@@ -79,7 +79,7 @@ It should inspire itself with architecture coming from game engines to optimize 
 - `rivers.rs` - `Drainage`: way of the water down to the ocean, shared with the erosion; rivers flowing from the highlands, never straight into the ocean
 - `wind.rs` - Rain of the prevailing wind: the air fills up over the water and empties over the land, faster up the slopes, leaving the land behind a relief dry; a flat map has one direction and one pass, a planet has winds in bands of latitude (to the west and the equator, but to the east and the pole between 30° and 60°) and 15 passes in the order of the wind, where the frozen water gives nothing to the air
 - `climate.rs` - Temperature of the cells of a planet, between 0 and 1, from the yearly insolation of their latitude (the axis is z, the tilt moves the cold), the global temperature and their height above the sea; `FREEZING` is where the water freezes. A flat map has none
-- `biomes.rs` - Moisture from the fresh water and the rain of the wind, then biomes and their colors: the zone of the land comes from the rank of its elevation on a flat map and from its temperature on a planet, where under `FREEZING` the ocean and the lakes are ice, and the land snow or tundra
+- `biomes.rs` - Moisture from the fresh water and the rain of the wind, then biomes and their colors: the zone of the land comes from the rank of its elevation on a flat map and from its temperature on a planet, where under `FREEZING` the ocean and the lakes are ice, and the land snow where it is wet or on a mountain (a steep relief, not a high plateau), tundra elsewhere
 - `color.rs` - Color types and presets
 
 **Rendering System (main crate):**
