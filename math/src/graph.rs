@@ -82,7 +82,7 @@ pub struct Corner {
     pub river_flow: u32,
     /// For a corner of the land, its rank from the driest (0) to the wettest (1).
     /// Elsewhere, 1 on fresh water and less with each step away from it. Always 0
-    /// on a map without fresh water or wind.
+    /// on a map without fresh water or rain.
     pub moisture: f32,
 }
 

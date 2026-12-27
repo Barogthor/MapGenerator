@@ -1075,7 +1075,9 @@ mod tests {
             assert!(rows.iter().all(|&count| count > 20), "{case}: {rows:?}");
             // The wind off the ice leaves these shores dry, of tundra: the snow needs none.
             let low = graph.regions.iter().filter(|r| height(r) < 0.02);
-            let frozen = |region: &&Region| [Snow, Tundra].contains(&region.biome);
+            let frozen = |region: &&Region| {
+                region.temperature < FREEZING && [Snow, Tundra].contains(&region.biome)
+            };
             frozen_shores += usize::from(low.filter(frozen).count() > 0);
             let calm = self::graph(windy_planet(settings.seed, 0.));
             check_land_of_a_planet(&calm, &format!("{case}, no wind"));
