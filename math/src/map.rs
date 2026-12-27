@@ -664,18 +664,13 @@ mod tests {
         })
     }
 
-    /// Settings of the app with its wind, for a flat map or a planet of size 64.
+    /// Settings of the app for a flat map or a planet of size 64, with its wind. The wind
+    /// blows across a flat map, towards a direction of the test; a planet has its own.
     fn windy(seed: u64, shape: MapShape) -> MapSettings {
         MapSettings {
-            seed,
             shape,
-            relief: ReliefSource::Tectonic,
-            erosion: 1.,
-            volcano_share: 0.5,
-            hotspot_count: 3,
-            wind: 0.7,
             wind_angle: 30.,
-            ..MapSettings::default()
+            ..crate::climate::tests::settings(seed)
         }
     }
 
