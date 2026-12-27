@@ -345,6 +345,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "the climate is out of range")]
     fn the_generation_refuses_a_sunlight_out_of_range() {
         generate(MapSettings {
