@@ -145,8 +145,9 @@ const MOUNTAIN_RELIEF: f32 = 0.2;
 
 /// Sets the `moisture` of every corner and region of a `MapGraph` whose water
 /// and rivers are assigned, and the temperature too on a planet, from its `MapSettings`.
-/// With fresh water or rain, the corners of the land are spread evenly over `[0, 1]`, so
-/// that any map has as much dry land as wet land.
+/// With rain, or with fresh water and a wind below 1, the corners of the land are spread
+/// evenly over `[0, 1]`: as much dry land as wet land. Otherwise it is all dry, like a planet
+/// whose water is all frozen under a wind of 1, whatever its lakes and rivers.
 pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
     let mut moisture = raw_moisture(graph, settings.cell_side());
     let mut land: Vec<_> = (0..moisture.len())
