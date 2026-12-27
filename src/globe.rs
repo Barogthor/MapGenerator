@@ -312,7 +312,7 @@ impl<'a> Globe<'a> {
                 ];
                 self.drape(&shapes.concat())
             }
-            View::Biomes | View::Elevation => self.rivers(cell_side),
+            View::Biomes | View::Elevation | View::Temperature => self.rivers(cell_side),
         }
     }
 
@@ -611,6 +611,7 @@ pub(crate) mod tests {
 
     use math::biomes::{Biome, FRESH_WATER_COLOR};
     use math::boundaries::BoundaryKind;
+    use math::climate::FREEZING;
     use math::color::PresetColors;
     use math::glm::{Vec2, Vec3};
     use math::graph::MapGraph;
@@ -623,7 +624,7 @@ pub(crate) mod tests {
     use crate::edges::EdgeLines;
     use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
-    use crate::view::{boundary_color, volcano_color, View};
+    use crate::view::{boundary_color, temperature_color, volcano_color, View};
     use crate::VertexColor;
 
     /// A planet raised by its plates, then worn by the water, without any volcano: their
@@ -1080,6 +1081,67 @@ pub(crate) mod tests {
             "{active} and {extinct} marks"
         );
         assert!(hidden > 0, "every volcano is out of the water");
+    }
+
+    #[test]
+    fn the_ice_shows_on_the_globe() {
+        let planet = |seed, temperature, tilt| {
+            let settings = MapSettings {
+                temperature,
+                tilt,
+                ..*volcanic_planet(seed, 64).settings()
+            };
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            new_map(boundary, settings)
+        };
+        let ice: [f32; 3] = Biome::Ice.color().into();
+        let gap = |color: [f32; 3], other: [f32; 3]| (Vec3::from(color) - Vec3::from(other)).amax();
+        let (mut frozen, mut craters) = (0, 0);
+        for (seed, temperature, tilt) in [(1, 0.5, 23.), (2, 0.5, 23.), (3, 0.2, 90.)] {
+            let map = planet(seed, temperature, tilt);
+            let name = name(&map);
+            let regions = &map.graph().regions;
+            let mesh = MapMesh::new(&map, View::Biomes, true);
+            for (region, fan) in regions.iter().zip(fans(&map, &mesh.ground)) {
+                let cold = region.water && region.temperature < FREEZING;
+                // The light leaves the color of the ice on its site, whatever its depth.
+                let shown = gap(fan[0].color, ice) < 0.01;
+                assert_eq!(shown, cold, "{name}: {:?}, {region:?}", fan[0].color);
+                if !cold {
+                    continue;
+                }
+                frozen += 1;
+                for vertex in &fan {
+                    let above = position(vertex).norm() - PLANET_RADIUS;
+                    assert!(above.abs() < 1e-3, "{name}: ice {above} over the sea");
+                }
+            }
+            // The climate leaves the rivers, the craters and the layers of the plates alone.
+            let warm = planet(seed, 1., tilt);
+            let raw = |map: &Map, view| -> Vec<_> {
+                let layers = MapMesh::new(map, view, true).layers;
+                layers.iter().map(|v| (v.position, v.color)).collect()
+            };
+            for view in [View::Biomes, View::Plates] {
+                assert!(!raw(&map, view).is_empty(), "{name}: {view:?}");
+                assert!(raw(&map, view) == raw(&warm, view), "{name}: {view:?}");
+            }
+            for (region, warm) in regions.iter().zip(&warm.graph().regions) {
+                let crater = region.biome == Biome::Lava;
+                assert_eq!(crater, warm.biome == Biome::Lava, "{name}: {region:?}");
+                craters += usize::from(crater);
+            }
+        }
+        println!("AC-12: {frozen} cells of ice, {craters} craters");
+        assert!(frozen > 1000 && craters > 2, "{frozen}, {craters}");
+
+        // Told apart from every other biome, the snow and the lakes above all.
+        for biome in Biome::ALL.into_iter().filter(|&b| b != Biome::Ice) {
+            let gap = gap(biome.color().into(), ice);
+            assert!(gap > 0.15, "the ice looks like {biome:?}: {gap}");
+        }
+        let gap = gap(temperature_color(FREEZING), ice);
+        assert!(gap > 0.15, "the ice looks like the freezing point: {gap}");
     }
 
     /// The marks do not depend on where the plates raise their volcanoes: at both poles,

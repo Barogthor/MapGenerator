@@ -42,18 +42,23 @@ impl Job {
     /// Returns the `Job` the interface asks for, if any: another map when
     /// `State::regenerate`, taken here, from `State::settings`, or the `shown: &Arc<Map>` in the view and the
     /// display of the `State` when they differ from the `drawn: (View, bool)` ones. A planet
-    /// is a globe in every display.
+    /// is a globe in every display, and a view the map does not offer is the default one.
     pub fn next(state: &mut State, shown: &Arc<Map>, drawn: (View, bool)) -> Option<Self> {
         let same_display = shown.settings().shape == MapShape::Planet || state.in_relief == drawn.1;
-        if !state.regenerate && state.view == drawn.0 && same_display {
+        let settings = state.regenerate.then_some(state.settings);
+        // The interface only leaves a view the next map does not offer once it is shown.
+        let view = state
+            .view
+            .on(settings.as_ref().unwrap_or(shown.settings()).shape);
+        if settings.is_none() && view == drawn.0 && same_display {
             return None;
         }
-        let settings = std::mem::take(&mut state.regenerate).then_some(state.settings);
+        state.regenerate = false;
         Some(Self {
             map: shown.clone(),
             colors_only: settings.is_none() && same_display,
             settings,
-            view: state.view,
+            view,
             in_relief: state.in_relief,
         })
     }
@@ -82,8 +87,9 @@ impl Built {
     /// is, but the `shown: &Arc<Map>` drawn again is not once the `State` asks for
     /// another view or display than the one it was built for.
     pub fn is_wanted(&self, state: &State, shown: &Arc<Map>) -> bool {
+        let shape = shown.settings().shape;
         !Arc::ptr_eq(&self.map, shown)
-            || (self.view, self.in_relief) == (state.view, state.in_relief)
+            || (self.view, self.in_relief) == (state.view.on(shape), state.in_relief)
     }
 }
 
@@ -422,6 +428,93 @@ mod tests {
         let built = run(&mut worker, job);
         assert!(matches!(built.drawing, Drawing::Colors(_)));
         assert!(built.is_wanted(&asked, &planet));
+    }
+
+    #[test]
+    fn the_planet_offers_its_climate_by_its_colors_alone() {
+        let mut worker = Worker::default();
+        let flat = map();
+        let settings = MapSettings {
+            shape: MapShape::Planet,
+            ..MapSettings::default()
+        };
+        let planet = Arc::new(flat.regenerate(settings));
+
+        // From another view to the temperature: nothing else than colors.
+        let mut asked = state(View::Temperature, false);
+        asked.settings = settings;
+        asked.shown = MapShape::Planet;
+        let job = Job::next(&mut asked, &planet, (View::Biomes, false)).unwrap();
+        assert_eq!(job.view, View::Temperature);
+        assert!(job.settings.is_none() && job.colors_only);
+        let built = run(&mut worker, job);
+        assert!(Arc::ptr_eq(&built.map, &planet) && built.is_wanted(&asked, &planet));
+        let Drawing::Colors(colors) = &built.drawing else {
+            panic!("the whole globe was built again");
+        };
+        // The middle of each cell, land or water, has the hue of its temperature: the light
+        // only changes how bright it is, except on the slopes where it saturates a channel.
+        let hue = |[r, g, b]: [f32; 3]| math::glm::vec3(r, g, b).normalize();
+        let (mut middle, mut cells, mut land) = (0, vec![], 0);
+        for region in &planet.graph().regions {
+            let shown = colors.ground[middle].color;
+            middle += 1 + 4 * region.corners.len();
+            let expected = crate::view::temperature_color(region.temperature);
+            assert!(expected != [0.; 3] && shown != [0.; 3], "no color");
+            if region.is_land() && shown.contains(&1.) {
+                continue;
+            }
+            let gap = (hue(shown) - hue(expected)).norm();
+            assert!(gap < 1e-3, "{shown:?}, not {expected:?}");
+            land += usize::from(region.is_land());
+            cells.push(region.temperature);
+        }
+        assert_eq!(middle, colors.ground.len());
+        assert!(land > 500, "{land} lands");
+        cells.sort_by(f32::total_cmp);
+        assert!(cells.len() > 500 && cells[cells.len() - 1] - cells[0] > 0.1);
+
+        // A flat map asked for from this view is drawn with its biomes at once, and nothing
+        // follows, even before the interface has gone back to them.
+        asked.settings.shape = MapShape::Flat;
+        asked.regenerate = true;
+        let drawn = (View::Temperature, false);
+        let job = Job::next(&mut asked, &planet, drawn).unwrap();
+        assert_eq!(job.view, View::Biomes);
+        let built = run(&mut worker, job);
+        assert_eq!(built.view, View::Biomes);
+        assert!(built.is_wanted(&asked, &planet));
+        assert_eq!(asked.view, View::Temperature, "the planet is still shown");
+        assert!(Job::next(&mut asked, &built.map, (built.view, built.in_relief)).is_none());
+        // Even when another view was on display meanwhile: its biomes are wanted, not drawn
+        // over and over.
+        let flat = built.map.clone();
+        let job = Job::next(&mut asked, &flat, (View::Elevation, false)).unwrap();
+        assert!(job.view == View::Biomes && job.colors_only);
+        let built = run(&mut worker, job);
+        assert!(built.is_wanted(&asked, &flat), "the biomes are drawn again");
+        // While a planet asked for from this view keeps it.
+        asked.settings.shape = MapShape::Planet;
+        asked.regenerate = true;
+        let job = Job::next(&mut asked, &planet, drawn).unwrap();
+        assert_eq!(job.view, View::Temperature);
+    }
+
+    #[test]
+    fn the_planet_offers_its_sunlight_to_the_next_generation() {
+        let mut asked = state(View::Temperature, false);
+        asked.settings = MapSettings {
+            shape: MapShape::Planet,
+            sunlight: 0.5,
+            ..MapSettings::default()
+        };
+        asked.regenerate = true;
+        let job = Job::next(&mut asked, &map(), (View::Biomes, false)).unwrap();
+        let built = run(&mut Worker::default(), job);
+        assert_eq!(built.map.settings().sunlight, 0.5);
+        // Its equator is frozen, unlike that of any planet in full sunlight.
+        let mut regions = built.map.graph().regions.iter();
+        assert!(regions.all(|r| r.temperature < math::climate::FREEZING));
     }
 
     #[test]

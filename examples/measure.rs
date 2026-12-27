@@ -4,7 +4,8 @@
 //! The arguments are the size, the shape (`flat`, `planet` or `both`, the default) and the
 //! number of passes timing the generation and the vertices of the view of the biomes. With
 //! both shapes, each pass times the planet and the flat map one after the other, as the
-//! times of a machine vary from a pass to the next: only their ratios mean something.
+//! times of a machine vary from a pass to the next: only their ratios mean something. A
+//! planet is then timed with and without its wind in the same way, to tell what its rain costs.
 //!
 //! The frames only count the time of the graphics card for the map, without the
 //! interface, and the uploads vary a lot from a run to the next: orders of magnitude.
@@ -43,6 +44,15 @@ fn median(times: &[f64]) -> f64 {
     times[times.len() / 2]
 }
 
+/// Ratios of two series of times, pass by pass, as both were timed one after the other.
+fn ratios(times: &[f64], base: &[f64]) -> Vec<f64> {
+    times
+        .iter()
+        .zip(base)
+        .map(|(time, base)| time / base)
+        .collect()
+}
+
 /// Times of a shape over the passes, in milliseconds: the generation of the map, then the
 /// vertices of the view of the biomes, in relief for a flat map.
 #[derive(Default)]
@@ -76,6 +86,33 @@ impl Times {
     }
 }
 
+/// Prints what the wind of the settings adds to the generation of a map: each pass times
+/// the map with it and without any, one after the other, each one first in turn.
+fn measure_wind(settings: MapSettings, passes: usize) {
+    let mut times = [vec![], vec![]];
+    for pass in 0..passes {
+        for i in [pass % 2, 1 - pass % 2] {
+            let wind = if i == 0 { settings.wind } else { 0. };
+            let start = Instant::now();
+            std::hint::black_box(new_map(boundary(), MapSettings { wind, ..settings }));
+            times[i].push(milliseconds(start.elapsed()));
+        }
+    }
+    let [windy, calm] = &times;
+    let ratios = ratios(windy, calm);
+    println!(
+        "size {}, {:?} with a wind of {} over none: generation {ratios:.2?}, median {:.2}, \
+         of the medians {:.2} ({:.0} ms over {:.0} ms)",
+        settings.size,
+        settings.shape,
+        settings.wind,
+        median(&ratios),
+        median(windy) / median(calm),
+        median(windy),
+        median(calm),
+    );
+}
+
 fn main() {
     let mut arguments = std::env::args().skip(1);
     let size = arguments.next().map_or(512, |s| s.parse().unwrap());
@@ -105,14 +142,13 @@ fn main() {
             maps[i] = Some(times[i].pass(settings(shapes[i])));
         }
     }
+    if shapes.contains(&MapShape::Planet) {
+        measure_wind(settings(MapShape::Planet), passes);
+    }
     for (shape, times) in shapes.iter().zip(&times) {
         times.print(&format!("size {size}, {shape:?}"));
     }
     if let [planet, flat] = &times[..] {
-        // Pass by pass, as both were timed one after the other.
-        let ratios = |planet: &[f64], flat: &[f64]| -> Vec<f64> {
-            planet.iter().zip(flat).map(|(p, f)| p / f).collect()
-        };
         let generation = ratios(&planet.generation, &flat.generation);
         let mesh = ratios(&planet.mesh, &flat.mesh);
         println!(
@@ -164,7 +200,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
         MapShape::Planet => &[true],
     };
     for &in_relief in displays {
-        for view in View::ALL {
+        for view in View::offered(shape) {
             let start = Instant::now();
             let mesh = MapMesh::new(&map, view, in_relief);
             let built = start.elapsed();

@@ -4,8 +4,9 @@ use std::f32::consts::TAU;
 
 use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
+use math::climate::{FREEZING, TEMPERATURE_SCALE};
 use math::graph::Region;
-use math::map::MapSettings;
+use math::map::{MapSettings, MapShape};
 
 /// What the map shows, chosen by the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14,11 +15,32 @@ pub enum View {
     Biomes,
     Elevation,
     Plates,
+    /// Only offered on a planet: a flat map has no climate.
+    Temperature,
 }
 
 impl View {
     /// Every view, in the order of the interface.
-    pub const ALL: [Self; 3] = [Self::Biomes, Self::Elevation, Self::Plates];
+    pub const ALL: [Self; 4] = [
+        Self::Biomes,
+        Self::Elevation,
+        Self::Plates,
+        Self::Temperature,
+    ];
+
+    /// Views offered while a map of a given `MapShape` is on display, in the order of the
+    /// interface.
+    pub fn offered(shape: MapShape) -> impl Iterator<Item = Self> {
+        let climate = shape == MapShape::Planet;
+        let views = Self::ALL.into_iter();
+        views.filter(move |&view| climate || view != Self::Temperature)
+    }
+
+    /// This view when a map of a given `MapShape` offers it, or the default `View`.
+    pub fn on(self, shape: MapShape) -> Self {
+        let mut offered = Self::offered(shape);
+        offered.find(|&view| view == self).unwrap_or_default()
+    }
 
     /// Color of a `Region` in this view, as a `[f32; 3]`, with the
     /// `MapSettings` the map was generated from.
@@ -27,6 +49,7 @@ impl View {
             Self::Biomes => region.color,
             Self::Elevation => elevation_color(region, settings.sea_level),
             Self::Plates => plate_color(region, settings.plate_count),
+            Self::Temperature => temperature_color(region.temperature),
         }
     }
 }
@@ -54,6 +77,26 @@ fn elevation_color(region: &Region, sea_level: f32) -> [f32; 3] {
     } else {
         mix(HILL, SUMMIT, 2. * height - 1.)
     }
+}
+
+/// Color of a `temperature: f32` in `TEMPERATURE_SCALE`, as a `[f32; 3]`: from violet to blue
+/// under the freezing point, white on it, then from yellow to red, and to magenta over 1.
+pub fn temperature_color(temperature: f32) -> [f32; 3] {
+    const STOPS: [(f32, [f32; 3]); 9] = [
+        (*TEMPERATURE_SCALE.start(), [0.06, 0., 0.16]),
+        (0., [0.16, 0.06, 0.36]),
+        (0.35, [0.1, 0.25, 0.75]),
+        (0.55, [0.35, 0.65, 0.95]),
+        (FREEZING, [0.95, 0.97, 0.97]),
+        (0.72, [1., 0.85, 0.4]),
+        (0.82, [0.9, 0.4, 0.1]),
+        (1., [0.45, 0., 0.05]),
+        (*TEMPERATURE_SCALE.end(), [0.7, 0., 0.4]),
+    ];
+    let next = STOPS.partition_point(|&(stop, _)| stop < temperature);
+    let next = next.clamp(1, STOPS.len() - 1);
+    let [(low, cold), (high, hot)] = [STOPS[next - 1], STOPS[next]];
+    mix(cold, hot, (temperature - low) / (high - low))
 }
 
 /// One hue per plate, evenly spread, light on its continents and dark in its oceans.
@@ -88,6 +131,7 @@ pub fn biome_label(biome: Biome) -> &'static str {
     match biome {
         Biome::Ocean => "Ocean",
         Biome::Lake => "Lake, river",
+        Biome::Ice => "Ice",
         Biome::Beach => "Beach",
         Biome::Snow => "Snow",
         Biome::Tundra => "Tundra",
@@ -243,6 +287,87 @@ mod tests {
                 across += usize::from(region.water != (region.elevation < settings.sea_level));
             }
             assert!(across > 0, "{relief:?}: no cell across the sea level");
+        }
+    }
+
+    #[test]
+    fn the_planet_offers_its_climate_among_its_views() {
+        let offered = |shape| View::offered(shape).collect::<Vec<_>>();
+        let flat = [View::Biomes, View::Elevation, View::Plates];
+        assert_eq!(offered(MapShape::Flat), flat);
+        assert_eq!(offered(MapShape::Planet), View::ALL);
+        assert_eq!(View::ALL[..3], flat);
+        assert_eq!(View::ALL[3..], [View::Temperature]);
+    }
+
+    #[test]
+    fn the_planet_offers_its_climate_from_cold_to_hot() {
+        let colors: Vec<_> = (0..=100)
+            .map(|i| temperature_color(i as f32 / 100.))
+            .collect();
+        for (i, color) in colors.iter().enumerate() {
+            assert!(color.iter().all(|c| (0.0..=1.0).contains(c)), "{color:?}");
+            // A gradient: no step stands out, and no color comes back.
+            if let Some(next) = colors.get(i + 1) {
+                let gap = distance(*color, *next);
+                assert!(gap > 0. && gap < 0.1, "{gap} at {i} %");
+            }
+            for (j, other) in colors.iter().enumerate().skip(i + 10) {
+                assert!(distance(*color, *other) > 0.1, "{i} % looks like {j} %");
+            }
+        }
+        // Blue under the freezing point, red over it, and light in between.
+        let [r, _, b] = temperature_color(FREEZING - 0.1);
+        assert!(b > r + 0.1, "the ice is not blue");
+        let [r, _, b] = temperature_color(FREEZING + 0.1);
+        assert!(r > b + 0.1, "the heat is not red");
+        for other in [0., 1.] {
+            let gap = luminance(temperature_color(FREEZING)) - luminance(temperature_color(other));
+            assert!(gap > 1., "the freezing point is lost: {gap}");
+        }
+        // The view reads the temperature of the cell, and nothing else.
+        let region = Region {
+            temperature: 0.7,
+            elevation: 0.9,
+            color: [0.1, 0.2, 0.3],
+            ..Region::default()
+        };
+        assert_eq!(
+            View::Temperature.color(&region, &MapSettings::default()),
+            temperature_color(0.7)
+        );
+    }
+
+    #[test]
+    fn the_temperature_view_covers_every_climate() {
+        let (coldest, hottest) = (*TEMPERATURE_SCALE.start(), *TEMPERATURE_SCALE.end());
+        assert_eq!((coldest, hottest), (-0.1, 1.2));
+        // The same gradient as from 0 to 1, over the whole scale: no color comes back.
+        let steps = ((hottest - coldest) * 100.).round() as usize;
+        let at = |step: usize| temperature_color(coldest + step as f32 / 100.);
+        let colors: Vec<_> = (0..=steps).map(at).collect();
+        for (i, color) in colors.iter().enumerate() {
+            assert!(color.iter().all(|c| (0.0..=1.0).contains(c)), "{color:?}");
+            if let Some(next) = colors.get(i + 1) {
+                let gap = distance(*color, *next);
+                assert!(gap > 0.01 && gap < 0.1, "{gap} at step {i}");
+            }
+            for (j, other) in colors.iter().enumerate().skip(i + 10) {
+                assert!(distance(*color, *other) > 0.1, "step {i} looks like {j}");
+            }
+        }
+        // The colors of the climates of a planet in full sunlight have not moved.
+        for (temperature, color) in [
+            (0., [0.16, 0.06, 0.36]),
+            (0.35, [0.1, 0.25, 0.75]),
+            (0.55, [0.35, 0.65, 0.95]),
+            (FREEZING, [0.95, 0.97, 0.97]),
+            (0.72, [1., 0.85, 0.4]),
+            (0.82, [0.9, 0.4, 0.1]),
+            (1., [0.45, 0., 0.05]),
+        ] {
+            let gap = distance(temperature_color(temperature), color);
+            assert!(gap < 1e-5, "{gap} at {temperature}");
         }
     }
 

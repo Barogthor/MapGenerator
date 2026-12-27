@@ -6,6 +6,7 @@ use crate::spade::{InsertionError, Triangulation};
 use crate::{
     biomes::{assign_biomes, assign_moisture, Biome},
     boundaries::assign_boundaries,
+    climate::{assign_temperature, SUNLIGHTS, TEMPERATURES, TILTS},
     color::RGB,
     delaunay::{NormalTriangulation, VertexType},
     erosion::{cut_volcanic_peaks, erode, EROSIONS},
@@ -56,7 +57,7 @@ pub enum MapShape {
     #[default]
     Flat,
     /// A sphere of radius `PLANET_RADIUS`, without any border: neither distance nor
-    /// reshaping shapes its noise, and no wind blows on it.
+    /// reshaping shapes its noise, and its winds blow in bands of latitude.
     Planet,
 }
 
@@ -109,12 +110,21 @@ pub struct MapSettings {
     pub hotspot_count: usize,
     /// Share of the moisture brought by the rain of the prevailing wind, in `WINDS`; the
     /// rest spreads from the lakes and the rivers. Null, there is no wind; without fresh
-    /// water, any other share gives the same map, since the rain is the only moisture. No
-    /// wind blows on a planet.
+    /// water, any other share gives the same map, since the rain is the only moisture.
     pub wind: f32,
     /// Direction the wind blows towards, in `WIND_ANGLES`: degrees counterclockwise from
-    /// the east.
+    /// the east. Not used on a planet, whose latitudes decide it.
     pub wind_angle: f32,
+    /// Global temperature, in `TEMPERATURES`: the higher, the warmer every cell. Only used
+    /// on a planet, like `tilt`.
+    pub temperature: f32,
+    /// Angle between the axis of the planet and the perpendicular to its orbit, in `TILTS`:
+    /// degrees. It only changes the climate, neither the cells nor the light of the globe.
+    pub tilt: f32,
+    /// Share of the light of the Sun the planet gets from its star, in `SUNLIGHTS`: the higher,
+    /// the warmer every cell, and the wider the gap between the equator and the poles. Only
+    /// used on a planet.
+    pub sunlight: f32,
 }
 
 impl MapSettings {
@@ -144,6 +154,9 @@ impl Default for MapSettings {
             hotspot_count: 0,
             wind: 0.,
             wind_angle: 0.,
+            temperature: 0.5,
+            tilt: 23.,
+            sunlight: 1.,
         }
     }
 }
@@ -217,6 +230,12 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         WINDS.contains(&settings.wind) && WIND_ANGLES.contains(&settings.wind_angle),
         "the wind is out of range"
     );
+    debug_assert!(
+        TEMPERATURES.contains(&settings.temperature)
+            && TILTS.contains(&settings.tilt)
+            && SUNLIGHTS.contains(&settings.sunlight),
+        "the climate is out of range"
+    );
     let mut graph = match settings.shape {
         MapShape::Planet => planet_graph(&settings),
         MapShape::Flat => flat_graph(&boundary, &settings),
@@ -234,8 +253,11 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
         }
     }
     assign_rivers(&mut graph, settings.seed, settings.river_count);
+    if settings.shape == MapShape::Planet {
+        assign_temperature(&mut graph, &settings);
+    }
     assign_moisture(&mut graph, &settings);
-    assign_biomes(&mut graph);
+    assign_biomes(&mut graph, &settings);
     for region in &mut graph.regions {
         region.color = region_color(region, settings.sea_level).into();
     }
@@ -399,7 +421,7 @@ pub(crate) fn average_elevation(graph: &mut MapGraph) {
 
 /// Color of a region: that of its biome, the ocean darkening with its depth
 /// below the sea level.
-fn region_color(region: &Region, sea_level: f32) -> RGB {
+pub(crate) fn region_color(region: &Region, sea_level: f32) -> RGB {
     let RGB { r, g, b } = region.biome.color();
     if region.biome != Biome::Ocean {
         return RGB { r, g, b };

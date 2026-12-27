@@ -151,6 +151,7 @@ fn relax(sites: &[DVec3], triangles: &[Triangle]) -> Vec<DVec3> {
 mod tests {
     use super::*;
     use crate::biomes::Biome;
+    use crate::climate::FREEZING;
     use crate::graph::{MapGraph, Region};
     use crate::map::{fractal_noise, new_map, MapSettings, MapShape, MAP_HALF_EXTENT};
     use crate::Boundary;
@@ -236,19 +237,40 @@ mod tests {
             erupted != raised,
             "the volcanoes leave the planet as it was"
         );
-        // No wind blows on a planet: its settings leave no trace.
-        let windy = generate(MapSettings {
-            wind: 0.7,
-            wind_angle: 135.,
-            ..volcanic
-        });
-        assert!(windy == erupted, "the wind changed the planet");
-        let windy = generate(MapSettings {
-            wind: 0.7,
-            wind_angle: 135.,
-            ..tectonic
-        });
-        assert!(windy == raised, "the wind changed the planet");
+        // The wind only brings moisture, whatever the direction of that of the flat maps.
+        assert_only_the_moisture_follows_the_wind(volcanic, &erupted);
+        assert_only_the_moisture_follows_the_wind(tectonic, &raised);
+    }
+
+    /// Checks what the wind changes on the planet generated without any from the settings.
+    fn assert_only_the_moisture_follows_the_wind(settings: MapSettings, calm: &MapGraph) {
+        assert_eq!(settings.wind, 0.);
+        let blow = |wind, wind_angle| {
+            generate(MapSettings {
+                wind,
+                wind_angle,
+                ..settings
+            })
+        };
+        assert!(blow(0., 135.) == *calm, "the angle counts without wind");
+        for (wind, wind_angle) in [(0.7, 135.), (1., 90.), (0.3, 225.)] {
+            let case = format!("seed {}: wind {wind} to {wind_angle}", settings.seed);
+            let mut windy = blow(wind, wind_angle);
+            assert!(windy == blow(wind, 0.), "{case}: the angle counts");
+            assert!(windy != *calm, "{case}: no wind blows");
+            if calm.volcanoes.is_empty() {
+                assert_complete(&windy, &case);
+            }
+            for (region, calm) in windy.regions.iter_mut().zip(&calm.regions) {
+                region.moisture = calm.moisture;
+                region.biome = calm.biome;
+                region.color = calm.color;
+            }
+            for (corner, calm) in windy.corners.iter_mut().zip(&calm.corners) {
+                corner.moisture = calm.moisture;
+            }
+            assert!(windy == *calm, "{case}: more than the moisture");
+        }
     }
 
     #[test]
@@ -570,10 +592,15 @@ mod tests {
             );
             let by_the_sea = region.neighbors.iter().any(|&j| graph.regions[j].ocean);
             assert_eq!(region.coast, !region.water && by_the_sea, "{context}");
+            let frozen = region.temperature < FREEZING;
             let biome = match (region.water, region.ocean) {
+                (true, _) if frozen => region.biome == Biome::Ice,
                 (true, true) => region.biome == Biome::Ocean,
                 (true, false) => region.biome == Biome::Lake,
-                (false, false) => !matches!(region.biome, Biome::Ocean | Biome::Lake | Biome::Lava),
+                (false, false) => !matches!(
+                    region.biome,
+                    Biome::Ocean | Biome::Lake | Biome::Ice | Biome::Lava
+                ),
                 (false, true) => panic!("{context}: dry ocean"),
             };
             assert!(biome, "{context}: {region:?}");
@@ -664,17 +691,7 @@ mod tests {
     fn a_noise_planet_has_oceans_and_rivers_whatever_the_wind() {
         for seed in [1, 2, 3] {
             let calm = planet(seed, 64);
-            for (wind, wind_angle) in [(0.7, 0.), (1., 90.), (0.3, 225.)] {
-                let windy = generate(MapSettings {
-                    wind,
-                    wind_angle,
-                    ..settings(seed, 64)
-                });
-                assert!(
-                    windy == calm,
-                    "seed {seed}: wind {wind} towards {wind_angle}"
-                );
-            }
+            assert_only_the_moisture_follows_the_wind(settings(seed, 64), &calm);
             // The same settings do change a flat map: they are not idle.
             let flat = |wind| {
                 generate(MapSettings {
