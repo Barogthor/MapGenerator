@@ -28,8 +28,8 @@ use crate::VertexColor;
 /// Number of arrows of the wind around a planet.
 const WIND_ARROWS: u16 = 400;
 
-/// A triangle of what the plates or the wind show, before it is laid on the ground: its three points
-/// near the sphere, counterclockwise seen from the sky, and its color.
+/// A triangle of what the plates or the wind show, before it is laid on the ground: its three
+/// points near the sphere, counterclockwise seen from the sky, and its color.
 type Facet = ([Vec3; 3], [f32; 3]);
 
 /// Turns three points counterclockwise seen from the sky, as a `Facet` of a given color:
@@ -43,7 +43,8 @@ fn facet(points: [Vec3; 3], color: [f32; 3]) -> Facet {
 }
 
 /// Builds what is drawn for a planet in a given `View`: a `MapMesh` whose layers, sites and
-/// outlines lie exactly on the ground, along the same irregular edges.
+/// outlines lie exactly on the ground, along the same irregular edges, with the arrows of its
+/// winds, none on a planet generated without wind.
 pub fn globe_mesh(map: &Map, view: View) -> MapMesh {
     let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
     MapMesh {

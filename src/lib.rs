@@ -167,6 +167,8 @@ impl Default for State {
                 volcano_share: 0.5,
                 hotspot_count: 3,
                 wind: 0.7,
+                // Not the default of `MapSettings`, which has none: the planets pinned by the
+                // tests of `math` have no local wind.
                 local_wind_count: 6,
                 ..MapSettings::default()
             },

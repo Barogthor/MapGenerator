@@ -1008,6 +1008,9 @@ mod tests {
                         let case =
                             format!("{}, seed {}, {count} winds", settings.size, settings.seed);
                         println!("AC-11: {case}: {next:.4} a pass, {limit:.4} to the limit");
+                        // A mean over the planet, on these seeds: on 200 other planets of
+                        // size 64, 2 cases of 400 went over it (6.1 % at most), and the
+                        // rain of some polar lands is still far from its limit.
                         assert!(next < 0.005 && limit < 0.05, "{case}: {next}, {limit}");
                     }
                 });
