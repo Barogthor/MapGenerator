@@ -1547,7 +1547,8 @@ mod tests {
                     state.settings.relief = relief;
                     let shapes = shapes_of(state);
                     let case = format!("{relief:?}, {view:?}, {shown:?} shown, {shape:?} asked");
-                    let offered = view == View::Temperature && shown == MapShape::Planet;
+                    let seasonal = [View::Biomes, View::Temperature].contains(&view);
+                    let offered = seasonal && shown == MapShape::Planet;
                     let row = height(&shapes, ROW);
                     assert_eq!(row.is_some(), offered, "{case}");
                     for (_, label) in CHOICES {
@@ -1558,8 +1559,14 @@ mod tests {
                         }
                     }
                     // Everything stays in the window, down to the end of the legend.
-                    if offered {
+                    if offered && view == View::Temperature {
                         assert!(height(&shapes, "Freezing point").is_some(), "{case}");
+                    }
+                    if offered && view == View::Biomes {
+                        for biome in Biome::ALL {
+                            let row = height(&shapes, biome_label(biome));
+                            assert!(row.is_some(), "{case}: no legend for {biome:?}");
+                        }
                     }
                     let texts = shapes.iter().filter(|s| matches!(s, Shape::Text(_)));
                     let bottoms = texts.map(|text| text.visual_bounding_rect().bottom());
@@ -1601,6 +1608,12 @@ mod tests {
         let mut state = click(state, "Biomes");
         assert_eq!(state.look(MapShape::Flat).season, Season::Year);
         state.shown = MapShape::Planet;
+        // The ice and the snow follow it as the temperature does.
+        assert_eq!(state.look(MapShape::Planet).season, Season::NorthernWinter);
+        let state = click(state, "N. summer");
+        assert_eq!(state.view, View::Biomes);
+        assert_eq!(state.look(MapShape::Planet).season, Season::NorthernSummer);
+        let state = click(state, "N. winter");
         let state = click(state, "Temperature");
         let look = state.look(MapShape::Planet);
         assert_eq!(look.season, Season::NorthernWinter, "the value is lost");

@@ -594,6 +594,38 @@ mod tests {
     }
 
     #[test]
+    fn another_season_only_changes_the_colors_of_the_biomes() {
+        let settings = MapSettings {
+            shape: MapShape::Planet,
+            ..MapSettings::default()
+        };
+        let planet = Arc::new(map().regenerate(settings));
+        let year = Look::new(View::Biomes, false);
+        for season in [Season::NorthernSummer, Season::NorthernWinter] {
+            let mut asked = State {
+                season,
+                settings,
+                shown: MapShape::Planet,
+                ..state(View::Biomes, false)
+            };
+            let job = Job::next(&mut asked, &planet, year).expect("the season changes nothing");
+            assert!(job.settings.is_none() && job.colors_only, "{season:?}");
+            let look = Look { season, ..year };
+            assert_eq!(job.look, look);
+            let built = run(&mut Worker::default(), job);
+            assert!(Arc::ptr_eq(&built.map, &planet), "another planet");
+            assert!(matches!(built.drawing, Drawing::Colors(_)), "{season:?}");
+            assert!(built.is_wanted(&asked, &planet));
+            assert!(Job::next(&mut asked, &planet, look).is_none());
+            asked.season = Season::Year;
+            assert!(
+                !built.is_wanted(&asked, &planet),
+                "{season:?} is out of date"
+            );
+        }
+    }
+
+    #[test]
     fn the_planet_offers_its_sunlight_to_the_next_generation() {
         let mut asked = state(View::Temperature, false);
         asked.settings = MapSettings {

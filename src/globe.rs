@@ -1281,6 +1281,103 @@ pub(crate) mod tests {
         assert!(gap > 0.15, "the ice looks like the freezing point: {gap}");
     }
 
+    #[test]
+    fn the_globe_shows_the_ice_of_the_season() {
+        let raw = |vertices: &[VertexColor]| -> Vec<_> {
+            vertices.iter().map(|v| (v.position, v.color)).collect()
+        };
+        let positions =
+            |vertices: &[VertexColor]| -> Vec<_> { vertices.iter().map(|v| v.position).collect() };
+        let color_of = |biome: Biome| Vec3::from(<[f32; 3]>::from(biome.color()));
+        let (mut frozen, mut thawed, mut snowy, mut bare) = (0, 0, 0, 0);
+        for (seed, tilt) in [(1, 23.), (2, 60.)] {
+            let settings = MapSettings {
+                tilt,
+                ..*volcanic_planet(seed, 64).settings()
+            };
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let map = new_map(boundary, settings);
+            let name = format!("{}, {tilt}°", name(&map));
+            let regions = &map.graph().regions;
+            for season in Season::ALL {
+                // Neither the ground, the rivers nor the marks of the volcanoes move.
+                for view in [View::Biomes, View::Plates] {
+                    let year = MapMesh::new(&map, Look::new(view, false));
+                    let look = Look {
+                        season,
+                        ..Look::new(view, false)
+                    };
+                    let mesh = MapMesh::new(&map, look);
+                    let case = format!("{name}, {view:?}, {season:?}");
+                    assert!(mesh.ground.indices == year.ground.indices, "{case}");
+                    let [ground, before] =
+                        [&mesh, &year].map(|mesh| positions(&mesh.ground.vertices));
+                    assert!(ground == before, "{case}: another ground");
+                    assert!(!year.layers.is_empty(), "{case}: no layer");
+                    assert!(raw(&mesh.layers) == raw(&year.layers), "{case}: layers");
+                    assert!(raw(&mesh.sites) == raw(&year.sites), "{case}: sites");
+                    assert!(raw(&mesh.winds) == raw(&year.winds), "{case}: winds");
+                    let outlines = [&mesh, &year].map(|mesh| raw(&mesh.outlines.vertices));
+                    assert!(outlines[0] == outlines[1], "{case}: outlines");
+                    // The colors sent alone are those of the whole globe.
+                    let colors = MapColors::new(&map, look);
+                    assert!(raw(&colors.ground) == raw(&mesh.ground.vertices), "{case}");
+                    assert!(raw(&colors.layers) == raw(&mesh.layers), "{case}");
+                }
+
+                let look = |season| Look {
+                    season,
+                    ..Look::new(View::Biomes, false)
+                };
+                let [year, mesh] = [Season::Year, season].map(|s| MapMesh::new(&map, look(s)));
+                let cells = fans(&map, &year.ground)
+                    .into_iter()
+                    .zip(fans(&map, &mesh.ground));
+                for (region, (before, fan)) in regions.iter().zip(cells) {
+                    let case = format!("{name}, {season:?}: {region:?}");
+                    let is_cold = region.temperature_at(season) < FREEZING;
+                    let was_cold = region.temperature < FREEZING;
+                    if is_cold == was_cold {
+                        assert!(raw(&fan) == raw(&before), "{case}");
+                        continue;
+                    }
+                    let expected = match (region.water, is_cold) {
+                        (true, true) => color_of(Biome::Ice),
+                        // The deeper the darker, as over the year.
+                        (true, false) if region.ocean => {
+                            let depth = region.elevation / settings.sea_level;
+                            color_of(Biome::Ocean) * depth.clamp(0., 1.)
+                        }
+                        (true, false) => color_of(Biome::Lake),
+                        (false, _) => color_of(region.biome_at(season)),
+                    };
+                    // The light on the land is the same: it multiplies the color.
+                    for (vertex, before) in fan.iter().zip(&before) {
+                        for channel in 0..3 {
+                            let light = match region.water {
+                                true => 1.,
+                                false => before.color[channel] / region.color[channel],
+                            };
+                            let lit = (expected[channel] * light).min(1.);
+                            let cut = before.color[channel] == 1.;
+                            let gap = (vertex.color[channel] - lit).abs();
+                            assert!(cut || gap < 1e-3, "{case}: {:?}", vertex.color);
+                        }
+                    }
+                    let is = |biome| usize::from(region.biome_at(season) == biome);
+                    frozen += is(Biome::Ice);
+                    snowy += is(Biome::Snow);
+                    thawed += is(Biome::Ocean) + is(Biome::Lake);
+                    bare += is(Biome::Tundra);
+                }
+            }
+        }
+        println!("AC-12: {frozen} cells frozen, {thawed} thawed, {snowy} snowy, {bare} bare");
+        for count in [frozen, thawed, snowy, bare] {
+            assert!(count > 20, "{count} cells of a kind");
+        }
+    }
+
     /// The marks do not depend on where the plates raise their volcanoes: at both poles,
     /// by the sea or over the water, each volcano of a graph gets its own.
     #[test]

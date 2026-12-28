@@ -6,7 +6,7 @@ use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
 use math::climate::{Season, FREEZING, TEMPERATURE_SCALE};
 use math::graph::Region;
-use math::map::{MapSettings, MapShape};
+use math::map::{region_color, MapSettings, MapShape};
 
 /// What the map shows, chosen by the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,14 +45,17 @@ impl View {
     /// Tells whether the `Season` changes the colors of a map of a given `MapShape` in this
     /// view, as a `bool`: a flat map has none.
     pub fn follows_seasons(self, shape: MapShape) -> bool {
-        shape == MapShape::Planet && self == Self::Temperature
+        shape == MapShape::Planet && matches!(self, Self::Biomes | Self::Temperature)
     }
 
     /// Color of a `Region` in this view at a `Season`, as a `[f32; 3]`, with the
     /// `MapSettings` the map was generated from.
     pub fn color(self, region: &Region, season: Season, settings: &MapSettings) -> [f32; 3] {
         match self {
-            Self::Biomes => region.color,
+            Self::Biomes => match season {
+                Season::Year => region.color,
+                _ => region_color(region, season, settings.sea_level).into(),
+            },
             Self::Elevation => elevation_color(region, settings.sea_level),
             Self::Plates => plate_color(region, settings.plate_count),
             Self::Temperature => temperature_color(region.temperature_at(season)),
@@ -430,14 +433,20 @@ mod tests {
             let color = View::Temperature.color(&region, season, &settings);
             let gap = distance(color, temperature_color(temperature));
             assert!(gap < 1e-5, "{season:?}: {color:?}");
-            for view in View::ALL {
-                let changes = view.color(&region, season, &settings)
-                    != view.color(&region, Season::Year, &settings);
-                let expected = view.follows_seasons(MapShape::Planet) && season != Season::Year;
-                assert_eq!(changes, expected, "{view:?}, {season:?}");
+            for view in [View::Elevation, View::Plates] {
+                let [at_season, over_the_year] =
+                    [season, Season::Year].map(|season| view.color(&region, season, &settings));
+                assert_eq!(at_season, over_the_year, "{view:?}, {season:?}");
             }
         }
-        assert!(View::Temperature.follows_seasons(MapShape::Planet));
+        for (view, follows) in [
+            (View::Biomes, true),
+            (View::Elevation, false),
+            (View::Plates, false),
+            (View::Temperature, true),
+        ] {
+            assert_eq!(view.follows_seasons(MapShape::Planet), follows, "{view:?}");
+        }
         for view in View::ALL {
             assert!(!view.follows_seasons(MapShape::Flat), "{view:?}");
         }
@@ -454,6 +463,40 @@ mod tests {
             };
             let color = View::Temperature.color(&region, Season::NorthernSummer, &settings);
             assert_eq!(color, temperature_color(end), "{beyond}");
+        }
+    }
+
+    #[test]
+    fn the_biomes_view_follows_the_season() {
+        let settings = MapSettings::default();
+        let colors = |region: Region| {
+            Season::ALL.map(|season| View::Biomes.color(&region, season, &settings))
+        };
+        // An ocean half as deep as it can be, open then frozen over the year.
+        let open = [48., 64., 127.].map(|channel| channel / 255. / 2.);
+        let ice: [f32; 3] = Biome::Ice.color().into();
+        let ocean = |temperature, biome, color| Region {
+            in_map: true,
+            water: true,
+            ocean: true,
+            elevation: settings.sea_level / 2.,
+            temperature,
+            seasonal_gap: 0.1,
+            biome,
+            color,
+            ..Region::default()
+        };
+        let [mild, cold] = [
+            ocean(FREEZING + 0.05, Biome::Ocean, open),
+            ocean(FREEZING - 0.05, Biome::Ice, ice),
+        ];
+        for (region, expected) in [(mild, [open, open, ice]), (cold, [ice, open, ice])] {
+            for (actual, expected) in colors(region).into_iter().zip(expected) {
+                assert!(
+                    distance(actual, expected) < 1e-3,
+                    "{actual:?}, {expected:?}"
+                );
+            }
         }
     }
 
