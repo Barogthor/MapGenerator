@@ -1,7 +1,9 @@
 //! Climate of a planet: the temperature of its cells, from the latitude their warmth comes
 //! from, which the currents of the ocean move, their height above the sea, the sunlight, the
-//! tilt of the axis and the global temperature. Its axis is that of z.
+//! tilt of the axis and the global temperature. Its axis is that of z. The tilt also makes a
+//! summer and a winter, softened by the sea.
 
+use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 
 use crate::graph::{MapGraph, Region};
@@ -40,6 +42,33 @@ const GLOBAL: f32 = 0.28;
 /// Temperature lost per unit of elevation above the sea.
 const LAPSE: f32 = 0.25;
 
+/// Share of the seasons that the ocean follows: its water is slow to warm up and to cool down.
+const SEA_RESPONSE: f32 = 0.1;
+
+/// Share of the seasons that the land follows, far from the ocean.
+const LAND_RESPONSE: f32 = 0.6;
+
+/// Distance over which the land loses the mildness of the ocean, in map units.
+const SEA_REACH: f32 = 3.;
+
+/// Time of the year a planet is seen at, without generating it again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Season {
+    /// The mean of the year, the only one the biomes come from.
+    #[default]
+    Year,
+    /// The solstice when the north leans towards the star: the summer there, and the winter in
+    /// the south.
+    NorthernSummer,
+    /// The opposite solstice.
+    NorthernWinter,
+}
+
+impl Season {
+    /// Every season, in the order of the interface.
+    pub const ALL: [Self; 3] = [Self::Year, Self::NorthernSummer, Self::NorthernWinter];
+}
+
 /// Insolation over the year, as a `f32` whose mean over the planet is 1, from the sine of
 /// the latitude and the `tilt: f32` of the axis in degrees. This is the usual approximation
 /// to the second order: the poles get more sun than the equator beyond a tilt of 54.7°.
@@ -74,16 +103,50 @@ fn temperature(sin_latitude: f32, height: f32, settings: &MapSettings) -> f32 {
     sea_level - LAPSE * height
 }
 
+/// What the insolation of a solstice adds to the temperature of a place that would follow it
+/// at once, as a `f32`, from the sine of its latitude: the first order of the approximation
+/// whose second one is the `insolation` of the year.
+fn solstice(sin_latitude: f32, settings: &MapSettings) -> f32 {
+    SUN * settings.sunlight * 2. * settings.tilt.to_radians().sin() * sin_latitude
+}
+
+/// Distance from every region of a planet to the ocean, in map units: a whole
+/// `cell_side: f32` per cell on the way. Infinite without any ocean.
+fn distances_to_ocean(graph: &MapGraph, cell_side: f32) -> Vec<f32> {
+    let mut distances = vec![f32::INFINITY; graph.regions.len()];
+    let mut queue = VecDeque::new();
+    for (id, _) in graph.regions.iter().enumerate().filter(|(_, r)| r.ocean) {
+        distances[id] = 0.;
+        queue.push_back(id);
+    }
+    while let Some(id) = queue.pop_front() {
+        for &next in &graph.regions[id].neighbors {
+            // The closest ocean comes first.
+            if distances[next].is_infinite() {
+                distances[next] = distances[id] + cell_side;
+                queue.push_back(next);
+            }
+        }
+    }
+    distances
+}
+
 /// Sets the temperature of every region of the `MapGraph` of a planet whose elevation, water
-/// and currents are final. The ocean is at sea level, whatever its depth.
+/// and currents are final, and its gap with that of the seasons. The ocean is at sea level,
+/// whatever its depth. The currents move the warmth of the year, not the height of the sun: the
+/// seasons follow the latitude of the region itself.
 pub(crate) fn assign_temperature(graph: &mut MapGraph, settings: &MapSettings) {
-    for region in &mut graph.regions {
+    let distances = distances_to_ocean(graph, settings.cell_side());
+    for (region, distance) in graph.regions.iter_mut().zip(distances) {
         let height = if region.ocean {
             0.
         } else {
             (region.elevation - settings.sea_level).max(0.)
         };
         region.temperature = temperature(sin_warm_latitude(region), height, settings);
+        let mildness = (LAND_RESPONSE - SEA_RESPONSE) * (-distance / SEA_REACH).exp();
+        let response = LAND_RESPONSE - mildness;
+        region.seasonal_gap = solstice(sin_latitude(region), settings) * response;
     }
 }
 
@@ -620,6 +683,247 @@ pub(crate) mod tests {
         }
         println!("AC-22: gaps of seed 1 at 50, 100, 150 %: {:.4?}", widest[0]);
         println!("AC-22: farthest from the share: {:.5}", warmest(errors));
+    }
+
+    /// Number of cells between each one and the closest ocean: 0 on the ocean itself.
+    fn steps_to_the_ocean(graph: &MapGraph) -> Vec<usize> {
+        let regions = &graph.regions;
+        let sea = regions.iter().map(|r| if r.ocean { 0 } else { usize::MAX });
+        let mut steps: Vec<_> = sea.collect();
+        for step in 0.. {
+            let reached = |id: &usize| steps[*id] == step;
+            let next = (0..steps.len())
+                .filter(|&id| steps[id] == usize::MAX && regions[id].neighbors.iter().any(reached));
+            let next: Vec<_> = next.collect();
+            if next.is_empty() {
+                break;
+            }
+            for id in next {
+                steps[id] = step + 1;
+            }
+        }
+        steps
+    }
+
+    /// The same planet under other settings, with the temperatures alone.
+    fn warmed(graph: &MapGraph, settings: MapSettings) -> MapGraph {
+        let mut graph = graph.clone();
+        assign_temperature(&mut graph, &settings);
+        graph
+    }
+
+    #[test]
+    fn the_hemispheres_have_opposite_seasons() {
+        assert_eq!(Season::default(), Season::Year);
+        let mut largest = 0f32;
+        for (settings, graph) in PLANETS.iter() {
+            let seed = settings.seed;
+            for region in &graph.regions {
+                let [year, summer, winter] =
+                    Season::ALL.map(|season| region.temperature_at(season));
+                assert_eq!(year.to_bits(), region.temperature.to_bits(), "seed {seed}");
+                let sin_latitude = sin_latitude(region);
+                let (warm, cold) = match sin_latitude > 0. {
+                    true => (summer, winter),
+                    false => (winter, summer),
+                };
+                assert!(cold <= year && year <= warm, "seed {seed}: {region:?}");
+                let middle = (summer + winter) / 2.;
+                assert!(
+                    (middle - year).abs() < 1e-5,
+                    "seed {seed}: {middle}, {year}"
+                );
+                // Nothing at the equator, but something away from it, even at sea.
+                let gap = warm - year;
+                assert!(gap > 0.02 * sin_latitude.abs(), "seed {seed}: {gap}");
+                largest = largest.max(gap);
+            }
+        }
+        println!("AC-2: {largest:.3} at most between a summer and its year");
+
+        // A flat map has no season.
+        let flat = generate(MapSettings {
+            shape: MapShape::Flat,
+            ..settings(1)
+        });
+        assert!(flat.regions.iter().all(|r| r.seasonal_gap == 0.));
+    }
+
+    #[test]
+    fn the_tilt_makes_the_seasons() {
+        for (settings, graph) in PLANETS.iter() {
+            let seed = settings.seed;
+            let gaps = |tilt, sunlight| -> Vec<f32> {
+                let settings = MapSettings {
+                    tilt,
+                    sunlight,
+                    ..*settings
+                };
+                let regions = warmed(graph, settings).regions;
+                let gaps = regions.iter().map(|region| {
+                    let gap = region.temperature_at(Season::NorthernSummer) - region.temperature;
+                    assert!((gap - region.seasonal_gap).abs() < 1e-6, "{region:?}");
+                    if tilt == 0. {
+                        for season in Season::ALL {
+                            assert_eq!(region.temperature_at(season), region.temperature);
+                        }
+                    }
+                    region.seasonal_gap.abs()
+                });
+                gaps.collect()
+            };
+            let by_tilt: Vec<_> = (0..=9).map(|i| gaps(10. * i as f32, 1.)).collect();
+            assert!(by_tilt[0].iter().all(|&gap| gap == 0.), "seed {seed}");
+            for (id, region) in graph.regions.iter().enumerate() {
+                let by_tilt = by_tilt.iter().map(|gaps| gaps[id]);
+                assert!(
+                    by_tilt.is_sorted_by(|a, b| a < b),
+                    "seed {seed}: {region:?}"
+                );
+            }
+            let full = gaps(settings.tilt, 1.);
+            for sunlight in [0.5, 0.8, 1.5] {
+                for (actual, full) in gaps(settings.tilt, sunlight).into_iter().zip(&full) {
+                    let gap = (actual - sunlight * full).abs();
+                    assert!(gap < 1e-6, "seed {seed}, {sunlight}: {actual}, {full}");
+                }
+            }
+            // At the same distance from the sea, the farther from the equator the stronger.
+            let steps = steps_to_the_ocean(graph);
+            let mut cells: Vec<_> = (0..steps.len()).collect();
+            let closeness = |id: usize| sin_latitude(&graph.regions[id]).abs();
+            cells.sort_by(|&a, &b| {
+                let farther = closeness(a).total_cmp(&closeness(b));
+                steps[a].cmp(&steps[b]).then(farther)
+            });
+            let mut compared = 0;
+            for pair in cells.windows(2) {
+                let [a, b] = [pair[0], pair[1]];
+                if steps[a] == steps[b] && closeness(b) - closeness(a) > 1e-5 {
+                    assert!(full[a] < full[b], "seed {seed}: {a}, {b}");
+                    compared += 1;
+                }
+            }
+            assert!(compared > 3000, "seed {seed}: {compared} pairs");
+        }
+    }
+
+    #[test]
+    fn the_sea_softens_the_seasons() {
+        // Share of the seasons a cell follows, whatever its latitude.
+        let share = |region: &Region| region.seasonal_gap / sin_latitude(region);
+        let mut ratios = vec![];
+        for (settings, graph) in PLANETS.iter() {
+            let seed = settings.seed;
+            let mean_of = |such: &dyn Fn(&Region) -> bool, value: &dyn Fn(&Region) -> f32| {
+                let cells = graph.regions.iter().filter(|r| such(r));
+                let values: Vec<_> = cells.map(value).collect();
+                assert!(values.len() > 100, "seed {seed}: {} cells", values.len());
+                mean(&values)
+            };
+            let band = |r: &Region| (45. ..=75.).contains(&latitude(r));
+            let gap = |r: &Region| r.seasonal_gap.abs();
+            let land = mean_of(&|r| r.is_land() && band(r), &gap);
+            let ocean = mean_of(&|r| r.ocean && band(r), &gap);
+            assert!(land > 2. * ocean, "seed {seed}: {land}, {ocean}");
+
+            let near = |r: &Region| r.neighbors.iter().any(|&id| graph.regions[id].coast);
+            let off_equator = |r: &Region| r.is_land() && latitude(r) > 5.;
+            let coasts = mean_of(&|r| off_equator(r) && r.coast, &share);
+            let inland = mean_of(&|r| off_equator(r) && !r.coast && !near(r), &share);
+            assert!(inland > 1.5 * coasts, "seed {seed}: {inland}, {coasts}");
+            ratios.push([land / ocean, inland / coasts]);
+
+            // The lakes are too small to soften anything: they follow the land around them.
+            let steps = steps_to_the_ocean(graph);
+            let by_steps = |lake: bool| {
+                let cells = graph.regions.iter().zip(&steps);
+                let cells = cells.filter(move |(r, _)| latitude(r) > 5. && !r.ocean);
+                cells.filter(move |(r, _)| r.water == lake)
+            };
+            for (lake, step) in by_steps(true) {
+                let mut lands = by_steps(false).filter(|(_, other)| *other == step);
+                if let Some((land, _)) = lands.next() {
+                    assert!((share(lake) - share(land)).abs() < 1e-5, "seed {seed}");
+                }
+            }
+        }
+        for (i, name) in ["land to ocean", "inland to coasts"].iter().enumerate() {
+            let ratios = || ratios.iter().map(|ratio| ratio[i]);
+            println!(
+                "AC-4: {name}, from {:.2} to {:.2}",
+                coldest(ratios()),
+                warmest(ratios())
+            );
+        }
+
+        // Without any ocean, the whole planet has the seasons of the middle of a continent.
+        let (settings, graph) = &PLANETS[0];
+        let mut dry = graph.clone();
+        for region in &mut dry.regions {
+            region.ocean = false;
+        }
+        let farthest = warmest(graph.regions.iter().map(share));
+        for region in &warmed(&dry, *settings).regions {
+            let share = share(region);
+            assert!(
+                share.is_finite() && share >= farthest,
+                "{share}, {farthest}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_seasons_follow_the_height_of_the_sun() {
+        // Worked out by hand: 0.28 x 2 sin(30°) x 0.6, a tenth of it at sea.
+        let settings = MapSettings {
+            tilt: 30.,
+            ..settings(1)
+        };
+        let place = |ocean, latitude_shift| Region {
+            site: nalgebra_glm::vec3(8., 0., -6.),
+            in_map: true,
+            water: ocean,
+            ocean,
+            latitude_shift,
+            ..Region::default()
+        };
+        let gap = |region| {
+            let mut graph = MapGraph {
+                regions: vec![region],
+                ..MapGraph::default()
+            };
+            assign_temperature(&mut graph, &settings);
+            graph.regions[0].seasonal_gap
+        };
+        // The currents carry the warmth of another latitude, not its sun.
+        for shift in [-0.3, 0., 0.3] {
+            let sea = gap(place(true, shift));
+            assert!((sea + 0.0168).abs() < 1e-6, "{sea} at sea");
+            let land = gap(place(false, shift));
+            assert!((land + 0.1008).abs() < 1e-6, "{land} inland");
+        }
+
+        // Three units inland, whatever the number of cells on the way: 0.6 - 0.5 / e.
+        for (size, cells) in [(64, 3), (128, 6), (192, 9)] {
+            let regions = (0..=cells).map(|id: usize| Region {
+                neighbors: [
+                    id.checked_sub(1),
+                    Some(id + 1).filter(|&next| next <= cells),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                ..place(id == 0, 0.)
+            });
+            let mut graph = MapGraph {
+                regions: regions.collect(),
+                ..MapGraph::default()
+            };
+            assign_temperature(&mut graph, &MapSettings { size, ..settings });
+            let actual = graph.regions[cells].seasonal_gap / -0.168;
+            assert!((actual - 0.416_06).abs() < 1e-4, "size {size}: {actual}");
+        }
     }
 
     #[test]
