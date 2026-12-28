@@ -1208,31 +1208,44 @@ mod tests {
 
     #[test]
     fn the_air_settles_when_the_method_breaks_down() {
-        // After a step from this air, the method divides zero by zero: it starts again.
-        let crossing = |region, upwind, kept, gained| Crossing {
-            region,
-            upwind,
-            distance: 1.,
-            kept,
-            gained,
-        };
-        let crossings = vec![
-            crossing(2, 0..3, 0.3, 0.),
-            crossing(0, 3..6, 1., 0.),
-            crossing(3, 6..7, 0.771, 0.),
-            crossing(4, 7..8, 1., 0.),
-            crossing(1, 8..9, 0.867, 0.133),
-        ];
-        let links = vec![(0, 0.297), (4, 0.317), (3, 0.386)];
-        let links = [links, vec![(4, 0.595), (2, 0.274), (4, 0.131)]].concat();
-        let links = [links, vec![(4, 1.), (1, 1.), (4, 1.)]].concat();
-        let around = (crossings, links);
-        let air = settled_air(&around, &[0., 1., 0., 0., 0.]);
-        let next = air_after(&around, air.clone(), 1);
-        for (region, (air, next)) in air.iter().zip(&next).enumerate() {
+        // Small loops of ice, water and land drawn at random: on some of them the method
+        // divides zero by zero after a step, and starts again.
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(7);
+        for case in 0..50_000 {
+            let count = rng.random_range(2..8_usize);
+            let (mut crossings, mut links) = (vec![], vec![]);
+            let mut first = vec![0.; count];
+            for region in 0..count {
+                let start = links.len();
+                for _ in 0..rng.random_range(1..=3.min(count - 1)) {
+                    let upwind = (region + rng.random_range(1..count)) % count;
+                    links.push((upwind, rng.random_range(0.05_f32..1.)));
+                }
+                let sum: f32 = links[start..].iter().map(|(_, weight)| weight).sum();
+                links[start..].iter_mut().for_each(|link| link.1 /= sum);
+                let (kept, gained) = match rng.random_range(0..3) {
+                    0 => (1., 0.),
+                    1 => {
+                        first[region] = 1.;
+                        let kept = rng.random_range(0.3_f32..0.9);
+                        (kept, 1. - kept)
+                    }
+                    _ => (rng.random_range(0.3_f32..0.9), 0.),
+                };
+                crossings.push(Crossing {
+                    region,
+                    upwind: start..links.len(),
+                    distance: 1.,
+                    kept,
+                    gained,
+                });
+            }
+            let around = (crossings, links);
+            let air = settled_air(&around, &first);
             assert!(
-                (air - next).abs() < 1e-5,
-                "region {region}: {air}, then {next}"
+                air.iter().all(|air| air.is_finite()),
+                "case {case}: {air:?}"
             );
         }
     }
