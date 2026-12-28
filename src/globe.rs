@@ -23,7 +23,7 @@ use crate::mesh::{
     STRIP_WIDTH,
 };
 use crate::relief::{clip, height_above_sea, lit_from, LIGHT, MAX_HEIGHT};
-use crate::view::{boundary_color, volcano_color, View};
+use crate::view::{boundary_color, volcano_color, Look, View};
 use crate::VertexColor;
 
 /// Number of arrows of the wind around a planet.
@@ -54,14 +54,14 @@ fn facet(points: [Vec3; 3], color: [f32; 3]) -> Facet {
     }
 }
 
-/// Builds what is drawn for a planet in a given `View`: a `MapMesh` whose layers, sites and
+/// Builds what is drawn for a planet with a given `Look`: a `MapMesh` whose layers, sites and
 /// outlines lie exactly on the ground, along the same irregular edges, with the arrows of its
 /// winds, none on a planet generated without wind.
-pub fn globe_mesh(map: &Map, view: View) -> MapMesh {
+pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
     let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
     MapMesh {
-        ground: globe.ground(|region| view.color(region, map.settings())),
-        layers: globe.layers(view, map.cell_side()),
+        ground: globe.ground(|region| look.view.color(region, look.season, map.settings())),
+        layers: globe.layers(look.view, map.cell_side()),
         sites: globe.sites(),
         outlines: globe.outlines(),
         winds: match map.settings().wind > 0. {
@@ -71,13 +71,13 @@ pub fn globe_mesh(map: &Map, view: View) -> MapMesh {
     }
 }
 
-/// Builds what a `View` changes in the `globe_mesh` of a planet, as a `MapColors`.
-pub fn globe_colors(map: &Map, view: View) -> MapColors {
+/// Builds what a `Look` changes in the `globe_mesh` of a planet, as a `MapColors`.
+pub fn globe_colors(map: &Map, look: Look) -> MapColors {
     let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
-    let ground = globe.ground(|region| view.color(region, map.settings()));
+    let ground = globe.ground(|region| look.view.color(region, look.season, map.settings()));
     MapColors {
         ground: ground.vertices,
-        layers: globe.layers(view, map.cell_side()),
+        layers: globe.layers(look.view, map.cell_side()),
     }
 }
 
@@ -746,7 +746,7 @@ pub(crate) mod tests {
 
     use math::biomes::{Biome, FRESH_WATER_COLOR};
     use math::boundaries::BoundaryKind;
-    use math::climate::FREEZING;
+    use math::climate::{Season, FREEZING};
     use math::color::PresetColors;
     use math::currents::Current;
     use math::glm::{Vec2, Vec3};
@@ -1631,7 +1631,7 @@ pub(crate) mod tests {
                     );
                     let cells = graph.regions.iter().zip(fans(map, &other.ground));
                     for (region, fan) in cells.filter(|(region, _)| region.water) {
-                        let color = view.color(region, map.settings());
+                        let color = view.color(region, Season::Year, map.settings());
                         assert!(fan.iter().all(|v| v.color == color), "{name}: lit water");
                     }
                 }
@@ -2345,7 +2345,10 @@ pub(crate) mod tests {
             let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
             let cells = map.graph().regions.iter().zip(fans(map, &mesh.ground));
             for (region, fan) in cells.filter(|(region, _)| !region.water) {
-                let unlit: f32 = View::Biomes.color(region, map.settings()).iter().sum();
+                let unlit: f32 = View::Biomes
+                    .color(region, Season::Year, map.settings())
+                    .iter()
+                    .sum();
                 for vertex in fan {
                     let place = position(&vertex);
                     let axis = place.iamax();

@@ -8,7 +8,7 @@ use glium::DrawParameters;
 use globe::DARK;
 use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
-use math::climate::{FREEZING, SUNLIGHTS, TEMPERATURES, TEMPERATURE_SCALE, TILTS};
+use math::climate::{Season, FREEZING, SUNLIGHTS, TEMPERATURES, TEMPERATURE_SCALE, TILTS};
 use math::color::PresetColors;
 use math::erosion::EROSIONS;
 use math::map::{DistanceFn, MapSettings, MapShape, ReliefSource, ReshapingFn, MAP_SIZES};
@@ -19,8 +19,8 @@ use math::wind::{LOCAL_WIND_COUNTS, WINDS, WIND_ANGLES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use view::{
-    biome_label, boundary_color, boundary_label, temperature_color, volcano_color, volcano_label,
-    Look, View,
+    biome_label, boundary_color, boundary_label, season_label, temperature_color, volcano_color,
+    volcano_label, Look, View,
 };
 
 pub mod background;
@@ -137,6 +137,8 @@ pub struct State {
     pub view: View,
     /// Whether the map is shown in relief (3D) or from above (2D).
     pub in_relief: bool,
+    /// When a planet is seen: kept while a map or a view without any season is shown.
+    pub season: Season,
     /// Asks for another map: set by the interface, taken once its generation starts.
     pub regenerate: bool,
     /// What is being prepared away from the window, shown next to the button.
@@ -159,6 +161,7 @@ impl Default for State {
             show_winds: false,
             view: View::default(),
             in_relief: false,
+            season: Season::Year,
             regenerate: false,
             work: Work::Idle,
             settings: MapSettings {
@@ -180,11 +183,16 @@ impl Default for State {
 
 impl State {
     /// Returns the `Look` asked for a map of a given `MapShape`: a view it does not offer is
-    /// the default one.
+    /// the default one, and a season that changes nothing is the year.
     pub fn look(&self, shape: MapShape) -> Look {
+        let view = self.view.on(shape);
         Look {
-            view: self.view.on(shape),
+            view,
             in_relief: self.in_relief,
+            season: match view.follows_seasons(shape) {
+                true => self.season,
+                false => Season::Year,
+            },
         }
     }
 }
@@ -388,6 +396,16 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut state.in_relief, false, "2D");
             ui.selectable_value(&mut state.in_relief, true, "3D");
+        });
+        ui.end_row();
+    }
+    // Never along with the display: the legends have no room left for one more row.
+    if state.view.follows_seasons(state.shown) {
+        ui.add(label("Season"));
+        ui.horizontal(|ui| {
+            for season in Season::ALL {
+                ui.selectable_value(&mut state.season, season, season_label(season));
+            }
         });
         ui.end_row();
     }
@@ -1496,6 +1514,96 @@ mod tests {
             "Size:",
         );
         assert_eq!(plates.view, View::Plates);
+    }
+
+    #[test]
+    fn the_planet_offers_its_seasons() {
+        const ROW: &str = "Season:";
+        const CHOICES: [(Season, &str); 3] = [
+            (Season::Year, "Year"),
+            (Season::NorthernSummer, "N. summer"),
+            (Season::NorthernWinter, "N. winter"),
+        ];
+        let seen = |view, shown, shape| {
+            let mut state = State {
+                view,
+                shown,
+                ..State::default()
+            };
+            state.settings.shape = shape;
+            state
+        };
+        assert_eq!(State::default().season, Season::Year);
+        assert_eq!(CHOICES.map(|(season, _)| season), Season::ALL);
+
+        // Where it changes something, whatever is asked for: on a row of its own.
+        for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
+            for shape in [MapShape::Flat, MapShape::Planet] {
+                for (view, shown) in View::ALL
+                    .into_iter()
+                    .flat_map(|view| [MapShape::Flat, MapShape::Planet].map(|shown| (view, shown)))
+                {
+                    let mut state = seen(view, shown, shape);
+                    state.settings.relief = relief;
+                    let shapes = shapes_of(state);
+                    let case = format!("{relief:?}, {view:?}, {shown:?} shown, {shape:?} asked");
+                    let offered = view == View::Temperature && shown == MapShape::Planet;
+                    let row = height(&shapes, ROW);
+                    assert_eq!(row.is_some(), offered, "{case}");
+                    for (_, label) in CHOICES {
+                        let on = height(&shapes, label);
+                        assert_eq!(on.is_some(), offered, "{case}: {label}");
+                        if let (Some(row), Some(on)) = (row, on) {
+                            assert!((on - row).abs() < 4., "{case}: {label} on another row");
+                        }
+                    }
+                    // Everything stays in the window, down to the end of the legend.
+                    if offered {
+                        assert!(height(&shapes, "Freezing point").is_some(), "{case}");
+                    }
+                    let texts = shapes.iter().filter(|s| matches!(s, Shape::Text(_)));
+                    let bottoms = texts.map(|text| text.visual_bounding_rect().bottom());
+                    let lowest = bottoms.fold(0., f32::max);
+                    println!("AC-5: {case}: down to {lowest}");
+                    assert!(lowest <= 680., "{case}: out of the window, {lowest}");
+                }
+            }
+        }
+
+        // A choice is only a choice: the planet stays, and so does the legend.
+        let planet = || seen(View::Temperature, MapShape::Planet, MapShape::Planet);
+        let mark = height(&shapes_of(planet()), "Freezing point");
+        for (season, label) in CHOICES {
+            let other = CHOICES.map(|(other, _)| other);
+            for from in other.into_iter().filter(|&from| from != season) {
+                let state = State {
+                    season: from,
+                    ..planet()
+                };
+                let settings = state.settings;
+                let chosen = click(state, label);
+                assert_eq!(chosen.season, season, "from {from:?}");
+                assert_eq!(chosen.look(MapShape::Planet).season, season);
+                assert!(!chosen.regenerate, "the planet is generated again");
+                assert!(chosen.settings == settings && chosen.view == View::Temperature);
+                assert_eq!(height(&shapes_of(chosen), "Freezing point"), mark);
+            }
+        }
+
+        // It keeps its value where it is hidden, and changes nothing there.
+        let mut state = click(planet(), "N. winter");
+        for view in ["Elevation", "Plates"] {
+            state = click(state, view);
+            assert_eq!(state.season, Season::NorthernWinter);
+            assert_eq!(state.look(MapShape::Planet).season, Season::Year, "{view}");
+        }
+        state.shown = MapShape::Flat;
+        let mut state = click(state, "Biomes");
+        assert_eq!(state.look(MapShape::Flat).season, Season::Year);
+        state.shown = MapShape::Planet;
+        let state = click(state, "Temperature");
+        let look = state.look(MapShape::Planet);
+        assert_eq!(look.season, Season::NorthernWinter, "the value is lost");
     }
 
     #[test]

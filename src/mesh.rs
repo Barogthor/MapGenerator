@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 
 use math::biomes::FRESH_WATER_COLOR;
+use math::climate::Season;
 use math::color::PresetColors;
 use math::glm::{Vec2, Vec3};
 use math::graph::{MapGraph, Region};
@@ -84,7 +85,8 @@ pub struct MapMesh {
     pub winds: Vec<VertexColor>,
 }
 
-/// What a `View` alone changes in a `MapMesh`: the map and the display stay the same.
+/// What a `View` or a season alone changes in a `MapMesh`: the map and the display stay the
+/// same.
 pub struct MapColors {
     /// Vertices of `MapMesh::ground`, whose indices do not change.
     pub ground: Vec<VertexColor>,
@@ -93,17 +95,19 @@ pub struct MapColors {
 }
 
 impl MapColors {
-    /// Builds what the view of a `Look` changes in the `MapMesh` of a `Map`.
+    /// Builds what the view and the season of a `Look` change in the `MapMesh` of a `Map`.
     pub fn new(map: &Map, look: Look) -> Self {
-        let view = look.view;
         if map.settings().shape == MapShape::Planet {
-            return globe_colors(map, view);
+            return globe_colors(map, look);
         }
+        let view = look.view;
         if look.in_relief {
             return relief_colors(map, view);
         }
         let edges = EdgeLines::new(map);
-        let ground = region_triangles(&edges, |region| view.color(region, map.settings()));
+        let ground = region_triangles(&edges, |region| {
+            view.color(region, Season::Year, map.settings())
+        });
         Self {
             ground: ground.vertices,
             layers: view_layers(&edges, map, view),
@@ -114,10 +118,10 @@ impl MapColors {
 impl MapMesh {
     /// Builds what is drawn for a `Map` with a given `Look`.
     pub fn new(map: &Map, look: Look) -> Self {
-        let view = look.view;
         if map.settings().shape == MapShape::Planet {
-            return globe_mesh(map, view);
+            return globe_mesh(map, look);
         }
+        let view = look.view;
         if look.in_relief {
             relief_mesh(map, view)
         } else {
@@ -129,7 +133,9 @@ impl MapMesh {
     pub fn flat(map: &Map, view: View) -> Self {
         let edges = EdgeLines::new(map);
         Self {
-            ground: region_triangles(&edges, |region| view.color(region, map.settings())),
+            ground: region_triangles(&edges, |region| {
+                view.color(region, Season::Year, map.settings())
+            }),
             layers: view_layers(&edges, map, view),
             sites: region_sites(map.graph()),
             outlines: map_outlines(&edges, map),

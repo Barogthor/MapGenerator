@@ -874,6 +874,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_extreme_seasons_leave_the_scale() {
+        let ends = |tilt, sunlight, temperature| {
+            let (mut lowest, mut highest) = (f32::MAX, f32::MIN);
+            for (settings, graph) in PLANETS.iter() {
+                let settings = MapSettings {
+                    tilt,
+                    sunlight,
+                    temperature,
+                    ..*settings
+                };
+                for region in &warmed(graph, settings).regions {
+                    for season in Season::ALL {
+                        let actual = region.temperature_at(season);
+                        (lowest, highest) = (lowest.min(actual), highest.max(actual));
+                    }
+                }
+            }
+            println!("AC-7: {tilt}°, {sunlight}, {temperature}: {lowest:.3} to {highest:.3}");
+            [lowest, highest]
+        };
+        // With any tilt, the other settings being those of the app.
+        for tilt in [0., 23., 45., 60., 90.] {
+            for end in ends(tilt, 1., 0.5) {
+                assert!(TEMPERATURE_SCALE.contains(&end), "{tilt}°: {end}");
+            }
+        }
+        let [lowest, highest] = ends(90., 1.5, 1.);
+        assert!(lowest > *TEMPERATURE_SCALE.start(), "{lowest}");
+        assert!(highest > *TEMPERATURE_SCALE.end(), "{highest}");
+    }
+
+    #[test]
     fn the_seasons_follow_the_height_of_the_sun() {
         // Worked out by hand: 0.28 x 2 sin(30°) x 0.6, a tenth of it at sea.
         let settings = MapSettings {
