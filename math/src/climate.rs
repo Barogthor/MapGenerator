@@ -54,7 +54,7 @@ const SEA_REACH: f32 = 3.;
 /// Time of the year a planet is seen at, without generating it again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Season {
-    /// The mean of the year, the only one the biomes come from.
+    /// The mean of the year, the only one the vegetation comes from.
     #[default]
     Year,
     /// The solstice when the north leans towards the star: the summer there, and the winter in
@@ -196,7 +196,7 @@ pub(crate) mod tests {
         assign_moisture(&mut graph, &settings);
         assign_biomes(&mut graph, &settings);
         for region in &mut graph.regions {
-            region.color = region_color(region, settings.sea_level).into();
+            region.color = region_color(region, Season::Year, settings.sea_level).into();
         }
         graph
     }

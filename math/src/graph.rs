@@ -63,7 +63,12 @@ pub struct Region {
     pub seasonal_gap: f32,
     /// Mean moisture of the corners.
     pub moisture: f32,
+    /// `true` for the land of a planet lying on a mountain, whose snow needs no moisture: a
+    /// steep relief around it, not a high plateau. Always `false` on a flat map.
+    pub mountain: bool,
+    /// That of the year, see `Region::biome_at` for the seasons.
     pub biome: Biome,
+    /// That of its biome over the year, see `map::region_color`.
     pub color: [f32; 3],
 }
 
