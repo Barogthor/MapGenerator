@@ -8,6 +8,7 @@ use crate::{
     boundaries::assign_boundaries,
     climate::{assign_temperature, SUNLIGHTS, TEMPERATURES, TILTS},
     color::RGB,
+    currents::assign_currents,
     delaunay::{NormalTriangulation, VertexType},
     erosion::{cut_volcanic_peaks, erode, EROSIONS},
     graph::{MapGraph, Region},
@@ -117,7 +118,7 @@ pub struct MapSettings {
     pub wind_angle: f32,
     /// Number of local winds, in `LOCAL_WIND_COUNTS`, each turning those of the latitudes
     /// aside around a place drawn from the seed; one more keeps the others. Only used on a
-    /// planet, and without effect when `wind` is null.
+    /// planet, where they push the currents even when `wind` is null.
     pub local_wind_count: usize,
     /// Global temperature, in `TEMPERATURES`: the higher, the warmer every cell. Only used
     /// on a planet, like `tilt`.
@@ -263,6 +264,7 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     }
     assign_rivers(&mut graph, settings.seed, settings.river_count);
     if settings.shape == MapShape::Planet {
+        assign_currents(&mut graph, &settings);
         assign_temperature(&mut graph, &settings);
     }
     assign_moisture(&mut graph, &settings);

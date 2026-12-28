@@ -188,13 +188,18 @@ impl PlanetWinds {
     }
 }
 
+/// The east in a direction `up: Vec3` from the center of a planet, as a unit `Vec3`. The very
+/// poles have none: any direction leads away from them.
+pub(crate) fn east(up: Vec3) -> Vec3 {
+    let east = vec3(-up.y, up.x, 0.).try_normalize(0.);
+    east.unwrap_or_else(Vec3::y)
+}
+
 /// Wind of the bands of latitude in a direction `up: Vec3` from the center of the planet,
 /// as a unit vector tangent to the sphere: as much along the parallel as along the meridian,
 /// to the east and the pole between 30° and 60°, to the west and the equator elsewhere.
 fn band_wind(up: Vec3) -> Vec3 {
-    // The very poles have no east: any direction leads away from them.
-    let east = vec3(-up.y, up.x, 0.).try_normalize(0.);
-    let east = east.unwrap_or_else(Vec3::y);
+    let east = east(up);
     // On the equator, neither pole is closer.
     let hemisphere = if up.z == 0. { 0. } else { up.z.signum() };
     let wind = (east + hemisphere * up.cross(&east)).normalize();
@@ -1012,7 +1017,10 @@ mod tests {
                     for (count, mut other) in [(6, windy), (7, more)] {
                         let case = format!("seed {seed}, {count} winds");
                         assert_ne!(moistures(&other), moistures(bands), "{case}");
-                        // The moisture, the biomes and their colors: nothing else.
+                        assert_ne!(other.currents, bands.currents, "{case}");
+                        // The currents, the moisture, the biomes and their colors: nothing
+                        // else.
+                        other.currents = bands.currents.clone();
                         for (region, band) in other.regions.iter_mut().zip(&bands.regions) {
                             region.moisture = band.moisture;
                             region.biome = band.biome;

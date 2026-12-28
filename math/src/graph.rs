@@ -7,6 +7,7 @@ use spade::Triangulation;
 
 use crate::biomes::Biome;
 use crate::boundaries::PlateBoundary;
+use crate::currents::Current;
 use crate::delaunay::{
     DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
 };
@@ -104,6 +105,9 @@ pub struct MapGraph {
     /// Those along the boundaries of the plates, then the chains of the hotspots, even under
     /// the sea.
     pub volcanoes: Vec<Volcano>,
+    /// Those of the ocean of a planet, over a grid of cells of its own, the same at every size
+    /// of the map. None on a flat map, nor without any ocean.
+    pub currents: Vec<Current>,
 }
 
 impl MapGraph {
@@ -150,6 +154,7 @@ impl MapGraph {
             corners: corners.collect(),
             plates: vec![],
             volcanoes: vec![],
+            currents: vec![],
         }
     }
 
@@ -217,6 +222,7 @@ impl MapGraph {
             corners,
             plates: vec![],
             volcanoes: vec![],
+            currents: vec![],
         }
     }
 
