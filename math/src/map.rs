@@ -17,7 +17,7 @@ use crate::{
     tectonics::{assign_tectonic_elevation, to_height, EPOCHS, ITERATIONS},
     volcanoes::{assign_volcanoes, raise_volcanoes, HOTSPOT_COUNTS, VOLCANO_SHARES},
     water::assign_water,
-    wind::{WINDS, WIND_ANGLES},
+    wind::{LOCAL_WIND_COUNTS, WINDS, WIND_ANGLES},
     Boundary,
 };
 use bracket_noise::prelude::*;
@@ -113,8 +113,12 @@ pub struct MapSettings {
     /// water, any other share gives the same map, since the rain is the only moisture.
     pub wind: f32,
     /// Direction the wind blows towards, in `WIND_ANGLES`: degrees counterclockwise from
-    /// the east. Not used on a planet, whose latitudes decide it.
+    /// the east. Not used on a planet, whose latitudes and local winds decide it.
     pub wind_angle: f32,
+    /// Number of local winds, in `LOCAL_WIND_COUNTS`, each turning those of the latitudes
+    /// aside around a place drawn from the seed; one more keeps the others. Only used on a
+    /// planet, and without effect when `wind` is null.
+    pub local_wind_count: usize,
     /// Global temperature, in `TEMPERATURES`: the higher, the warmer every cell. Only used
     /// on a planet, like `tilt`.
     pub temperature: f32,
@@ -154,6 +158,7 @@ impl Default for MapSettings {
             hotspot_count: 0,
             wind: 0.,
             wind_angle: 0.,
+            local_wind_count: 0,
             temperature: 0.5,
             tilt: 23.,
             sunlight: 1.,
@@ -229,6 +234,10 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     debug_assert!(
         WINDS.contains(&settings.wind) && WIND_ANGLES.contains(&settings.wind_angle),
         "the wind is out of range"
+    );
+    debug_assert!(
+        LOCAL_WIND_COUNTS.contains(&settings.local_wind_count),
+        "the number of local winds is out of range"
     );
     debug_assert!(
         TEMPERATURES.contains(&settings.temperature)
@@ -701,6 +710,24 @@ mod tests {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let graph = new_map(boundary, windy(seed, MapShape::Planet)).graph;
             let actual = planet_fingerprint(&graph);
+            assert_eq!(actual, expected, "seed {seed}: {actual:#x}");
+        }
+    }
+
+    /// The expected planets are the first ones with local winds: 6 of them, as in the app.
+    #[test]
+    fn the_planets_keep_their_local_winds() {
+        for (seed, expected) in [
+            (1, 0x5ac5_6c6e_0359_9c96),
+            (42, 0x5c60_9486_eed1_5847),
+            (12345, 0x976b_6192_717e_2226),
+        ] {
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let settings = MapSettings {
+                local_wind_count: 6,
+                ..windy(seed, MapShape::Planet)
+            };
+            let actual = planet_fingerprint(&new_map(boundary, settings).graph);
             assert_eq!(actual, expected, "seed {seed}: {actual:#x}");
         }
     }

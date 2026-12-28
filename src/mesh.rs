@@ -79,6 +79,9 @@ pub struct MapMesh {
     pub sites: Vec<VertexColor>,
     /// Lines: the frame of the map, then the edges of the regions.
     pub outlines: IndexedMesh,
+    /// Triangles of the arrows of the wind over a planet, in the order they cover each
+    /// other, the same in every `View`: none on a flat map, nor without any wind.
+    pub winds: Vec<VertexColor>,
 }
 
 /// What a `View` alone changes in a `MapMesh`: the map and the display stay the same.
@@ -130,6 +133,7 @@ impl MapMesh {
             layers: view_layers(&edges, map, view),
             sites: region_sites(map.graph()),
             outlines: map_outlines(&edges, map),
+            winds: vec![],
         }
     }
 }

@@ -270,6 +270,10 @@ impl App {
         self.draw_marks(frame, uniforms, &params);
         let layers = &context.pipelines.layers;
         layers.draw(frame, uniforms, &params).unwrap();
+        if context.ui_state.show_winds {
+            let winds = &context.pipelines.winds;
+            winds.draw(frame, uniforms, &params).unwrap();
+        }
     }
 
     /// Draws the sites and the outlines, if the user wants them.

@@ -518,6 +518,53 @@ mod tests {
     }
 
     #[test]
+    fn no_wind_no_arrow() {
+        let mut worker = Worker::default();
+        let mut generated = |shown: &Arc<Map>, shape, wind| {
+            let mut asked = state(View::Biomes, false);
+            asked.settings = MapSettings {
+                shape,
+                wind,
+                ..MapSettings::default()
+            };
+            asked.regenerate = true;
+            let job = Job::next(&mut asked, shown, (View::Biomes, false)).unwrap();
+            run(&mut worker, job)
+        };
+        let calm = generated(&map(), MapShape::Planet, 0.);
+        assert!(whole(&calm).winds.is_empty(), "arrows without a wind");
+        let windy = generated(&calm.map, MapShape::Planet, 0.01);
+        let places = |built: &Built| -> Vec<_> {
+            let winds = whole(built).winds.iter();
+            winds.map(|vertex| vertex.position).collect()
+        };
+        assert!(!places(&windy).is_empty(), "no arrow of a faint wind");
+        // The same ones, whatever the share of the wind.
+        let strong = generated(&windy.map, MapShape::Planet, 1.);
+        assert!(places(&strong) == places(&windy), "another length");
+        let flat = generated(&strong.map, MapShape::Flat, 1.);
+        assert!(whole(&flat).winds.is_empty(), "arrows on a flat map");
+        for in_relief in [false, true] {
+            let mesh = MapMesh::new(&flat.map, View::Biomes, in_relief);
+            assert!(mesh.winds.is_empty(), "arrows on a flat map");
+        }
+
+        // The settings of the next map wait for it: nothing changes on the planet shown.
+        let mut asked = state(View::Biomes, false);
+        asked.shown = MapShape::Planet;
+        asked.show_winds = true;
+        for (shown, wind) in [(&windy.map, 0.), (&calm.map, 1.)] {
+            asked.settings = MapSettings {
+                wind,
+                ..*shown.settings()
+            };
+            assert!(Job::next(&mut asked, shown, (View::Biomes, false)).is_none());
+            let mesh = MapMesh::new(shown, View::Plates, false);
+            assert_eq!(mesh.winds.is_empty(), wind == 1., "arrows of the settings");
+        }
+    }
+
+    #[test]
     fn the_interface_asks_for_one_job_at_a_time() {
         let map = map();
         let drawn = (View::Biomes, false);

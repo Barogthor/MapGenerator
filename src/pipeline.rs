@@ -1,4 +1,4 @@
-//! OpenGL pipelines of the map: its filled regions, its outlines and its sites.
+//! OpenGL pipelines of the map: its filled regions, its outlines, its sites and its winds.
 
 use glium::glutin::surface::{ResizeableSurface, SurfaceTypeTrait};
 use glium::index::{IndicesSource, NoIndices, PrimitiveType};
@@ -202,6 +202,7 @@ pub struct MapPipelines {
     pub layers: RegionPipeline,
     pub sites: SitePipeline,
     pub outlines: WirePipeline,
+    pub winds: RegionPipeline,
 }
 
 impl MapPipelines {
@@ -212,6 +213,7 @@ impl MapPipelines {
             layers: RegionPipeline::new(display),
             sites: SitePipeline::new(display),
             outlines: WirePipeline::new(display),
+            winds: RegionPipeline::new(display),
         }
     }
 
@@ -225,6 +227,7 @@ impl MapPipelines {
         self.layers.update_vertexes(display, &mesh.layers);
         self.sites.update_vertexes(display, &mesh.sites);
         self.outlines.update_indexed(display, &mesh.outlines);
+        self.winds.update_vertexes(display, &mesh.winds);
     }
 
     /// Sends what another view changes in the `MapMesh` already there: the rest stays
