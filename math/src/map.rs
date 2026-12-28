@@ -714,13 +714,15 @@ mod tests {
         }
     }
 
-    /// The expected planets are the first ones with local winds: 6 of them, as in the app.
+    /// The expected planets have 6 local winds, as in the app. They were generated when their
+    /// rain got its real limit, instead of that of 150 passes, too few for the air over the
+    /// ice: nothing else changed.
     #[test]
     fn the_planets_keep_their_local_winds() {
         for (seed, expected) in [
-            (1, 0x5ac5_6c6e_0359_9c96),
-            (42, 0x5c60_9486_eed1_5847),
-            (12345, 0x976b_6192_717e_2226),
+            (1, 0x9d12_f9cd_11b6_df9e),
+            (42, 0x1c92_8610_1a54_edf8),
+            (12345, 0x5ced_6f2d_c0a6_811f),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let settings = MapSettings {
