@@ -5,7 +5,8 @@
 //! number of passes timing the generation and the vertices of the view of the biomes. With
 //! both shapes, each pass times the planet and the flat map one after the other, as the
 //! times of a machine vary from a pass to the next: only their ratios mean something. A
-//! planet is then timed with and without its wind in the same way, to tell what its rain costs.
+//! planet is then timed with and without its wind in the same way, to tell what its rain costs,
+//! and its currents on their own, with the warmth they carry.
 //!
 //! The frames only count the time of the graphics card for the map, without the
 //! interface, and the uploads vary a lot from a run to the next: orders of magnitude.
@@ -20,6 +21,7 @@ use glium::winit::event_loop::EventLoop;
 use glium::winit::window::Window;
 use glium::{Display, Surface};
 
+use math::currents::assign_currents;
 use math::glm::Vec2;
 use math::map::{new_map, Map, MapSettings, MapShape};
 use math::Boundary;
@@ -114,6 +116,24 @@ fn measure_wind(settings: MapSettings, passes: usize) {
     );
 }
 
+/// Prints what the currents of the ocean and their warmth add to the generation of a planet:
+/// they are computed again from its final relief.
+fn measure_currents(map: &Map, passes: usize) {
+    let mut graph = map.graph().clone();
+    let times = (0..passes).map(|_| {
+        let start = Instant::now();
+        assign_currents(&mut graph, map.settings());
+        milliseconds(start.elapsed())
+    });
+    let times: Vec<_> = times.collect();
+    std::hint::black_box(graph);
+    println!(
+        "size {}: currents and their warmth {times:.1?} ms, median {:.1}",
+        map.settings().size,
+        median(&times),
+    );
+}
+
 fn main() {
     let mut arguments = std::env::args().skip(1);
     let size = arguments.next().map_or(512, |s| s.parse().unwrap());
@@ -145,6 +165,10 @@ fn main() {
     }
     if shapes.contains(&MapShape::Planet) {
         measure_wind(settings(MapShape::Planet), passes);
+    }
+    let mut maps_made = maps.iter().flatten();
+    if let Some(planet) = maps_made.find(|map| map.settings().shape == MapShape::Planet) {
+        measure_currents(planet, passes);
     }
     for (shape, times) in shapes.iter().zip(&times) {
         times.print(&format!("size {size}, {shape:?}"));

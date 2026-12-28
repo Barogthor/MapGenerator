@@ -700,14 +700,15 @@ mod tests {
         }
     }
 
-    /// The expected planets were generated when the land got warmer (a lapse of 0.25): only
-    /// their temperatures, and what comes from them, differ from those of commit `aa0c99c`.
+    /// The expected planets were generated when the currents of the ocean started to carry
+    /// warmth: only their temperatures, and what comes from them, differ from those of commit
+    /// `f6e07d3`.
     #[test]
     fn the_planets_keep_their_climate() {
         for (seed, expected) in [
-            (1, 0xf493_ab99_b6d8_e899),
-            (42, 0x7697_20da_c1ba_021a),
-            (12345, 0xca30_059d_7a49_b063),
+            (1, 0x25c5_f7ec_5035_000d),
+            (42, 0xd031_b6de_465a_23e7),
+            (12345, 0x060b_faa0_024d_7116),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let graph = new_map(boundary, windy(seed, MapShape::Planet)).graph;
@@ -716,15 +717,14 @@ mod tests {
         }
     }
 
-    /// The expected planets have 6 local winds, as in the app. They were generated when their
-    /// rain got its real limit, instead of that of 150 passes, too few for the air over the
-    /// ice: nothing else changed.
+    /// The expected planets have 6 local winds, as in the app. They were generated with those
+    /// of `the_planets_keep_their_climate`, and changed for the same reason.
     #[test]
     fn the_planets_keep_their_local_winds() {
         for (seed, expected) in [
-            (1, 0x9d12_f9cd_11b6_df9e),
-            (42, 0x1c92_8610_1a54_edf8),
-            (12345, 0x5ced_6f2d_c0a6_811f),
+            (1, 0x3de4_741f_08e6_afca),
+            (42, 0xa159_ecff_9da6_2be9),
+            (12345, 0xc646_1871_7b2b_0dc0),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let settings = MapSettings {

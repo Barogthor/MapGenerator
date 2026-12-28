@@ -1,9 +1,13 @@
 //! Currents of the ocean of a planet: the wind turns the water into gyres, one per basin and
 //! band of latitude, pressed by the rotation of the planet against the coasts lying to their west.
+//! They carry the warmth of one latitude to another, and to the lands by the coasts.
 //!
 //! This is the model of Stommel, the simplest one with these gyres, over the cells of a
 //! coarse grid whatever the size of the map: on small cells, the water takes far too long to
 //! settle.
+//!
+//! What the water carries is not its temperature but the square of the sine of the latitude
+//! it comes from: the temperature is linear in it, and any climate can then be read from it.
 
 use std::ops::Range;
 
@@ -21,8 +25,23 @@ const GRID_SIZE: u32 = MAP_SIZES[0];
 /// Width of the fast currents along the coasts, in map units.
 const COAST_WIDTH: f32 = 1.5;
 
-/// Passes over the grid until the water has settled.
+/// Passes over the grid until the water has settled, then until its warmth has.
 const PASSES: usize = 150;
+
+/// How far the water carries its warmth: the stronger, the longer it takes to get that of the
+/// latitude it flows through.
+const STRENGTH: f32 = 10.;
+
+/// How much the water also mixes with the one next to it, without flowing there, in the unit of
+/// the stream.
+const MIXING: f32 = 0.3;
+
+/// Distance over which the land forgets the warmth of the ocean, in map units.
+const LAND_REACH: f32 = 3.;
+
+/// Distance to the cells of the grid that a cell of the map reads, in map units: those around
+/// the closest one.
+const GRID_REACH: f32 = 1.7;
 
 /// What flows at a place of the ocean of a planet, see `MapGraph::currents`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,29 +53,84 @@ pub struct Current {
     pub velocity: Vec3,
 }
 
-/// Sets the currents of the `MapGraph` of a planet whose water is final, from the winds of its
-/// `MapSettings`: they push the ocean whatever the share of the rain they bring.
-pub(crate) fn assign_currents(graph: &mut MapGraph, settings: &MapSettings) {
+/// Sets the currents of the `MapGraph` of a planet whose water is final, and the latitudes they
+/// bring their warmth from, from the winds of its `MapSettings`: they push the ocean whatever
+/// the share of the rain they bring.
+pub fn assign_currents(graph: &mut MapGraph, settings: &MapSettings) {
     let ocean = Ocean::of(graph, settings);
     let stream = ocean.stream(&PlanetWinds::new(settings), PASSES);
     graph.currents = ocean.currents(&stream);
+    let shifts = ocean.latitude_shifts(&stream, PASSES);
+    for (region, &cell) in graph.regions.iter_mut().zip(&ocean.closest) {
+        region.latitude_shift = ocean.read(&shifts, cell, region.site);
+    }
 }
 
 /// Ocean of a planet over its coarse grid. An island or a strait smaller than its cells is lost.
 struct Ocean {
     grid: MapGraph,
+    /// Id of the region of the grid that is the closest to each region of the map.
+    closest: Vec<usize>,
     /// Whether each region of the grid is ocean, like most of the map over it.
     wet: Vec<bool>,
 }
 
-/// What holds the stream of a region of the ocean to those around it.
+/// Values of some regions of the grid, each one held to those around it.
+#[derive(Default)]
+struct Balances {
+    /// Each one is balanced after those before it.
+    list: Vec<Balance>,
+    /// Ids of the neighbors of all these regions, and their weights.
+    links: Vec<(usize, f32)>,
+}
+
+/// What holds the value of a region to those around it.
 struct Balance {
     region: usize,
-    /// Its neighbors, among the links of all the balances: their ids and their weights,
-    /// whose sum is 1.
+    /// Its neighbors, among `Balances::links`.
     around: Range<usize>,
-    /// How much the wind turns the water there, counterclockwise.
+    /// What it gets besides the values around it.
     push: f32,
+}
+
+impl Balances {
+    /// Adds the balance of a `region: usize`: its value is the mean of those `around` it, from
+    /// their ids and their weights, and of 0 with the weight `rest: f32`, moved by a
+    /// `push: f32` which counts the less the heavier they all are.
+    fn hold(
+        &mut self,
+        region: usize,
+        around: impl IntoIterator<Item = (usize, f32)>,
+        rest: f32,
+        push: f32,
+    ) {
+        let first = self.links.len();
+        self.links.extend(around);
+        let links = &mut self.links[first..];
+        let weights = links.iter().fold(rest, |sum, (_, weight)| sum + weight);
+        for (_, weight) in links {
+            *weight /= weights;
+        }
+        self.list.push(Balance {
+            region,
+            around: first..self.links.len(),
+            push: push / weights,
+        });
+    }
+
+    /// Values of the `count: usize` regions of the grid after a number of `passes: usize`,
+    /// null for those that nothing holds.
+    fn settle(&self, count: usize, passes: usize) -> Vec<f32> {
+        let mut values = vec![0.; count];
+        for _ in 0..passes {
+            for balance in &self.list {
+                let around = self.links[balance.around.clone()].iter();
+                let around: f32 = around.map(|&(n, weight)| weight * values[n]).sum();
+                values[balance.region] = around + balance.push;
+            }
+        }
+        values
+    }
 }
 
 impl Ocean {
@@ -67,28 +141,22 @@ impl Ocean {
             ..*settings
         });
         let mut most = vec![0; grid.regions.len()];
-        let mut closest = 0;
+        let mut closest = Vec::with_capacity(graph.regions.len());
+        let mut cell = 0;
         for region in &graph.regions {
-            closest = nearest(&grid.regions, closest, region.site);
-            most[closest] += if region.ocean { 1 } else { -1 };
+            cell = nearest(&grid.regions, cell, region.site);
+            closest.push(cell);
+            most[cell] += if region.ocean { 1 } else { -1 };
         }
         let wet = most.iter().map(|&most| most > 0).collect();
-        Self { grid, wet }
+        Self { grid, closest, wet }
     }
 
     /// Stream of the water at every corner of the grid, after a number of `passes: usize`:
     /// the water follows its level lines, the higher ones on its right, faster where they are
     /// closer. Null along the coasts, which nothing then crosses.
     fn stream(&self, winds: &PlanetWinds, passes: usize) -> Vec<f32> {
-        let (balances, links) = self.balances(winds);
-        let mut stream = vec![0.; self.wet.len()];
-        for _ in 0..passes {
-            for balance in &balances {
-                let around = links[balance.around.clone()].iter();
-                let around: f32 = around.map(|&(n, weight)| weight * stream[n]).sum();
-                stream[balance.region] = around - balance.push;
-            }
-        }
+        let stream = self.stream_balances(winds).settle(self.wet.len(), passes);
         let corners = self.grid.corners.iter().map(|corner| {
             let open = corner.touches.iter().all(|&region| self.wet[region]);
             let sum: f32 = corner.touches.iter().map(|&region| stream[region]).sum();
@@ -101,44 +169,88 @@ impl Ocean {
         corners.collect()
     }
 
-    /// Balances of all the regions of the ocean, from the east to the west as the rotation of
-    /// the planet carries the gyres, and the links between them: the friction ties a region to
-    /// all its neighbors, the rotation to those of its east only.
-    fn balances(&self, winds: &PlanetWinds) -> (Vec<Balance>, Vec<(usize, f32)>) {
-        let (regions, corners) = (&self.grid.regions, &self.grid.corners);
+    /// Ids of the regions of the grid, from the east to the west.
+    fn westwards(&self) -> Vec<usize> {
+        let regions = &self.grid.regions;
         let longitude = |region: usize| regions[region].site.y.atan2(regions[region].site.x);
-        let mut order: Vec<_> = (0..regions.len()).filter(|&r| self.wet[r]).collect();
+        let mut order: Vec<_> = (0..regions.len()).collect();
         order.sort_by(|&a, &b| longitude(b).total_cmp(&longitude(a)));
+        order
+    }
 
-        let mut links = vec![];
-        let mut balances = Vec::with_capacity(order.len());
-        for id in order {
+    /// Balances of the stream of all the regions of the ocean, from the east to the west as the
+    /// rotation of the planet carries the gyres: the friction ties a region to all its
+    /// neighbors, the rotation to those of its east only, and the wind turns the water.
+    fn stream_balances(&self, winds: &PlanetWinds) -> Balances {
+        let (regions, corners) = (&self.grid.regions, &self.grid.corners);
+        let mut balances = Balances::default();
+        for id in self.westwards().into_iter().filter(|&id| self.wet[id]) {
             let region = &regions[id];
             let east = east(region.site);
             // The rotation of the planet counts most at the equator, and not at the poles.
             let rotation = (1. - sin_latitude(region).powi(2)).max(0.).sqrt() / COAST_WIDTH;
-            let first = links.len();
-            let (mut weights, mut push) = (0., 0.);
-            for (neighbor, ends) in sides(region) {
+            // Counterclockwise.
+            let mut push = 0.;
+            let around = sides(region).map(|(neighbor, ends)| {
                 let [from, to] = ends.map(|corner| corners[corner].pos);
                 let offset = regions[neighbor].site - region.site;
                 let distance = offset.norm();
                 let eastwards = (offset.dot(&east) / distance).max(0.);
                 let weight = (to - from).norm() * (1. / distance + eastwards * rotation);
-                weights += weight;
                 push += winds.at(from + to).dot(&(to - from));
-                links.push((neighbor, weight));
-            }
-            for (_, weight) in &mut links[first..] {
-                *weight /= weights;
-            }
-            balances.push(Balance {
-                region: id,
-                around: first..links.len(),
-                push: push / weights,
+                (neighbor, weight)
             });
+            let around: Vec<_> = around.collect();
+            balances.hold(id, around, 0., -push);
         }
-        (balances, links)
+        balances
+    }
+
+    /// How far the warmth of every region of the grid comes from, after a number of
+    /// `passes: usize`, see `Region::latitude_shift`: the water mixes what flows in, a little of
+    /// what lies around, and the warmth of its own latitude. The land takes the shift of what
+    /// lies around and forgets it on the way inland.
+    fn latitude_shifts(&self, stream: &[f32], passes: usize) -> Vec<f32> {
+        let (regions, corners) = (&self.grid.regions, &self.grid.corners);
+        let own = |region: usize| sin_latitude(&regions[region]).powi(2);
+        let mut balances = Balances::default();
+        for id in self.westwards() {
+            let site = regions[id].site;
+            let (mut area, mut push) = (0., 0.);
+            let mut around = vec![];
+            for (neighbor, ends) in sides(&regions[id]) {
+                let [from, to] = ends.map(|corner| corners[corner].pos);
+                area += (from - site).cross(&(to - site)).norm() / 2.;
+                let contact = (to - from).norm() / (regions[neighbor].site - site).norm();
+                if !self.wet[id] {
+                    around.push((neighbor, contact));
+                } else if self.wet[neighbor] {
+                    let weight = (-outflow(stream, ends)).max(0.) + MIXING * contact;
+                    push += weight * (own(neighbor) - own(id));
+                    around.push((neighbor, weight));
+                }
+            }
+            let rest = if self.wet[id] {
+                area / STRENGTH
+            } else {
+                area / LAND_REACH.powi(2)
+            };
+            balances.hold(id, around, rest, push);
+        }
+        balances.settle(regions.len(), passes)
+    }
+
+    /// Reads values of the regions of the grid at a `place: Vec3` of the planet, from the
+    /// closest one and its neighbors: the closer, the more they count.
+    fn read(&self, values: &[f32], closest: usize, place: Vec3) -> f32 {
+        let regions = &self.grid.regions;
+        let around = regions[closest].neighbors.iter().copied().chain([closest]);
+        let (sum, weights) = around.fold((0., 0.), |(sum, weights), cell| {
+            let distance = ((regions[cell].site - place).norm() / GRID_REACH).min(1.);
+            let weight = (1. - distance * distance).powi(2);
+            (sum + weight * values[cell], weights + weight)
+        });
+        sum / weights
     }
 
     /// The `Current` of every region of the ocean, from the stream at the corners of the grid.
@@ -200,7 +312,8 @@ fn nearest(regions: &[Region], start: usize, place: Vec3) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::climate::tests::{generate, settings, PLANETS};
+    use crate::climate::tests::{generate, latitude, settings, PLANETS};
+    use crate::climate::{assign_temperature, TEMPERATURE_SCALE};
     use crate::map::MapShape;
 
     /// Local winds of the app.
@@ -259,8 +372,9 @@ mod tests {
         (count > 0).then(|| sum.map(|sum| sum / count as f32))
     }
 
-    /// Whether a land of the map lies less than 2 units to the east (1) or to the west (-1).
-    fn by_the_coast(graph: &MapGraph, place: Vec3, side: f32) -> bool {
+    /// Whether such a region of the map lies less than 2 units to the east (1) or to the west
+    /// (-1) of a place.
+    fn reaches(graph: &MapGraph, place: Vec3, side: f32, such: impl Fn(&Region) -> bool) -> bool {
         let east = Vec3::z().cross(&place).normalize();
         let mut region = 0;
         (1..=4).any(|step| {
@@ -269,7 +383,7 @@ mod tests {
                 region,
                 place + side * 0.5 * step as f32 * east,
             );
-            graph.regions[region].is_land()
+            such(&graph.regions[region])
         })
     }
 
@@ -280,7 +394,7 @@ mod tests {
         let coast = |side, band, way: f32| {
             let near = currents
                 .iter()
-                .filter(|c| by_the_coast(graph, c.site, side));
+                .filter(|c| reaches(graph, c.site, side, Region::is_land));
             way * mean(near, band).expect("no coast")[1]
         };
         // The eastern coast of a land has it to its west.
@@ -419,6 +533,283 @@ mod tests {
             let ratio = fastest(&drowned.currents) / fastest(&planet.currents);
             println!("AC-5: seed {seed}, drowned: {ratio:.2} times the usual speed");
             assert!((0.1..10.).contains(&ratio), "seed {seed}: {ratio}");
+        }
+    }
+
+    /// The same planet with the warmth of its currents under other local winds, then without
+    /// any: only the temperature is assigned again.
+    fn with_and_without(graph: &MapGraph, settings: &MapSettings) -> [MapGraph; 2] {
+        let mut carried = graph.clone();
+        assign_currents(&mut carried, settings);
+        let mut still = graph.clone();
+        for region in &mut still.regions {
+            region.latitude_shift = 0.;
+        }
+        for graph in [&mut carried, &mut still] {
+            assign_temperature(graph, settings);
+        }
+        [carried, still]
+    }
+
+    /// How much warmer the currents make each region of a planet.
+    fn warmth(graph: &MapGraph, settings: &MapSettings) -> Vec<f32> {
+        let [carried, still] = with_and_without(graph, settings);
+        let pairs = carried.regions.iter().zip(&still.regions);
+        pairs.map(|(a, b)| a.temperature - b.temperature).collect()
+    }
+
+    fn largest(values: impl IntoIterator<Item = f32>) -> f32 {
+        let sizes = values.into_iter().map(f32::abs);
+        sizes.fold(0., f32::max)
+    }
+
+    #[test]
+    fn the_currents_bring_the_warmth_of_another_latitude() {
+        for (settings, graph) in PLANETS.iter() {
+            for count in [0, LOCAL_WINDS] {
+                let case = format!("seed {}, {count} local winds", settings.seed);
+                let settings = blown(settings, count);
+                let largest = largest(warmth(graph, &settings));
+                assert!(largest > 0.02, "{case}: {largest}, nothing changed");
+
+                // Each water comes from the latitudes of the ocean, and keeps nothing else.
+                let ocean = Ocean::of(graph, &settings);
+                let stream = ocean.stream(&PlanetWinds::new(&settings), PASSES);
+                let shifts = ocean.latitude_shifts(&stream, PASSES);
+                let wet = (0..ocean.wet.len()).filter(|&region| ocean.wet[region]);
+                let own = |region: usize| sin_latitude(&ocean.grid.regions[region]).powi(2);
+                let (low, high) = wet.clone().map(own).fold((1f32, 0f32), |(low, high), own| {
+                    (low.min(own), high.max(own))
+                });
+                for region in wet {
+                    let from = own(region) + shifts[region];
+                    let known = (low - 1e-5..=high + 1e-5).contains(&from);
+                    assert!(known, "{case}: {from} out of {low}..{high}");
+                }
+
+                // Whatever the climate, between the equator and the pole at the same height.
+                let mut graph = graph.clone();
+                assign_currents(&mut graph, &settings);
+                for (sunlight, temperature, tilt) in
+                    [(1., 0.5, 23.), (0.5, 0., 0.), (1.5, 1., 0.), (1.5, 1., 90.)]
+                {
+                    let climate = MapSettings {
+                        sunlight,
+                        temperature,
+                        tilt,
+                        ..settings
+                    };
+                    let at = |graph: &MapGraph, settings: &MapSettings| {
+                        let mut graph = graph.clone();
+                        assign_temperature(&mut graph, settings);
+                        let regions = graph.regions.iter();
+                        regions.map(|r| r.temperature).collect::<Vec<_>>()
+                    };
+                    let moved = |site: Vec3| {
+                        let mut graph = graph.clone();
+                        for region in &mut graph.regions {
+                            region.site = site;
+                            region.latitude_shift = 0.;
+                        }
+                        at(&graph, &climate)
+                    };
+                    let here = at(&graph, &climate);
+                    let (equator, pole) = (moved(Vec3::x()), moved(Vec3::z()));
+                    for (region, here) in here.iter().enumerate() {
+                        let (a, b) = (equator[region], pole[region]);
+                        let between = (a.min(b)..=a.max(b)).contains(here);
+                        assert!(between, "{case}: {here} out of {a}..{b}");
+                        assert!(TEMPERATURE_SCALE.contains(here), "{case}: {here}");
+                    }
+
+                    let mut higher = graph.clone();
+                    for region in &mut higher.regions {
+                        region.elevation = region.elevation.max(settings.sea_level) + 0.1;
+                    }
+                    for (region, (high, low)) in at(&higher, &climate).iter().zip(&here).enumerate()
+                    {
+                        let land = !graph.regions[region].ocean;
+                        assert!(!land || high < low, "{case}: {high} over {low}");
+                    }
+                    for warmer in [
+                        MapSettings {
+                            sunlight: sunlight + 0.1,
+                            ..climate
+                        },
+                        MapSettings {
+                            temperature: temperature + 0.1,
+                            ..climate
+                        },
+                    ] {
+                        let warmer = at(&graph, &warmer);
+                        let warmed = warmer.iter().zip(&here).all(|(warm, cold)| warm > cold);
+                        assert!(warmed, "{case}: a colder cell");
+                    }
+                }
+            }
+        }
+    }
+
+    /// How much warmer the currents make the eastern coasts of the lands than their western
+    /// ones between two latitudes in degrees, both hemispheres together: less than 2 units
+    /// away in the sea, then on the land.
+    fn contrast(graph: &MapGraph, warmth: &[f32], band: [f32; 2]) -> [f32; 2] {
+        let mean = |at_sea: bool, side: f32| {
+            let regions = graph.regions.iter().zip(warmth).filter(|(region, _)| {
+                (band[0]..=band[1]).contains(&latitude(region))
+                    && if at_sea {
+                        region.ocean
+                    } else {
+                        region.is_land()
+                    }
+                    && reaches(graph, region.site, side, |r| {
+                        if at_sea {
+                            r.is_land()
+                        } else {
+                            r.ocean
+                        }
+                    })
+            });
+            let values: Vec<_> = regions.map(|(_, warmth)| warmth).collect();
+            assert!(!values.is_empty(), "no coast");
+            values.iter().copied().sum::<f32>() / values.len() as f32
+        };
+        // The sea of an eastern coast has the land to its west, and the land has the sea to
+        // its east.
+        [
+            mean(true, -1.) - mean(true, 1.),
+            mean(false, 1.) - mean(false, -1.),
+        ]
+    }
+
+    #[test]
+    fn both_coasts_of_a_continent_differ() {
+        // At sea then on the land, where the eastern coasts are the warmer ones, then the
+        // colder ones.
+        let contrasts = |graph: &MapGraph, settings: &MapSettings| {
+            let warmth = warmth(graph, settings);
+            let [sea, land] = contrast(graph, &warmth, [15., 40.]);
+            let [cold_sea, cold_land] = contrast(graph, &warmth, [50., 70.]);
+            [sea, land, -cold_sea, -cold_land]
+        };
+        for count in [0, LOCAL_WINDS] {
+            let all: Vec<_> = PLANETS
+                .iter()
+                .map(|(settings, graph)| contrasts(graph, &blown(settings, count)))
+                .collect();
+            let mean: [f32; 4] =
+                std::array::from_fn(|i| all.iter().map(|c| c[i]).sum::<f32>() / all.len() as f32);
+            let least: [f32; 4] =
+                std::array::from_fn(|i| all.iter().map(|c| c[i]).fold(f32::MAX, f32::min));
+            println!("AC-8: {count} local winds: {mean:.4?} on average, {least:.4?} at least");
+            for (i, bound) in [0.008, 0.005, 0.008, 0.005].into_iter().enumerate() {
+                assert!(mean[i] >= bound, "{count} local winds: {mean:?}");
+            }
+            for (contrasts, (settings, _)) in all.iter().zip(PLANETS.iter()) {
+                let right = contrasts.iter().all(|&contrast| contrast > 0.);
+                let seed = settings.seed;
+                assert!(right, "seed {seed}, {count} local winds: {contrasts:?}");
+            }
+        }
+        // The larger maps read the same grid.
+        for (seed, size) in [(1, 128), (2, 128), (3, 128), (1, 192)] {
+            let settings = MapSettings {
+                size,
+                ..blown(&settings(seed), LOCAL_WINDS)
+            };
+            let contrasts = contrasts(&generate(settings), &settings);
+            println!("AC-8: seed {seed}, size {size}: {contrasts:.4?}");
+            let right = contrasts.iter().all(|&contrast| contrast > 0.);
+            assert!(right, "seed {seed}, size {size}: {contrasts:?}");
+        }
+    }
+
+    #[test]
+    fn the_currents_only_reach_the_coasts() {
+        for count in [0, LOCAL_WINDS] {
+            let (mut inland, mut farthest, mut coasts) = (0, 0f32, vec![]);
+            for (settings, graph) in PLANETS.iter() {
+                let warmth = warmth(graph, &blown(settings, count));
+                let ocean: Vec<_> = graph.regions.iter().filter(|r| r.ocean).collect();
+                let lands = graph.regions.iter().zip(&warmth);
+                let lands: Vec<_> = lands.filter(|(r, _)| r.is_land()).collect();
+                let coast = lands.iter().filter(|(r, _)| r.coast);
+                coasts.push(largest(coast.map(|(_, &warmth)| warmth)));
+                for (region, warmth) in lands {
+                    if ocean.iter().all(|o| (o.site - region.site).norm() > 6.) {
+                        inland += 1;
+                        farthest = farthest.max(warmth.abs());
+                    }
+                }
+            }
+            println!("AC-10: {count} local winds: {inland} lands far from the ocean, {farthest:.4} at most, {coasts:.3?} on the coasts");
+            let mean = coasts.iter().sum::<f32>() / coasts.len() as f32;
+            assert!(mean > 0.025, "{count} local winds: {mean} on the coasts");
+            let still = coasts.iter().any(|&coast| coast < 0.015);
+            assert!(!still, "{count} local winds: {coasts:?} on the coasts");
+            assert!(inland > 500, "{inland} lands");
+            assert!(farthest < 0.01, "{count} local winds: {farthest}");
+        }
+    }
+
+    #[test]
+    fn the_tilt_reverses_the_currents_warmth() {
+        for count in [0, LOCAL_WINDS] {
+            let (mut least, mut level) = ([f32::MAX; 2], 0f32);
+            for (settings, graph) in PLANETS.iter() {
+                let case = format!("seed {}, {count} local winds", settings.seed);
+                let tilted = |tilt| {
+                    let settings = MapSettings {
+                        tilt,
+                        ..blown(settings, count)
+                    };
+                    warmth(graph, &settings)
+                };
+                let contrast = contrast(graph, &tilted(90.), [15., 40.]);
+                assert!(contrast.iter().all(|&c| c < 0.), "{case}: {contrast:?}");
+                least = [0, 1].map(|i| least[i].min(-contrast[i]));
+                level = level.max(largest(tilted(55.)));
+            }
+            println!("AC-11: {count} local winds: {least:.4?} at least at 90°, {level:.5} at 55°");
+            assert!(level <= 0.005, "{count} local winds: {level} at 55°");
+        }
+    }
+
+    #[test]
+    fn the_warmth_of_the_currents_settles() {
+        for count in [0, LOCAL_WINDS] {
+            let changes = PLANETS.iter().map(|(settings, graph)| {
+                let ocean = Ocean::of(graph, settings);
+                let winds = PlanetWinds::new(&blown(settings, count));
+                let stream = ocean.stream(&winds, PASSES);
+                let [once, twice] =
+                    [1, 2].map(|times| ocean.latitude_shifts(&stream, times * PASSES));
+                assert!(largest(once.iter().copied()) > 0.1, "nothing carried");
+                largest(once.iter().zip(&twice).map(|(a, b)| a - b))
+            });
+            let largest = largest(changes);
+            println!("{count} local winds: {largest:.6} of the square of a sine");
+            assert!(largest < 1e-3, "{count} local winds: {largest}");
+        }
+    }
+
+    #[test]
+    fn a_planet_without_ocean_or_without_land_has_a_sound_warmth() {
+        for seed in 1..=3 {
+            let [dry, drowned] = [0., 1.].map(|sea_level| {
+                generate(MapSettings {
+                    sea_level,
+                    volcano_share: 0.,
+                    hotspot_count: 0,
+                    ..blown(&settings(seed), LOCAL_WINDS)
+                })
+            });
+            let still = dry.regions.iter().all(|r| r.latitude_shift == 0.);
+            assert!(still, "seed {seed}: warmth from no ocean");
+            let shifts = drowned.regions.iter().map(|r| r.latitude_shift);
+            let largest = largest(shifts);
+            println!("seed {seed}, drowned: {largest:.4}");
+            assert!(largest > 0. && largest < 0.5, "seed {seed}: {largest}");
         }
     }
 

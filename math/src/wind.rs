@@ -1018,10 +1018,12 @@ mod tests {
                         let case = format!("seed {seed}, {count} winds");
                         assert_ne!(moistures(&other), moistures(bands), "{case}");
                         assert_ne!(other.currents, bands.currents, "{case}");
-                        // The currents, the moisture, the biomes and their colors: nothing
-                        // else.
+                        // The currents and their warmth, the moisture, the biomes and their
+                        // colors: nothing else.
                         other.currents = bands.currents.clone();
                         for (region, band) in other.regions.iter_mut().zip(&bands.regions) {
+                            region.latitude_shift = band.latitude_shift;
+                            region.temperature = band.temperature;
                             region.moisture = band.moisture;
                             region.biome = band.biome;
                             region.color = band.color;
@@ -1029,7 +1031,7 @@ mod tests {
                         for (corner, band) in other.corners.iter_mut().zip(&bands.corners) {
                             corner.moisture = band.moisture;
                         }
-                        assert!(other == *bands, "{case}: more than the moisture");
+                        assert!(other == *bands, "{case}: more than the climate");
                     }
                     // Without any wind, no local one either.
                     let calm = MapSettings {

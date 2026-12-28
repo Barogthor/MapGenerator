@@ -49,6 +49,10 @@ pub struct Region {
     pub ocean: bool,
     /// `true` for land next to the ocean.
     pub coast: bool,
+    /// What the currents of a planet carry there: added to the square of the sine of its
+    /// latitude, it gives that of the latitude its warmth comes from, closer to the pole when
+    /// positive. Next to nothing far from the ocean, and always 0 on a flat map.
+    pub latitude_shift: f32,
     /// From the coldest to the warmest, in `climate::TEMPERATURE_SCALE` on a planet, see
     /// `climate::FREEZING`. Always 0, under that scale, on a flat map, which has no climate.
     pub temperature: f32,

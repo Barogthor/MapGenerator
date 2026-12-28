@@ -1,6 +1,6 @@
-//! Climate of a planet: the temperature of its cells, from their latitude, their height
-//! above the sea, the sunlight, the tilt of the axis and the global temperature. Its axis is
-//! that of z.
+//! Climate of a planet: the temperature of its cells, from the latitude their warmth comes
+//! from, which the currents of the ocean move, their height above the sea, the sunlight, the
+//! tilt of the axis and the global temperature. Its axis is that of z.
 
 use std::ops::RangeInclusive;
 
@@ -58,6 +58,14 @@ pub(crate) fn sin_latitude(region: &Region) -> f32 {
     region.site.z / region.site.norm()
 }
 
+/// Returns the sine of the latitude the warmth of a `Region` of a planet comes from, as a
+/// `f32`: its own one, moved by the currents within its hemisphere.
+fn sin_warm_latitude(region: &Region) -> f32 {
+    let own = sin_latitude(region);
+    let square = own.powi(2) + region.latitude_shift;
+    square.clamp(0., 1.).sqrt().copysign(own)
+}
+
 /// Temperature of a place, as a `f32` in `TEMPERATURE_SCALE`, from the sine of its latitude and its
 /// `height: f32` above the sea, in units of elevation.
 fn temperature(sin_latitude: f32, height: f32, settings: &MapSettings) -> f32 {
@@ -66,8 +74,8 @@ fn temperature(sin_latitude: f32, height: f32, settings: &MapSettings) -> f32 {
     sea_level - LAPSE * height
 }
 
-/// Sets the temperature of every region of the `MapGraph` of a planet whose elevation and
-/// water are final. The ocean is at sea level, whatever its depth.
+/// Sets the temperature of every region of the `MapGraph` of a planet whose elevation, water
+/// and currents are final. The ocean is at sea level, whatever its depth.
 pub(crate) fn assign_temperature(graph: &mut MapGraph, settings: &MapSettings) {
     for region in &mut graph.regions {
         let height = if region.ocean {
@@ -75,7 +83,7 @@ pub(crate) fn assign_temperature(graph: &mut MapGraph, settings: &MapSettings) {
         } else {
             (region.elevation - settings.sea_level).max(0.)
         };
-        region.temperature = temperature(sin_latitude(region), height, settings);
+        region.temperature = temperature(sin_warm_latitude(region), height, settings);
     }
 }
 
@@ -133,6 +141,12 @@ pub(crate) mod tests {
     /// Sine of the latitude of a region: the axis of the planet is that of z.
     fn sin_latitude(region: &Region) -> f32 {
         region.site.z / region.site.norm()
+    }
+
+    /// Sine of the latitude the warmth of a region comes from, whatever the hemisphere.
+    fn sin_warm_latitude(region: &Region) -> f32 {
+        let square = sin_latitude(region).powi(2) + region.latitude_shift;
+        square.clamp(0., 1.).sqrt()
     }
 
     /// Latitude of a region in degrees, both hemispheres together.
@@ -213,8 +227,8 @@ pub(crate) mod tests {
             for region in &graph.regions {
                 let actual = region.temperature;
                 assert!((0. ..=1.).contains(&actual), "seed {seed}: {actual}");
-                // Its latitude, its height and the settings, and nothing else.
-                let expected = temperature(sin_latitude(region), height(region), settings);
+                // The latitude of its warmth, its height and the settings, and nothing else.
+                let expected = temperature(sin_warm_latitude(region), height(region), settings);
                 assert!((actual - expected).abs() < 1e-6, "seed {seed}: {region:?}");
                 (lowest, highest) = (lowest.min(actual), highest.max(actual));
             }
@@ -232,10 +246,10 @@ pub(crate) mod tests {
             for (region, other) in graph.regions.iter().zip(&under(&other, *settings).regions) {
                 assert_eq!(region.temperature, other.temperature, "seed {seed}");
             }
-            // The cells of the ocean at about the same latitude are at the same temperature,
-            // one from the shallows and the other from the abyss.
+            // The cells of the ocean whose water comes from about the same latitude are at the
+            // same temperature, one from the shallows and the other from the abyss.
             let mut ocean: Vec<_> = graph.regions.iter().filter(|r| r.ocean).collect();
-            ocean.sort_by(|a, b| latitude(a).total_cmp(&latitude(b)));
+            ocean.sort_by(|a, b| sin_warm_latitude(a).total_cmp(&sin_warm_latitude(b)));
             let deeper = ocean.windows(2).filter(|pair| {
                 let gap = (pair[0].temperature - pair[1].temperature).abs();
                 assert!(gap < 0.01, "seed {seed}: {gap} between {pair:?}");
@@ -265,6 +279,31 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_warmth_comes_from_the_same_hemisphere() {
+        for sin_latitude in [-1f32, -0.7, -0.1, 0.1, 0.7, 1.] {
+            let at = |latitude_shift| {
+                let cosine = (1. - sin_latitude * sin_latitude).sqrt();
+                super::sin_warm_latitude(&Region {
+                    site: 18. * nalgebra_glm::vec3(cosine, 0., sin_latitude),
+                    latitude_shift,
+                    ..Region::default()
+                })
+            };
+            assert!((at(0.) - sin_latitude).abs() < 1e-6, "{sin_latitude}");
+            // Up to the pole, or down to the equator, and not beyond.
+            assert_eq!(at(1.), sin_latitude.signum());
+            assert_eq!(at(-1.), 0.);
+        }
+        // Worked out by hand: 0.6² + 0.28 = 0.8².
+        let south = super::sin_warm_latitude(&Region {
+            site: nalgebra_glm::vec3(8., 0., -6.),
+            latitude_shift: 0.28,
+            ..Region::default()
+        });
+        assert!((south + 0.8).abs() < 1e-6, "{south}");
     }
 
     #[test]
@@ -298,7 +337,7 @@ pub(crate) mod tests {
         for (settings, graph) in PLANETS.iter() {
             for region in &graph.regions {
                 assert!((0. ..=1.).contains(&region.elevation), "{region:?}");
-                let expected = former(sin_latitude(region), height(region), settings);
+                let expected = former(sin_warm_latitude(region), height(region), settings);
                 assert_eq!(region.temperature.to_bits(), expected.to_bits());
             }
         }
@@ -390,7 +429,7 @@ pub(crate) mod tests {
                 under(&graph, settings).regions[id].temperature
             };
             let expected = |id: usize, height| {
-                temperature(sin_latitude(&graph.regions[id]), height, &settings)
+                temperature(sin_warm_latitude(&graph.regions[id]), height, &settings)
             };
             let above = at(land, sea_level + 0.2);
             assert!((above - expected(land, 0.2)).abs() < 1e-6, "{sea_level}");
@@ -430,10 +469,13 @@ pub(crate) mod tests {
                 by_band.is_sorted_by(|a, b| a > b),
                 "seed {seed}: {by_band:?}"
             );
-            // Not only their means: no ice at the equator, no water at the poles.
-            let [equator, .., poles] = &bands;
+            // Not only their means: no ice at the equator, no water at the poles. The currents
+            // may thaw a little of it down from 80°.
+            let equator = &bands[0];
             assert!(coldest(equator.iter().copied()) > FREEZING, "seed {seed}");
-            assert!(warmest(poles.iter().copied()) < FREEZING, "seed {seed}");
+            let poles = warmest(band(graph, 80., 90.));
+            println!("AC-3: seed {seed}, at most {poles:.3} at the poles");
+            assert!(poles < FREEZING, "seed {seed}: {poles}");
             means.push(by_band);
         }
         let over_all = [0, 1, 2, 3].map(|i| mean(&means.iter().map(|m| m[i]).collect::<Vec<_>>()));
@@ -479,10 +521,12 @@ pub(crate) mod tests {
         let mut pairs = 0;
         for (settings, graph) in PLANETS.iter() {
             let mut land: Vec<_> = graph.regions.iter().filter(|r| r.is_land()).collect();
-            land.sort_by(|a, b| latitude(a).total_cmp(&latitude(b)));
+            let warm_latitude = |region| sin_warm_latitude(region).asin().to_degrees();
+            land.sort_by(|a, b| warm_latitude(a).total_cmp(&warm_latitude(b)));
             for pair in land.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
-                if latitude(b) - latitude(a) > 0.1 || (height(a) - height(b)).abs() < 0.05 {
+                if warm_latitude(b) - warm_latitude(a) > 0.1 || (height(a) - height(b)).abs() < 0.05
+                {
                     continue;
                 }
                 let a_is_higher = height(a) > height(b);
@@ -530,7 +574,10 @@ pub(crate) mod tests {
             assert!(coldest >= FREEZING, "seed {seed}: ice at {coldest}");
             margin_max = margin_max.min(coldest - FREEZING);
             let beyond = at(0.);
-            let beyond = beyond.regions.iter().filter(|r| latitude(r) > 30.);
+            let thawed = beyond.regions.iter().filter(|r| r.temperature >= FREEZING);
+            let thawed = warmest(thawed.map(latitude));
+            println!("AC-6: seed {seed}, thawed up to {thawed:.1}° at the lowest");
+            let beyond = beyond.regions.iter().filter(|r| latitude(r) > 35.);
             let warmest = warmest(beyond.map(|r| r.temperature));
             assert!(warmest < FREEZING, "seed {seed}: no ice at {warmest}");
             margin_min = margin_min.min(FREEZING - warmest);

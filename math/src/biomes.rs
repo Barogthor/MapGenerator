@@ -353,6 +353,7 @@ mod tests {
     use super::Biome::*;
     use super::*;
     use crate::climate::tests::{height, latitude, under, PLANETS};
+    use crate::currents::assign_currents;
     use crate::graph::Corner;
     use crate::map::{new_map, MapSettings, ReshapingFn};
     use crate::Boundary;
@@ -1421,16 +1422,20 @@ mod tests {
         // Lying on its side, the planet whose poles are frozen by default thaws them.
         for (settings, graph) in planets_under(0.5, 90.) {
             let seed = settings.seed;
-            let polar = |graph: &MapGraph| {
+            let polar = |graph: &MapGraph, from: f32| {
                 let polar = graph.regions.iter();
-                let polar = polar.filter(|r| r.ocean && latitude(r) > 75.);
+                let polar = polar.filter(|r| r.ocean && latitude(r) > from);
                 let biomes: Vec<_> = polar.map(|r| r.biome).collect();
                 assert!(!biomes.is_empty(), "seed {seed}: no polar ocean");
                 biomes
             };
-            assert!(polar(&graph).iter().all(|&b| b == Ocean), "seed {seed}");
+            assert!(
+                polar(&graph, 75.).iter().all(|&b| b == Ocean),
+                "seed {seed}"
+            );
             let default = &PLANETS[seed as usize - 1].1;
-            assert!(polar(default).iter().all(|&b| b == Ice), "seed {seed}");
+            // The currents may thaw a little of the ice down from 80°.
+            assert!(polar(default, 80.).iter().all(|&b| b == Ice), "seed {seed}");
         }
         // Then a colder one: a belt all around the equator, open towards both poles.
         for (settings, graph) in planets_under(0.2, 90.) {
@@ -1553,37 +1558,74 @@ mod tests {
         assert!(thawed > 10_000 && warmed > 10_000, "{thawed}, {warmed}");
     }
 
+    /// Latitudes of the ocean of a planet, the frozen one then the open one.
+    fn ocean_latitudes(graph: &MapGraph) -> [Vec<f32>; 2] {
+        let ocean = graph.regions.iter().filter(|r| r.ocean);
+        let (ice, open): (Vec<_>, Vec<_>) = ocean.partition(|r| r.biome == Ice);
+        [ice, open].map(|cells| cells.into_iter().map(latitude).collect())
+    }
+
     #[test]
     fn the_sunlight_moves_the_ice() {
-        /// Latitudes of the ocean of a planet, the frozen one then the open one.
-        fn ocean(graph: &MapGraph) -> [Vec<f32>; 2] {
-            let ocean = graph.regions.iter().filter(|r| r.ocean);
-            let (ice, open): (Vec<_>, Vec<_>) = ocean.partition(|r| r.biome == Ice);
-            [ice, open].map(|cells| cells.into_iter().map(latitude).collect())
-        }
         for (sunlight, all_frozen) in [(0.5, true), (1.5, false)] {
             for (settings, graph) in planets_in_the_sun(sunlight, 23.) {
-                let [ice, open] = ocean(&graph).map(|cells| cells.len());
+                let [ice, open] = ocean_latitudes(&graph).map(|cells| cells.len());
                 let case = format!("seed {}, {sunlight}: {ice}, {open}", settings.seed);
                 assert!(ice + open > 1000, "{case}");
                 assert_eq!(if all_frozen { open } else { ice }, 0, "{case}");
             }
         }
-        // In between, the ice comes down from the poles to about the same latitude everywhere.
-        for (sunlight, edge) in [(0.8, 48. ..=54.), (1., 62. ..=68.)] {
+        // In between, the ice comes down from the poles, to a latitude the currents move: the
+        // first ice, then the last open water.
+        for (sunlight, ice_edge, open_edge) in
+            [(0.8, 42. ..=50., 54. ..=59.), (1., 61. ..=67., 70. ..=78.)]
+        {
             let (mut lowest_ice, mut highest_open) = (90_f32, 0_f32);
             for (settings, graph) in planets_in_the_sun(sunlight, 23.) {
-                let [ice, open] = ocean(&graph);
+                let [ice, open] = ocean_latitudes(&graph);
                 let ice = ice.into_iter().fold(90., f32::min);
                 let open = open.into_iter().fold(0., f32::max);
                 let case = format!("seed {}, {sunlight}: {ice}, {open}", settings.seed);
-                assert!(edge.contains(&ice) && edge.contains(&open), "{case}");
+                assert!(ice_edge.contains(&ice), "{case}");
+                assert!(open_edge.contains(&open), "{case}");
                 lowest_ice = lowest_ice.min(ice);
                 highest_open = highest_open.max(open);
             }
             println!(
                 "AC-23: at {sunlight}, ice from {lowest_ice:.1}°, water to {highest_open:.1}°"
             );
+        }
+    }
+
+    #[test]
+    fn the_ice_no_longer_follows_a_parallel() {
+        // Without any local wind, then with those of the app.
+        for local_wind_count in [0, 6] {
+            let (mut gaps, mut least) = (vec![], 1_f32);
+            for (settings, graph) in PLANETS.iter() {
+                let case = format!("seed {}, {local_wind_count} local winds", settings.seed);
+                let settings = MapSettings {
+                    local_wind_count,
+                    ..*settings
+                };
+                let mut graph = graph.clone();
+                assign_currents(&mut graph, &settings);
+                let graph = under(&graph, settings);
+                let [ice, open] = ocean_latitudes(&graph);
+                let lowest_ice = ice.iter().copied().fold(90., f32::min);
+                let highest_open = open.iter().copied().fold(0., f32::max);
+                gaps.push(highest_open - lowest_ice);
+                let polar = |latitudes: &[f32]| latitudes.iter().filter(|&&l| l > 80.).count();
+                let (frozen, thawed) = (polar(&ice), polar(&open));
+                let share = frozen as f32 / (frozen + thawed) as f32;
+                assert!(share >= 0.9, "{case}: {frozen} frozen, {thawed} open");
+                least = least.min(share);
+                assert!(lowest_ice > 40., "{case}: ice at {lowest_ice}°");
+            }
+            let mean = gaps.iter().sum::<f32>() / gaps.len() as f32;
+            println!("AC-9: {local_wind_count} local winds: {mean:.1}° on average, {gaps:.1?}");
+            println!("AC-9: at least {least:.3} of the polar ocean is frozen");
+            assert!(mean >= 5., "{local_wind_count} local winds: {mean}°");
         }
     }
 
@@ -1756,7 +1798,15 @@ mod tests {
         let climate = |graph: &MapGraph| {
             let regions = graph.regions.iter();
             let regions = regions.map(|r| (r.temperature, r.moisture, r.biome));
-            (regions.collect::<Vec<_>>(), moistures(graph))
+            // The currents count for something in these temperatures.
+            let moved = |r: &&Region| r.latitude_shift.abs() > 0.05;
+            let moved = graph.regions.iter().filter(moved).count();
+            assert!(
+                moved > 100,
+                "{moved} regions warmed or cooled by the currents"
+            );
+            let currents = graph.currents.clone();
+            (regions.collect::<Vec<_>>(), moistures(graph), currents)
         };
         let mut seen = vec![];
         for seed in [1, 2, 3, 12345] {
@@ -1764,6 +1814,7 @@ mod tests {
             let settings = MapSettings {
                 river_count: 0,
                 seed,
+                local_wind_count: 6,
                 ..windy_planet(1, 1.)
             };
             let [first, again] = std::thread::scope(|scope| {
