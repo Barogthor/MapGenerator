@@ -1,5 +1,5 @@
-//! The planet as a globe: its ground, outlines, sites, rivers, plates, volcanoes and winds
-//! on a sphere, independent of any window.
+//! The planet as a globe: its ground, outlines, sites, rivers, currents, plates, volcanoes and
+//! winds on a sphere, independent of any window.
 //!
 //! The sea is at `PLANET_RADIUS` from the center, whatever its level.
 
@@ -364,7 +364,8 @@ impl<'a> Globe<'a> {
     }
 
     /// Triangles of what runs over the regions in a `View`, as a `Vec<VertexColor>`: the
-    /// boundaries, the movements and the volcanoes of the plates, or the rivers. As on a
+    /// boundaries, the movements and the volcanoes of the plates, or the rivers, with the
+    /// currents of the ocean over the temperature. As on a
     /// flat map, only the rivers follow the irregular edges: the plates are an information
     /// over the planet, along straight edges, each painted over the one before.
     fn layers(&self, view: View, cell_side: f32) -> Vec<VertexColor> {

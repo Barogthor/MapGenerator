@@ -306,6 +306,8 @@ mod tests {
                 lowest = std::array::from_fn(|i| lowest[i].min(gyres[i]));
                 let case = format!("seed {}, {count} local winds", settings.seed);
                 assert!(gyres.iter().all(|&way| way > 0.), "{case}: {gyres:.3?}");
+                // The rotation of the planet presses the gyres against the eastern coasts.
+                assert!(gyres[3] > gyres[4], "{case}: {gyres:.3?}");
             }
             println!("AC-3: {count} local winds: at least {lowest:.3?}");
         }
