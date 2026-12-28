@@ -516,6 +516,7 @@ mod tests {
             ],
             plates: vec![],
             volcanoes: vec![],
+            currents: vec![],
         }
     }
 
@@ -714,6 +715,7 @@ mod tests {
             corners: corners.collect(),
             plates: vec![],
             volcanoes: vec![],
+            currents: vec![],
         }
     }
 

@@ -5,6 +5,7 @@ use egui::{
 use glium::draw_parameters::PolygonOffset;
 use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
+use globe::DARK;
 use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
 use math::climate::{FREEZING, SUNLIGHTS, TEMPERATURES, TEMPERATURE_SCALE, TILTS};
@@ -535,9 +536,39 @@ fn show_temperature_legend(ui: &mut Ui) {
             egui::TextStyle::Body.resolve(ui.style()),
             color,
         );
+        // On the same row, before it: the panel has no room for another one.
+        let row = egui::pos2(ui.min_rect().left(), mark.y + MARK);
+        show_current_legend(ui, row);
     });
-    // The room of the text painted under the bar.
+    // The room of the texts painted under the bar.
     ui.add_space(MARK + ui.text_style_height(&egui::TextStyle::Body));
+}
+
+/// Tells what the arrows over the ocean stand for: one of them, then its name, painted from
+/// `at: Pos2`, their top left corner.
+fn show_current_legend(ui: &Ui, at: egui::Pos2) {
+    const LENGTH: f32 = 16.;
+    const HEAD: f32 = 7.;
+    /// Half the widths of the shaft and of the base of the head.
+    const WIDTHS: [f32; 2] = [1., 4.];
+    const MARGIN: f32 = 1.5;
+
+    let painter = ui.painter();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let left = at + egui::vec2(LENGTH + 6., 0.);
+    let color = ui.visuals().text_color();
+    let text = painter.text(left, egui::Align2::LEFT_TOP, "Currents", font, color);
+    let tail = egui::pos2(at.x, text.center().y);
+    for (color, margin) in [(Color32::WHITE, MARGIN), (swatch_color(DARK), 0.)] {
+        let base = LENGTH - HEAD - margin;
+        let [shaft, head] = WIDTHS.map(|width| width + margin);
+        let shaft = [egui::vec2(-margin, -shaft), egui::vec2(base, shaft)];
+        let shaft = Rect::from_min_max(tail + shaft[0], tail + shaft[1]);
+        painter.rect_filled(shaft, 0., color);
+        let head = [(base, -head), (LENGTH + 2. * margin, 0.), (base, head)];
+        let head = head.map(|(x, y)| tail + egui::vec2(x, y)).to_vec();
+        painter.add(egui::Shape::convex_polygon(head, color, egui::Stroke::NONE));
+    }
 }
 
 /// Shows a `color: [f32; 3]` of the map, then its `label: &str`.
@@ -1575,6 +1606,54 @@ mod tests {
         let ratio = (mark.x - left) / width;
         assert!((ratio - 0.490_91).abs() < 0.005, "the mark is at {ratio}");
         assert!(mark.x > left && mark.x < left + width);
+    }
+
+    #[test]
+    fn the_legend_tells_the_currents() {
+        const LABEL: &str = "Currents";
+        let shown = |view, shown| {
+            let mut state = State {
+                view,
+                shown,
+                ..State::default()
+            };
+            state.settings.shape = shown;
+            shapes_of(state)
+        };
+        // Only along with their arrows: a flat map has neither.
+        for view in View::ALL {
+            assert_eq!(height(&shown(view, MapShape::Flat), LABEL), None);
+            let told = height(&shown(view, MapShape::Planet), LABEL).is_some();
+            assert_eq!(told, view == View::Temperature, "{view:?}");
+        }
+
+        // On the row of the freezing point, beside it, in the smallest window.
+        let shapes = shown(View::Temperature, MapShape::Planet);
+        let [label, freezing] = [LABEL, "Freezing point"].map(|label| {
+            let mut texts = shapes.iter().filter(|shape| match shape {
+                Shape::Text(text) => text.galley.text() == label,
+                _ => false,
+            });
+            texts.next().expect(label).visual_bounding_rect()
+        });
+        assert!((label.center().y - freezing.center().y).abs() < 2.);
+        assert!(
+            label.right() + 4. < freezing.left(),
+            "{label:?}, {freezing:?}"
+        );
+        assert!(label.bottom() < 680., "out of the window: {label:?}");
+        // One of the arrows of the globe before it: dark over white.
+        let heads = shapes.iter().filter_map(|shape| match shape {
+            Shape::Path(path) if path.closed => Some((shape.visual_bounding_rect(), path.fill)),
+            _ => None,
+        });
+        let heads = heads.filter(|(head, _)| (head.center().y - label.center().y).abs() < 4.);
+        let heads: Vec<_> = heads.collect();
+        let colors: Vec<_> = heads.iter().map(|(_, color)| *color).collect();
+        assert_eq!(colors, [Color32::WHITE, swatch_color(globe::DARK)]);
+        for (head, _) in heads {
+            assert!(head.left() > 0. && head.right() < label.left(), "{head:?}");
+        }
     }
 
     #[test]

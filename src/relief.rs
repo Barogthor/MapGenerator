@@ -652,6 +652,7 @@ mod tests {
             ],
             plates: vec![],
             volcanoes: vec![],
+            currents: vec![],
         }
     }
 
