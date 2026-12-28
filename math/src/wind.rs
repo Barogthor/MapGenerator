@@ -316,7 +316,7 @@ fn settled_air((crossings, links): &Crossings, air: &[f32]) -> Vec<f32> {
         }
     }
     // Over the ice that the air hardly leaves, it may end up slightly out of its bounds.
-    air.iter().map(|&air| air.max(0.).min(1.) as f32).collect()
+    air.iter().map(|&air| air.clamp(0., 1.) as f32).collect()
 }
 
 /// Rain that the `air: &[f32]` of a planet leaves on its land.
