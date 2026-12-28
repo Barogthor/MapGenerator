@@ -429,7 +429,8 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Wind"));
     ui.add(percentage_slider(&mut state.settings.wind, WINDS));
     ui.end_row();
-    // The latitudes decide the direction of the wind on a planet, and a flat map has none.
+    // The latitudes and the local winds decide the direction of the wind on a planet, and a
+    // flat map has neither.
     if flat {
         ui.add(label("Wind to"));
         ui.add(

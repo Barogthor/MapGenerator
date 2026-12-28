@@ -113,7 +113,7 @@ pub struct MapSettings {
     /// water, any other share gives the same map, since the rain is the only moisture.
     pub wind: f32,
     /// Direction the wind blows towards, in `WIND_ANGLES`: degrees counterclockwise from
-    /// the east. Not used on a planet, whose latitudes decide it.
+    /// the east. Not used on a planet, whose latitudes and local winds decide it.
     pub wind_angle: f32,
     /// Number of local winds, in `LOCAL_WIND_COUNTS`, each turning those of the latitudes
     /// aside around a place drawn from the seed; one more keeps the others. Only used on a

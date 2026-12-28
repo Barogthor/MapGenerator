@@ -1700,7 +1700,7 @@ mod tests {
             let case = format!("sea level {sea_level}, sunlight {sunlight}");
             let land = land_regions(&graph).len();
             assert_eq!(land, summits, "{case}");
-            let rain = planet_rainfall(&graph, sea_level, &PlanetWinds::default());
+            let rain = planet_rainfall(&graph, sea_level, &PlanetWinds::new(&settings));
             assert!(rain.iter().all(|r| r.is_finite()), "{case}: {rain:?}");
             for region in &graph.regions {
                 assert!(region.temperature.is_finite(), "{case}: {region:?}");
@@ -1786,7 +1786,7 @@ mod tests {
             };
             let graph = graph(settings);
             // The elevations are final: the rain is that of the generation.
-            let rain = planet_rainfall(&graph, sea_level, &PlanetWinds::default());
+            let rain = planet_rainfall(&graph, sea_level, &PlanetWinds::new(&settings));
             let mut land = land_corners(&graph);
             land.sort_by(|&a, &b| {
                 graph.corners[a]
@@ -1816,7 +1816,7 @@ mod tests {
                 ..windy_planet(seed, 1.)
             };
             let graph = graph(settings);
-            let rain = planet_rainfall(&graph, settings.sea_level, &PlanetWinds::default());
+            let rain = planet_rainfall(&graph, settings.sea_level, &PlanetWinds::new(&settings));
             let mut dry = land_corners(&graph);
             dry.retain(|&c| corner_rain(&graph, &rain, c) == 0.);
             assert!(dry.len() > 5_000, "seed {seed}: {}", dry.len());

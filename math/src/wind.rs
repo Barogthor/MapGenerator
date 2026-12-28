@@ -97,7 +97,8 @@ pub(crate) fn rainfall(graph: &MapGraph, angle: f32, sea_level: f32) -> Vec<f32>
 /// closer to the equator and to the poles, it blows to the west.
 const WESTERLIES: Range<f32> = 0.5..0.866_025_4;
 
-/// Passes of the air around a planet: at any size, one more changes the rain by about 0.2 %.
+/// Passes of the air around a planet without local winds: at any size, one more changes the
+/// rain by about 0.2 %.
 const PASSES: usize = 15;
 
 /// The same with local winds: the air they make circle over the ice, where it neither gains
@@ -252,8 +253,9 @@ fn rain_after(graph: &MapGraph, sea_level: f32, winds: &PlanetWinds, passes: usi
     rain
 }
 
-/// Crossings of all the regions of a planet, upwind first as far as a loop allows, with the
-/// links to their upwind neighbors: their ids and their weights, whose sum is 1.
+/// Crossings of all the regions of a planet, upwind first as far as the loops of the air and
+/// the local winds allow, with the links to their upwind neighbors: their ids and
+/// their weights, whose sum is 1.
 fn crossings(
     graph: &MapGraph,
     sea_level: f32,
