@@ -719,13 +719,14 @@ mod tests {
     }
 
     /// The expected planets have 6 local winds, as in the app. They were generated with those
-    /// of `the_planets_keep_their_climate`, and changed for the same reason.
+    /// of `the_planets_keep_their_climate`, and changed for the same reason, then once the air
+    /// of the local winds settled within 1e-12 a pass instead of 1e-7.
     #[test]
     fn the_planets_keep_their_local_winds() {
         for (seed, expected) in [
-            (1, 0x3de4_741f_08e6_afca),
-            (42, 0xa159_ecff_9da6_2be9),
-            (12345, 0xc646_1871_7b2b_0dc0),
+            (1, 0x365b_e610_0bde_cb42),
+            (42, 0x7e25_a7f6_d41b_3840),
+            (12345, 0x89b0_52e7_ea60_06c6),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let settings = MapSettings {

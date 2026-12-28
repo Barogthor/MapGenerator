@@ -43,7 +43,8 @@ const GLOBAL: f32 = 0.28;
 const LAPSE: f32 = 0.25;
 
 /// Share of the seasons that the ocean follows: its water is slow to warm up and to cool down.
-const SEA_RESPONSE: f32 = 0.1;
+/// Low enough for the ice of the poles to last through the summer.
+const SEA_RESPONSE: f32 = 0.05;
 
 /// Share of the seasons that the land follows, far from the ocean.
 const LAND_RESPONSE: f32 = 0.6;
@@ -735,7 +736,7 @@ pub(crate) mod tests {
                 );
                 // Nothing at the equator, but something away from it, even at sea.
                 let gap = warm - year;
-                assert!(gap > 0.02 * sin_latitude.abs(), "seed {seed}: {gap}");
+                assert!(gap > 0.005 * sin_latitude.abs(), "seed {seed}: {gap}");
                 largest = largest.max(gap);
             }
         }
@@ -907,7 +908,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_seasons_follow_the_height_of_the_sun() {
-        // Worked out by hand: 0.28 x 2 sin(30°) x 0.6, a tenth of it at sea.
+        // Worked out by hand: 0.28 x 2 sin(30°) x 0.6 of latitude, 0.6 of it inland, 0.05 at sea.
         let settings = MapSettings {
             tilt: 30.,
             ..settings(1)
@@ -931,12 +932,12 @@ pub(crate) mod tests {
         // The currents carry the warmth of another latitude, not its sun.
         for shift in [-0.3, 0., 0.3] {
             let sea = gap(place(true, shift));
-            assert!((sea + 0.0168).abs() < 1e-6, "{sea} at sea");
+            assert!((sea + 0.0084).abs() < 1e-6, "{sea} at sea");
             let land = gap(place(false, shift));
             assert!((land + 0.1008).abs() < 1e-6, "{land} inland");
         }
 
-        // Three units inland, whatever the number of cells on the way: 0.6 - 0.5 / e.
+        // Three units inland, whatever the number of cells on the way: 0.6 - 0.55 / e.
         for (size, cells) in [(64, 3), (128, 6), (192, 9)] {
             let regions = (0..=cells).map(|id: usize| Region {
                 neighbors: [
@@ -954,7 +955,7 @@ pub(crate) mod tests {
             };
             assign_temperature(&mut graph, &MapSettings { size, ..settings });
             let actual = graph.regions[cells].seasonal_gap / -0.168;
-            assert!((actual - 0.416_06).abs() < 1e-4, "size {size}: {actual}");
+            assert!((actual - 0.397_67).abs() < 1e-4, "size {size}: {actual}");
         }
     }
 

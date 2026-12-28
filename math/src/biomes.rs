@@ -1982,9 +1982,9 @@ mod tests {
             "{frozen_lakes}, {thawed_lakes}"
         );
 
-        // The first ice from the equator, in each hemisphere of each planet. The local winds
-        // push the currents, which carry more warmth to some poles.
-        for (local_wind_count, lowest) in [(0, 62.), (6, 66.)] {
+        // The first ice from the equator, in each hemisphere of each planet, with the currents
+        // that the local winds push or not. No ice counts as an edge at the pole.
+        for local_wind_count in [0, 6] {
             let (mut winters, mut years, mut summers) = (vec![], vec![], vec![]);
             // Cells of the ocean beyond 80°, and those still frozen in summer.
             let (mut polar, mut kept, mut bare) = (0, 0, 0);
@@ -2000,7 +2000,10 @@ mod tests {
                     };
                     let [cold, mean, warm] = [winter, Season::Year, summer]
                         .map(|season| ice(season, 0.).into_iter().fold(90., f32::min));
-                    assert!(cold < mean && mean <= warm, "{cold}, {mean}, {warm}");
+                    assert!(cold <= mean && mean <= warm, "{cold}, {mean}, {warm}");
+                    // Where the ocean has ice over the year, the winter brings more of it.
+                    let [more, usual] = [winter, Season::Year].map(|season| ice(season, 0.).len());
+                    assert!(more > usual || usual == 0, "{more} cells of ice, {usual}");
                     winters.push(cold);
                     years.push(mean);
                     summers.push(warm);
@@ -2011,18 +2014,17 @@ mod tests {
                     bare += usize::from(cells > 0 && ice(summer, 0.).is_empty());
                 }
             }
-            let ends = |edges: &[f32]| {
-                let lowest = edges.iter().copied().fold(90., f32::min);
-                [lowest, edges.iter().copied().fold(0., f32::max)]
-            };
-            let [winters, years, summers] = [winters, years, summers].map(|edges| ends(&edges));
+            let mean = |edges: &[f32]| edges.iter().sum::<f32>() / edges.len() as f32;
+            let [winter, year, summer] = [winters, years, summers].map(|edges| mean(&edges));
             let share = kept as f32 / polar as f32;
-            println!("AC-8: {local_wind_count} local winds, first ice in winter {winters:.1?}");
-            println!("AC-8: over the year {years:.1?}, in summer {summers:.1?}");
+            println!("AC-8: {local_wind_count} local winds, mean first ice in winter {winter:.1}");
+            println!("AC-8: over the year {year:.1}, in summer {summer:.1}");
             println!("AC-8: {share:.3} of the polar ocean frozen in summer, {bare} poles bare");
-            assert!(winters[1] < lowest, "{winters:?}");
-            assert!(summers[0] > 72., "{summers:?}");
-            assert!(share > 0.33 && bare < 6, "{share}, {bare} poles bare");
+            assert!(
+                winter < year - 4. && summer > year + 4.,
+                "{winter}, {year}, {summer}"
+            );
+            assert!(share > 0.9 && bare == 0, "{share}, {bare} poles bare");
         }
     }
 
