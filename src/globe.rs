@@ -761,7 +761,7 @@ pub(crate) mod tests {
     use crate::edges::EdgeLines;
     use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
-    use crate::view::{boundary_color, temperature_color, volcano_color, View};
+    use crate::view::{boundary_color, temperature_color, volcano_color, Look, View};
     use crate::{State, VertexColor};
 
     /// A planet raised by its plates, then worn by the water, without any volcano: their
@@ -815,7 +815,7 @@ pub(crate) mod tests {
         let strip_colors = BoundaryKind::ALL.map(boundary_color);
 
         // Whatever raises a planet, it has plates to show.
-        let noise = MapMesh::new(&PLANETS[0], View::Plates, true);
+        let noise = MapMesh::new(&PLANETS[0], Look::new(View::Plates, true));
         assert!(
             !noise.layers.is_empty(),
             "nothing of the plates of a planet"
@@ -833,7 +833,7 @@ pub(crate) mod tests {
         for map in &planets {
             let name = name(map);
             let graph = map.graph();
-            let mesh = MapMesh::new(map, View::Plates, true);
+            let mesh = MapMesh::new(map, Look::new(View::Plates, true));
             let ground = Surface::new(&mesh.ground.unrolled());
 
             // Everything lies on the ground and faces the sky, each shape in one colour.
@@ -989,14 +989,14 @@ pub(crate) mod tests {
             }
 
             // Another view of the same globe: its colours alone bring the same plates.
-            let colors = MapColors::new(map, View::Plates, true);
+            let colors = MapColors::new(map, Look::new(View::Plates, true));
             let raw = |vertices: &[VertexColor]| -> Vec<_> {
                 vertices.iter().map(|v| (v.position, v.color)).collect()
             };
             assert!(raw(&colors.layers) == raw(&mesh.layers), "{name}: colours");
             assert_eq!(colors.ground.len(), mesh.ground.vertices.len(), "{name}");
             // The other views keep their rivers, and nothing of the plates.
-            let rivers = MapMesh::new(map, View::Biomes, true).layers;
+            let rivers = MapMesh::new(map, Look::new(View::Biomes, true)).layers;
             let water: [f32; 3] = FRESH_WATER_COLOR.into();
             assert!(!rivers.is_empty(), "{name}: no river");
             assert!(rivers.iter().all(|vertex| vertex.color == water), "{name}");
@@ -1162,7 +1162,7 @@ pub(crate) mod tests {
 
             // The craters of lava of the view of the biomes: over every active volcano away
             // from the water, and never on the coast.
-            let biomes = MapMesh::new(map, View::Biomes, true);
+            let biomes = MapMesh::new(map, Look::new(View::Biomes, true));
             let cells = graph.regions.iter().zip(fans(map, &biomes.ground));
             for (id, (region, fan)) in cells.enumerate() {
                 let mut around = region.neighbors.iter().map(|&i| &graph.regions[i]);
@@ -1188,14 +1188,14 @@ pub(crate) mod tests {
             }
 
             // The marks of the view of the plates, over everything else.
-            let plates = MapMesh::new(map, View::Plates, true);
+            let plates = MapMesh::new(map, Look::new(View::Plates, true));
             let ground = Surface::new(&plates.ground.unrolled());
             let [lit, out] = assert_marks(graph, &plates.layers, &ground, &name);
             active += lit;
             extinct += out;
             hidden += graph.volcanoes.len() - lit - out;
             // Another view of the same globe: its colours alone bring the same marks.
-            let colors = MapColors::new(map, View::Plates, true);
+            let colors = MapColors::new(map, Look::new(View::Plates, true));
             let raw = |vertices: &[VertexColor]| -> Vec<_> {
                 vertices.iter().map(|v| (v.position, v.color)).collect()
             };
@@ -1205,7 +1205,7 @@ pub(crate) mod tests {
             );
             // The other views keep their rivers, and no mark.
             for view in [View::Biomes, View::Elevation] {
-                let layers = MapMesh::new(map, view, true).layers;
+                let layers = MapMesh::new(map, Look::new(view, true)).layers;
                 assert!(!layers.is_empty(), "{name}: no river in {view:?}");
                 let marked = layers.iter().any(|v| marks.contains(&v.color));
                 assert!(!marked, "{name}: a mark in {view:?}");
@@ -1238,7 +1238,7 @@ pub(crate) mod tests {
             let map = planet(seed, temperature, tilt);
             let name = name(&map);
             let regions = &map.graph().regions;
-            let mesh = MapMesh::new(&map, View::Biomes, true);
+            let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
             for (region, fan) in regions.iter().zip(fans(&map, &mesh.ground)) {
                 let cold = region.water && region.temperature < FREEZING;
                 // The light leaves the color of the ice on its site, whatever its depth.
@@ -1256,7 +1256,7 @@ pub(crate) mod tests {
             // The climate leaves the rivers, the craters and the layers of the plates alone.
             let warm = planet(seed, 1., tilt);
             let raw = |map: &Map, view| -> Vec<_> {
-                let layers = MapMesh::new(map, view, true).layers;
+                let layers = MapMesh::new(map, Look::new(view, true)).layers;
                 layers.iter().map(|v| (v.position, v.color)).collect()
             };
             for view in [View::Biomes, View::Plates] {
@@ -1512,7 +1512,7 @@ pub(crate) mod tests {
         let mut heights = vec![];
         for map in &maps {
             let sea_level = map.settings().sea_level;
-            let mesh = MapMesh::new(map, View::Biomes, true);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
             for (region, site) in map.graph().regions.iter().zip(&mesh.sites) {
                 if !region.water {
                     let above = (region.elevation - sea_level) / (1. - sea_level);
@@ -1548,7 +1548,7 @@ pub(crate) mod tests {
             let name = name(map);
             let graph = map.graph();
             let sea_level = map.settings().sea_level;
-            let shown = MapMesh::new(map, View::Biomes, false);
+            let shown = MapMesh::new(map, Look::new(View::Biomes, false));
             for (region, fan) in graph.regions.iter().zip(fans(map, &shown.ground)) {
                 let site = position(&fan[0]);
                 let off = (site.normalize() - region.site.normalize()).norm();
@@ -1622,7 +1622,7 @@ pub(crate) mod tests {
             // The display and the view only change the colors: there is no flat planet.
             for view in View::ALL {
                 for in_relief in [false, true] {
-                    let other = MapMesh::new(map, view, in_relief);
+                    let other = MapMesh::new(map, Look::new(view, in_relief));
                     assert!(other.ground.indices == shown.ground.indices, "{name}");
                     let same = other.ground.vertices.iter().zip(&shown.ground.vertices);
                     assert!(
@@ -1656,7 +1656,7 @@ pub(crate) mod tests {
                 assert_eq!(settings.wind, 0.7);
                 let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
                 let map = new_map(boundary, settings);
-                let mesh = MapMesh::new(&map, View::Biomes, true);
+                let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
                 (map, mesh)
             };
             let planets: Vec<_> = planets
@@ -1836,7 +1836,7 @@ pub(crate) mod tests {
             };
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let map = new_map(boundary, settings);
-            let mesh = MapMesh::new(&map, View::Biomes, true);
+            let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
             let name = format!("{}, {count} local winds", name(&map));
             // Those which carry the rain of this planet.
             let winds = PlanetWinds::new(&settings);
@@ -1930,16 +1930,16 @@ pub(crate) mod tests {
             vertices.iter().map(|v| (v.position, v.color)).collect()
         };
         let name = name(map);
-        let rivers = MapMesh::new(map, View::Biomes, true).layers;
+        let rivers = MapMesh::new(map, Look::new(View::Biomes, true)).layers;
         let (below, arrows) = mesh.layers.split_at(rivers.len());
         assert!(raw(below) == raw(&rivers), "{name}: other rivers");
         // Another view of the same globe: its colours alone bring the same arrows.
-        let colors = MapColors::new(map, View::Temperature, true);
+        let colors = MapColors::new(map, Look::new(View::Temperature, true));
         assert!(raw(&colors.layers) == raw(&mesh.layers), "{name}: colours");
         // The other views show none of them.
         let dark = arrows.last().map(|vertex| vertex.color);
         for view in [View::Biomes, View::Elevation, View::Plates] {
-            let layers = MapMesh::new(map, view, true).layers;
+            let layers = MapMesh::new(map, Look::new(view, true)).layers;
             let mut colors = layers.iter().map(|vertex| Some(vertex.color));
             assert!(colors.all(|color| color != dark), "{name}: {view:?}");
         }
@@ -1963,7 +1963,7 @@ pub(crate) mod tests {
         let check = |seed, size| {
             let map = planet(seed, size, 0.5);
             let name = name(&map);
-            let mesh = MapMesh::new(&map, View::Temperature, true);
+            let mesh = MapMesh::new(&map, Look::new(View::Temperature, true));
             let layers = current_layers(&map, &mesh);
             let arrows = drawn_arrows(&layers, &name);
             assert!(arrows.len() > 100, "{name}: {} arrows", arrows.len());
@@ -2064,7 +2064,7 @@ pub(crate) mod tests {
 
         // Without any ocean, only the rivers are left.
         let dry = planet(1, 64, 0.);
-        let mesh = MapMesh::new(&dry, View::Temperature, true);
+        let mesh = MapMesh::new(&dry, Look::new(View::Temperature, true));
         assert!(current_layers(&dry, &mesh).is_empty(), "arrows on the land");
     }
 
@@ -2074,7 +2074,7 @@ pub(crate) mod tests {
         for map in PLANETS.iter() {
             let name = name(map);
             let graph = map.graph();
-            let mesh = MapMesh::new(map, View::Biomes, true);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
             let ground = Surface::new(&mesh.ground.unrolled());
             let lines = edge_lines(map, &mesh.ground);
 
@@ -2124,7 +2124,7 @@ pub(crate) mod tests {
                 );
             }
             for view in [View::Biomes, View::Elevation] {
-                let colors = MapColors::new(map, view, true);
+                let colors = MapColors::new(map, Look::new(view, true));
                 assert_eq!(colors.layers.len(), mesh.layers.len(), "{name}: {view:?}");
             }
 
@@ -2157,7 +2157,7 @@ pub(crate) mod tests {
             let name = name(map);
             let graph = map.graph();
             let segments = segments(map);
-            let mesh = MapMesh::new(map, View::Biomes, true);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
             let lines = edge_lines(map, &mesh.ground);
             let (mut count, mut broken, mut broken_again) = (0, 0, 0);
             for (&[from, to], line) in &lines {
@@ -2342,7 +2342,7 @@ pub(crate) mod tests {
         // On real planets, the slopes are shaded on every side, and none is in the dark.
         let mut sides: [Vec<f32>; 6] = Default::default();
         for map in PLANETS.iter() {
-            let mesh = MapMesh::new(map, View::Biomes, true);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
             let cells = map.graph().regions.iter().zip(fans(map, &mesh.ground));
             for (region, fan) in cells.filter(|(region, _)| !region.water) {
                 let unlit: f32 = View::Biomes.color(region, map.settings()).iter().sum();

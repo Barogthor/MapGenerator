@@ -28,7 +28,7 @@ use math::Boundary;
 use MapGenerator::background::{Drawing, Job, Worker};
 use MapGenerator::mesh::{MapColors, MapMesh};
 use MapGenerator::pipeline::MapPipelines;
-use MapGenerator::view::View;
+use MapGenerator::view::{Look, View};
 use MapGenerator::{draw_params, State, UniformStorage, VertexColor};
 
 fn boundary() -> Boundary {
@@ -70,7 +70,7 @@ impl Times {
         let map = new_map(boundary(), settings);
         self.generation.push(milliseconds(start.elapsed()));
         let start = Instant::now();
-        let mesh = MapMesh::new(&map, View::Biomes, true);
+        let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
         self.mesh.push(milliseconds(start.elapsed()));
         std::hint::black_box(mesh);
         map
@@ -227,7 +227,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
     for &in_relief in displays {
         for view in View::offered(shape) {
             let start = Instant::now();
-            let mesh = MapMesh::new(&map, view, in_relief);
+            let mesh = MapMesh::new(&map, Look::new(view, in_relief));
             let built = start.elapsed();
             let vertices = [
                 mesh.ground.vertices.len(),
@@ -245,7 +245,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
             let uploaded = start.elapsed();
             // What a switch from another view of the same display costs instead.
             let start = Instant::now();
-            let colors = MapColors::new(&map, view, in_relief);
+            let colors = MapColors::new(&map, Look::new(view, in_relief));
             let colors_built = start.elapsed();
             let start = Instant::now();
             pipelines.upload_colors(display, &colors);
@@ -303,8 +303,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
         let job = Job {
             map: map.clone(),
             settings: Some(settings),
-            view: View::Biomes,
-            in_relief: false,
+            look: Look::default(),
             colors_only: false,
         };
         let start = Instant::now();
@@ -344,7 +343,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
         let again = new_map(boundary(), settings);
         let generated = start.elapsed();
         let start = Instant::now();
-        std::hint::black_box(MapMesh::new(&again, View::Biomes, false));
+        std::hint::black_box(MapMesh::new(&again, Look::new(View::Biomes, false)));
         let alone = generated + start.elapsed();
         println!(
             "on the worker, the window {}: map and vertices ready in {:.0} ms ({:.0} ms alone \

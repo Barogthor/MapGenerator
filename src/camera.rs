@@ -448,7 +448,7 @@ mod tests {
     use crate::globe::tests::PLANETS;
     use crate::mesh::{region_outlines, region_triangles, MapMesh};
     use crate::relief::relief_mesh;
-    use crate::view::View;
+    use crate::view::{Look, View};
     use crate::{outlines_fit, show_window, State};
     use egui::{pos2, vec2, Context, RawInput};
     use math::glm::{vec4, Mat4};
@@ -846,7 +846,9 @@ mod tests {
     #[test]
     fn the_planet_fits_the_window() {
         for map in [&PLANETS[0], &PLANETS[1], PLANETS.last().unwrap()] {
-            let ground = MapMesh::new(map, View::Biomes, true).ground.vertices;
+            let ground = MapMesh::new(map, Look::new(View::Biomes, true))
+                .ground
+                .vertices;
             for window in SHAPES {
                 let case = format!("size {}, window {window:?}", map.settings().size);
                 let (camera, free, screen) = globe_camera(window);

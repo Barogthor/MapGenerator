@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use view::{
     biome_label, boundary_color, boundary_label, temperature_color, volcano_color, volcano_label,
-    View,
+    Look, View,
 };
 
 pub mod background;
@@ -174,6 +174,17 @@ impl Default for State {
                 ..MapSettings::default()
             },
             shown: MapShape::Flat,
+        }
+    }
+}
+
+impl State {
+    /// Returns the `Look` asked for a map of a given `MapShape`: a view it does not offer is
+    /// the default one.
+    pub fn look(&self, shape: MapShape) -> Look {
+        Look {
+            view: self.view.on(shape),
+            in_relief: self.in_relief,
         }
     }
 }
@@ -1340,12 +1351,12 @@ mod tests {
         assert!(ticked.show_winds && !ticked.regenerate);
         assert!(ticked.show_outlines && !ticked.show_sites);
         assert_eq!(ticked.settings, settings);
-        let drawn = (ticked.view, ticked.in_relief);
+        let drawn = ticked.look(MapShape::Planet);
         let job = Job::next(&mut ticked, &planet, drawn);
         assert!(job.is_none(), "the worker is asked for the arrows");
         // The same ones in every view: switching it leaves them on the graphics card.
         let arrows = |view| -> Vec<_> {
-            let winds = MapMesh::new(&planet, view, false).winds;
+            let winds = MapMesh::new(&planet, Look::new(view, false)).winds;
             winds.iter().map(|v| (v.position, v.color)).collect()
         };
         let biomes = arrows(View::Biomes);

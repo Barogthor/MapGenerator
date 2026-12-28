@@ -13,7 +13,7 @@ use math::Boundary;
 use crate::edges::EdgeLines;
 use crate::globe::{globe_colors, globe_mesh};
 use crate::relief::{relief_colors, relief_mesh};
-use crate::view::{boundary_color, volcano_color, View};
+use crate::view::{boundary_color, volcano_color, Look, View};
 use crate::VertexColor;
 
 /// Height of the rivers and arrows, above the outlines.
@@ -93,13 +93,13 @@ pub struct MapColors {
 }
 
 impl MapColors {
-    /// Builds what a `View` changes in the `MapMesh` of a `Map`: in relief (3D) when
-    /// `in_relief: bool`, from above (2D) otherwise. A planet is always a globe.
-    pub fn new(map: &Map, view: View, in_relief: bool) -> Self {
+    /// Builds what the view of a `Look` changes in the `MapMesh` of a `Map`.
+    pub fn new(map: &Map, look: Look) -> Self {
+        let view = look.view;
         if map.settings().shape == MapShape::Planet {
             return globe_colors(map, view);
         }
-        if in_relief {
+        if look.in_relief {
             return relief_colors(map, view);
         }
         let edges = EdgeLines::new(map);
@@ -112,13 +112,13 @@ impl MapColors {
 }
 
 impl MapMesh {
-    /// Builds what is drawn for a `Map` in a `View`: in relief (3D) when
-    /// `in_relief: bool`, from above (2D) otherwise. A planet is always a globe.
-    pub fn new(map: &Map, view: View, in_relief: bool) -> Self {
+    /// Builds what is drawn for a `Map` with a given `Look`.
+    pub fn new(map: &Map, look: Look) -> Self {
+        let view = look.view;
         if map.settings().shape == MapShape::Planet {
             return globe_mesh(map, view);
         }
-        if in_relief {
+        if look.in_relief {
             relief_mesh(map, view)
         } else {
             Self::flat(map, view)
@@ -656,14 +656,14 @@ mod tests {
             vertices.iter().map(|v| (v.position, v.color)).collect()
         };
         for in_relief in [false, true] {
-            let shown = MapMesh::new(&map, View::Biomes, in_relief);
+            let shown = MapMesh::new(&map, Look::new(View::Biomes, in_relief));
             assert_eq!(
                 shown.ground.vertices.iter().any(|v| v.position[2] > 0.5),
                 in_relief
             );
             for view in View::ALL {
-                let whole = MapMesh::new(&map, view, in_relief);
-                let colors = MapColors::new(&map, view, in_relief);
+                let whole = MapMesh::new(&map, Look::new(view, in_relief));
+                let colors = MapColors::new(&map, Look::new(view, in_relief));
                 assert_eq!(raw(&colors.ground), raw(&whole.ground.vertices));
                 assert_eq!(raw(&colors.layers), raw(&whole.layers));
                 // What the colors leave in place is the same in every view.
@@ -1012,7 +1012,7 @@ mod tests {
         let lava: [f32; 3] = Biome::Lava.color().into();
         let segments = EdgeLines::new(&map).segments();
         for in_relief in [false, true] {
-            let mesh = MapMesh::new(&map, View::Biomes, in_relief);
+            let mesh = MapMesh::new(&map, Look::new(View::Biomes, in_relief));
             let ground = mesh.ground.unrolled();
             for crater in &craters {
                 let center = ground.iter().filter(|v| position(v) == crater.site.xy());

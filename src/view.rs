@@ -54,6 +54,23 @@ impl View {
     }
 }
 
+/// How a map is drawn: what the user changes without generating it again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    /// What the colors of the map stand for.
+    pub view: View,
+    /// Whether a flat map is drawn in relief (3D) or from above (2D). A planet is always a
+    /// globe.
+    pub in_relief: bool,
+}
+
+impl Look {
+    /// Returns the `Look` of a `View`, in relief when `in_relief: bool`.
+    pub fn new(view: View, in_relief: bool) -> Self {
+        Self { view, in_relief }
+    }
+}
+
 /// From dark to light blue on the water, then from green to white on the land. The
 /// `Region` tells which one it is, not its elevation: a cell whose corners are mostly
 /// under the sea is water even with a mean elevation above it, and the coast is the
