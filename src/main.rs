@@ -381,11 +381,10 @@ impl App {
         const TURN_SPEED: f32 = 0.15;
 
         if let Some(duration) = self.context.frame_diagnostic.duration_since_frame_start() {
-            if self
-                .context
-                .ui_state
-                .play(duration.min(LONGEST_STEP) as f32)
-            {
+            // Nothing to draw in a minimized window: the year goes on once it is back.
+            let seen = self.window.is_minimized() != Some(true);
+            let elapsed = duration.min(LONGEST_STEP) as f32;
+            if seen && self.context.ui_state.play(elapsed) {
                 self.window.request_redraw();
             }
             let step = self
