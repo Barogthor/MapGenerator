@@ -8,7 +8,10 @@ use glium::DrawParameters;
 use globe::DARK;
 use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
-use math::climate::{FREEZING, SUNLIGHTS, TEMPERATURES, TEMPERATURE_SCALE, TILTS};
+use math::climate::{
+    distance_of, sunlight_at, ECCENTRICITIES, FREEZING, SUNLIGHTS, TEMPERATURES, TEMPERATURE_SCALE,
+    TILTS,
+};
 use math::color::PresetColors;
 use math::erosion::EROSIONS;
 use math::map::{DistanceFn, Map, MapSettings, MapShape, ReliefSource, ReshapingFn, MAP_SIZES};
@@ -295,6 +298,43 @@ fn percentage_slider(share: &mut f32, range: RangeInclusive<f32>) -> egui::Slide
         .custom_parser(parse_percentage)
 }
 
+/// Distance of a planet to its star, that of the Earth being 1, then the eccentricity of its
+/// orbit: side by side, as the panel has no room left for another row.
+fn show_orbit_widgets(ui: &mut Ui, settings: &mut MapSettings) {
+    const DECIMALS: usize = 2;
+    /// The smallest step shown, for the arrow keys not to be rounded back.
+    const STEP: f32 = 0.01;
+    // The settings only hold the light: the closest planet gets the most of it.
+    let distances = distance_of(*SUNLIGHTS.end())..=distance_of(*SUNLIGHTS.start());
+    let sunlight = &mut settings.sunlight;
+    let distance = egui::DragValue::from_get_set(|distance| {
+        // Left without a change, a field gives back its value as it is shown: rounded.
+        let shown = egui::emath::round_to_decimals(f64::from(distance_of(*sunlight)), DECIMALS);
+        if let Some(distance) = distance.filter(|&distance| distance != shown) {
+            *sunlight = sunlight_at(distance as f32);
+        }
+        f64::from(distance_of(*sunlight))
+    });
+    let distance = distance
+        .range(distances)
+        .prefix("Distance ")
+        .speed(STEP)
+        .fixed_decimals(DECIMALS);
+    let eccentricity = egui::DragValue::new(&mut settings.eccentricity)
+        .range(ECCENTRICITIES)
+        .prefix("Eccentricity ")
+        .speed(STEP)
+        .fixed_decimals(DECIMALS);
+    ui.horizontal(|ui| {
+        ui.add(distance)
+            .on_hover_text("From its star, that of the Earth being 1: the farther, the colder");
+        ui.add(eccentricity).on_hover_text(
+            "0 for a circle. The planet is the closest to its star in the winter of the north: \
+             the seasons of the south get stronger, those of the north milder",
+        );
+    });
+}
+
 /// Settings only used by `ReliefSource::Tectonic`.
 fn show_growth_widgets(ui: &mut Ui, state: &mut State) {
     ui.add(label("Iterations"));
@@ -542,8 +582,8 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
             LOCAL_WIND_COUNTS,
         ));
         ui.end_row();
-        ui.add(label("Sunlight"));
-        ui.add(percentage_slider(&mut state.settings.sunlight, SUNLIGHTS));
+        ui.add(label("Orbit"));
+        show_orbit_widgets(ui, &mut state.settings);
         ui.end_row();
         ui.add(label("Temperature"));
         ui.add(percentage_slider(
@@ -1700,8 +1740,8 @@ mod tests {
     }
 
     #[test]
-    fn the_planet_offers_its_sunlight() {
-        const ROW: &str = "Sunlight:";
+    fn the_planet_offers_its_orbit() {
+        const ROW: &str = "Orbit:";
         let on_row = |shapes: &[Shape], value: &str| {
             let row = height(shapes, ROW).unwrap_or_else(|| panic!("no {ROW}"));
             shapes.iter().any(|shape| match shape {
@@ -1719,20 +1759,39 @@ mod tests {
             },
             ..State::default()
         };
-        assert!(on_row(&shapes_of(State { ..planet }), "100 %"), "not full");
+        let shapes = shapes_of(State { ..planet });
+        for value in ["Distance 1.00", "Eccentricity 0.00"] {
+            assert!(on_row(&shapes, value), "no {value}");
+        }
+        // It does not widen the panel: the row of the views is the widest.
+        let right = |label: &str| {
+            let text = shapes.iter().find(|shape| match shape {
+                Shape::Text(text) => text.galley.text() == label,
+                _ => false,
+            });
+            text.expect(label).visual_bounding_rect().right()
+        };
+        assert!(right("Eccentricity 0.00") < right("Temperature"));
 
         // Hidden on a flat map, it keeps its value from one shape to the other.
+        let told = |state: State| {
+            let shapes = shapes_of(state);
+            ["Distance 1.10", "Eccentricity 0.17"].map(|value| on_row(&shapes, value))
+        };
         let mut state = State::default();
+        // Worked out by hand: 1 / 0.83^0.5 = 1.098.
         state.settings.sunlight = 0.83;
+        state.settings.eccentricity = 0.17;
         assert_eq!(height(&shapes_of(State { ..state }), ROW), None);
         let asked = click(state, "Planet");
-        assert_eq!(asked.settings.sunlight, 0.83);
-        assert!(on_row(&shapes_of(State { ..asked }), "83 %"), "no 83 %");
+        let settings = asked.settings;
+        assert_eq!((settings.sunlight, settings.eccentricity), (0.83, 0.17));
+        assert_eq!(told(State { ..asked }), [true; 2]);
         let back = click(asked, "Flat");
         assert_eq!(height(&shapes_of(State { ..back }), ROW), None);
         let again = click(back, "Planet");
         assert!(!again.regenerate, "the planet is generated again");
-        assert!(on_row(&shapes_of(again), "83 %"), "the value is lost");
+        assert_eq!(told(again), [true; 2], "the values are lost");
 
         // Next to the other settings of the climate, and everything stays in the window.
         for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
@@ -1786,6 +1845,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_distance_left_as_it_is_keeps_the_sunlight() {
+        // Clicked, then left with a key, a value is read again from its two decimals.
+        let left = |sunlight, shown: &str, typed: Option<&str>| {
+            let mut state = State::default();
+            state.settings.shape = MapShape::Planet;
+            state.settings.sunlight = sunlight;
+            let context = Context::default();
+            let mut place_of_value = None;
+            for step in 0..8 {
+                let press = |pressed| egui::Event::PointerButton {
+                    pos: place_of_value.unwrap(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                };
+                let events = match step {
+                    2 => vec![egui::Event::PointerMoved(place_of_value.unwrap())],
+                    3 => vec![press(true)],
+                    4 => vec![press(false)],
+                    6 => typed
+                        .map(|text| egui::Event::Text(text.to_string()))
+                        .into_iter()
+                        .collect(),
+                    7 => vec![egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    _ => vec![],
+                };
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 680.))),
+                    events,
+                    ..RawInput::default()
+                };
+                let output = context.run(input, |egui| {
+                    show_window(egui, &mut state);
+                });
+                let shapes: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
+                if step < 2 {
+                    place_of_value = place(&shapes, shown);
+                }
+                if step == 5 {
+                    assert_eq!(height(&shapes, shown), None, "{shown} is not edited");
+                }
+                if step == 7 && typed.is_none() {
+                    assert!(height(&shapes, shown).is_some(), "{shown} is not left");
+                }
+            }
+            state.settings.sunlight
+        };
+        for (sunlight, shown) in [
+            (1.5, "Distance 0.82"),
+            (0.83, "Distance 1.10"),
+            (0.5, "Distance 1.41"),
+        ] {
+            assert_eq!(left(sunlight, shown, None), sunlight, "{shown}");
+        }
+        // Another one is taken: 1 / 1.25² = 0.64.
+        let typed = left(1.5, "Distance 0.82", Some("1.25"));
+        assert!((typed - 0.64).abs() < 1e-6, "{typed}");
     }
 
     #[test]
@@ -1893,7 +2018,8 @@ mod tests {
 
     #[test]
     fn the_planet_offers_its_climate_from_one_end_to_the_other() {
-        /// Drags the slider of the row holding a value by some points, to the end of it.
+        /// Drags the slider on the left of a value by some points, to the end of it: that of the
+        /// orbit has none, and is dragged itself.
         fn drag(mut state: State, value: &str, by: f32) -> State {
             let context = Context::default();
             let mut slider = None;
@@ -1922,7 +2048,10 @@ mod tests {
                     slider = output.shapes.iter().find_map(|s| match &s.shape {
                         Shape::Text(text) if text.galley.text() == value => {
                             let text = s.shape.visual_bounding_rect();
-                            Some(text.left_center() - vec2(40., 0.))
+                            Some(match value.contains(char::is_alphabetic) {
+                                true => text.center(),
+                                false => text.left_center() - vec2(40., 0.),
+                            })
                         }
                         _ => None,
                     });
@@ -1957,21 +2086,36 @@ mod tests {
             // As for the other settings, the map waits for the button.
             assert!(!after.regenerate, "the planet is generated again");
         }
+        // The orbit is dragged by its values: the closer to the star, the more light.
         state.settings.sunlight = 0.83;
+        state.settings.eccentricity = 0.17;
         let before = state.settings;
-        for (by, sunlight, percentage) in [(-900., 0.5, "50 %"), (900., 1.5, "150 %")] {
-            let after = drag(State { ..state }, "83 %", by);
-            assert_eq!(after.settings, MapSettings { sunlight, ..before });
-            assert!(!after.regenerate, "the planet is generated again");
-            let told = shapes_of(after);
-            let row = height(&told, "Sunlight:").expect("no Sunlight:");
-            let on_row = told.iter().any(|shape| match shape {
-                Shape::Text(text) if text.galley.text() == percentage => {
-                    (shape.visual_bounding_rect().center().y - row).abs() < 4.
-                }
-                _ => false,
-            });
-            assert!(on_row, "no {percentage}");
+        for (by, sunlight, eccentricity, told) in [
+            (-900., 1.5, 0., ["Distance 0.82", "Eccentricity 0.00"]),
+            (900., 0.5, 0.3, ["Distance 1.41", "Eccentricity 0.30"]),
+        ] {
+            let by_distance = drag(State { ..state }, "Distance 1.10", by);
+            let actual = by_distance.settings.sunlight;
+            assert!((actual - sunlight).abs() < 1e-6, "{actual}");
+            assert!(SUNLIGHTS.contains(&actual), "{actual}");
+            let expected = MapSettings {
+                sunlight: actual,
+                ..before
+            };
+            assert_eq!(by_distance.settings, expected);
+            let by_eccentricity = drag(State { ..state }, "Eccentricity 0.17", by);
+            let expected = MapSettings {
+                eccentricity,
+                ..before
+            };
+            assert_eq!(by_eccentricity.settings, expected);
+            for (after, told) in [by_distance, by_eccentricity].into_iter().zip(told) {
+                assert!(!after.regenerate, "the planet is generated again");
+                let shapes = shapes_of(after);
+                let [row, value] = ["Orbit:", told].map(|label| height(&shapes, label));
+                let gap = row.expect("no Orbit:") - value.expect(told);
+                assert!(gap.abs() < 4., "{told} on another row");
+            }
         }
     }
 
