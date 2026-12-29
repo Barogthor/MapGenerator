@@ -8,7 +8,7 @@ use glium::DrawParameters;
 use globe::DARK;
 use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
-use math::climate::{Season, FREEZING, SUNLIGHTS, TEMPERATURES, TEMPERATURE_SCALE, TILTS};
+use math::climate::{FREEZING, SUNLIGHTS, TEMPERATURES, TEMPERATURE_SCALE, TILTS};
 use math::color::PresetColors;
 use math::erosion::EROSIONS;
 use math::map::{DistanceFn, Map, MapSettings, MapShape, ReliefSource, ReshapingFn, MAP_SIZES};
@@ -105,6 +105,45 @@ impl VertexColor {
 
 glium::implement_vertex!(VertexColor, position, color);
 
+/// What a vertex of the ground of a planet follows over the year, beside its `VertexColor`: its
+/// color at a date is worked out by the shader of `pipeline::SeasonPipeline`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct VertexSeason {
+    /// See `Region::seasonal_waves`.
+    waves: [f32; 3],
+    /// Light on the ground, which multiplies its color.
+    light: f32,
+    /// Colors of the region while it is frozen, then thawed, without this light: from 0 to 255,
+    /// the last channel being unused.
+    frozen: [u8; 4],
+    thawed: [u8; 4],
+}
+
+impl VertexSeason {
+    /// Returns what a vertex follows, from the `Region::seasonal_waves` of its region, the
+    /// `light: f32` on it, and both colors of its region, from 0 to 1.
+    pub fn new(waves: [f32; 3], light: f32, frozen: [f32; 3], thawed: [f32; 3]) -> Self {
+        let [frozen, thawed] = [frozen, thawed].map(|color| {
+            let [r, g, b] = color.map(|channel| (255. * channel).round() as u8);
+            [r, g, b, 255]
+        });
+        Self {
+            waves,
+            light,
+            frozen,
+            thawed,
+        }
+    }
+}
+
+glium::implement_vertex!(
+    VertexSeason,
+    waves normalize(false),
+    light normalize(false),
+    frozen normalize(true),
+    thawed normalize(true)
+);
+
 #[derive(Default, Clone)]
 pub struct UniformStorage<'a>(HashMap<String, UniformValue<'a>>);
 
@@ -122,6 +161,9 @@ impl Uniforms for UniformStorage<'_> {
     }
 }
 
+/// Time a year takes when it is played, in seconds.
+const YEAR_LENGTH: f32 = 20.;
+
 pub struct State {
     pub open_debug: bool,
     pub background_color: [f32; 4],
@@ -137,8 +179,11 @@ pub struct State {
     pub view: View,
     /// Whether the map is shown in relief (3D) or from above (2D).
     pub in_relief: bool,
-    /// When a planet is seen: kept while a map or a view without any season is shown.
-    pub season: Season,
+    /// Date of the year a planet is seen at, see `math::climate::sun_of`: kept while a map or a
+    /// view without any season is shown.
+    pub date: f32,
+    /// Whether the year goes by, wherever the seasons change something.
+    pub playing: bool,
     /// Asks for another map: set by the interface, taken once its generation starts.
     pub regenerate: bool,
     /// What is being prepared away from the window, shown next to the button.
@@ -163,7 +208,8 @@ impl Default for State {
             show_winds: false,
             view: View::default(),
             in_relief: false,
-            season: Season::Year,
+            date: 0.,
+            playing: false,
             regenerate: false,
             work: Work::Idle,
             settings: MapSettings {
@@ -192,17 +238,20 @@ impl State {
     }
 
     /// Returns the `Look` asked for a map of a given `MapShape`: a view it does not offer is
-    /// the default one, and a season that changes nothing is the year.
+    /// the default one.
     pub fn look(&self, shape: MapShape) -> Look {
-        let view = self.view.on(shape);
-        Look {
-            view,
-            in_relief: self.in_relief,
-            season: match view.follows_seasons(shape) {
-                true => self.season,
-                false => Season::Year,
-            },
+        Look::new(self.view.on(shape), self.in_relief)
+    }
+
+    /// Lets the year go by for `seconds: f32` when it is played, and starts another one at its
+    /// end. Returns whether it goes on, as a `bool`: neither on a flat map nor in a view without
+    /// any season, where the date waits.
+    pub fn play(&mut self, seconds: f32) -> bool {
+        let playing = self.playing && self.view.follows_seasons(self.shown);
+        if playing {
+            self.date = (self.date + seconds / YEAR_LENGTH).fract();
         }
+        playing
     }
 }
 
@@ -412,9 +461,15 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
     if state.view.follows_seasons(state.shown) {
         ui.add(label("Season"));
         ui.horizontal(|ui| {
-            for season in Season::ALL {
-                ui.selectable_value(&mut state.season, season, season_label(season));
+            let (icon, action) = match state.playing {
+                true => ("⏸", "Stop the year"),
+                false => ("▶", "Play the year"),
+            };
+            if ui.small_button(icon).on_hover_text(action).clicked() {
+                state.playing = !state.playing;
             }
+            ui.add(egui::Slider::new(&mut state.date, 0.0..=1.0).show_value(false));
+            ui.label(season_label(state.date));
         });
         ui.end_row();
     }
@@ -767,7 +822,7 @@ pub fn show_compass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, vec2, RawInput, Shape};
+    use egui::{pos2, vec2, Pos2, RawInput, Shape};
 
     /// Shapes drawn by the real interface in a `View`.
     fn shapes(view: View) -> Vec<Shape> {
@@ -797,12 +852,7 @@ mod tests {
 
     /// Height of the middle of a text on the screen, `None` when it is not written.
     fn height(shapes: &[Shape], label: &str) -> Option<f32> {
-        shapes.iter().find_map(|shape| match shape {
-            Shape::Text(text) if text.galley.text() == label => {
-                Some(shape.visual_bounding_rect().center().y)
-            }
-            _ => None,
-        })
+        place(shapes, label).map(|place| place.y)
     }
 
     #[test]
@@ -906,7 +956,24 @@ mod tests {
     }
 
     /// Clicks on a text of the real interface, then returns the new `State`.
-    fn click(mut state: State, label: &str) -> State {
+    fn click(state: State, label: &str) -> State {
+        let clicked = click_at(state, |shapes| place(shapes, label));
+        clicked.unwrap_or_else(|| panic!("no {label}"))
+    }
+
+    /// Center of a text on the screen, `None` when it is not written.
+    fn place(shapes: &[Shape], label: &str) -> Option<Pos2> {
+        shapes.iter().find_map(|shape| match shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(shape.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    }
+
+    /// Clicks on the point of the interface found by `target` among its shapes: returns the
+    /// `State` after it, `None` when there is no such point.
+    fn click_at(mut state: State, target: impl Fn(&[Shape]) -> Option<Pos2>) -> Option<State> {
         let context = Context::default();
         let mut button = None;
         for step in 0..6 {
@@ -928,15 +995,10 @@ mod tests {
             let output = context.run(input, |egui| {
                 show_window(egui, &mut state);
             });
-            button = output.shapes.iter().find_map(|s| match &s.shape {
-                Shape::Text(text) if text.galley.text() == label => {
-                    Some(s.shape.visual_bounding_rect().center())
-                }
-                _ => None,
-            });
+            let shapes: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
+            button = target(&shapes);
         }
-        assert!(button.is_some(), "no {label}");
-        state
+        button.map(|_| state)
     }
 
     #[test]
@@ -1528,13 +1590,8 @@ mod tests {
     }
 
     #[test]
-    fn the_planet_offers_its_seasons() {
+    fn the_planet_offers_the_date() {
         const ROW: &str = "Season:";
-        const CHOICES: [(Season, &str); 3] = [
-            (Season::Year, "Year"),
-            (Season::NorthernSummer, "N. summer"),
-            (Season::NorthernWinter, "N. winter"),
-        ];
         let seen = |view, shown, shape| {
             let mut state = State {
                 view,
@@ -1544,8 +1601,6 @@ mod tests {
             state.settings.shape = shape;
             state
         };
-        assert_eq!(State::default().season, Season::Year);
-        assert_eq!(CHOICES.map(|(season, _)| season), Season::ALL);
 
         // Where it changes something, whatever is asked for: on a row of its own.
         for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
@@ -1562,7 +1617,7 @@ mod tests {
                     let offered = seasonal && shown == MapShape::Planet;
                     let row = height(&shapes, ROW);
                     assert_eq!(row.is_some(), offered, "{case}");
-                    for (_, label) in CHOICES {
+                    for label in ["▶", "N. winter"] {
                         let on = height(&shapes, label);
                         assert_eq!(on.is_some(), offered, "{case}: {label}");
                         if let (Some(row), Some(on)) = (row, on) {
@@ -1588,46 +1643,60 @@ mod tests {
             }
         }
 
-        // A choice is only a choice: the planet stays, and so does the legend.
-        let planet = || seen(View::Temperature, MapShape::Planet, MapShape::Planet);
-        let mark = height(&shapes_of(planet()), "Freezing point");
-        for (season, label) in CHOICES {
-            let other = CHOICES.map(|(other, _)| other);
-            for from in other.into_iter().filter(|&from| from != season) {
-                let state = State {
-                    season: from,
-                    ..planet()
-                };
-                let settings = state.settings;
-                let chosen = click(state, label);
-                assert_eq!(chosen.season, season, "from {from:?}");
-                assert_eq!(chosen.look(MapShape::Planet).season, season);
-                assert!(!chosen.regenerate, "the planet is generated again");
-                assert!(chosen.settings == settings && chosen.view == View::Temperature);
-                assert_eq!(height(&shapes_of(chosen), "Freezing point"), mark);
-            }
+        // The label follows the date.
+        let planet = |date| State {
+            date,
+            ..seen(View::Biomes, MapShape::Planet, MapShape::Planet)
+        };
+        assert!(height(&shapes_of(planet(0.6)), "N. summer").is_some());
+
+        // The slider, 100 points wide right after the button, goes from a winter to the next.
+        for (share, dates) in [(0.05, 0. ..=0.1), (0.5, 0.4..=0.6), (0.95, 0.9..=1.)] {
+            let moved = click_at(planet(0.3), |shapes| {
+                let button = place(shapes, "▶")?;
+                Some(pos2(button.x + 19. + 100. * share, button.y))
+            });
+            let date = moved.unwrap().date;
+            println!("the slider at {share}: {date}");
+            assert!(dates.contains(&date), "{date} at {share}");
         }
 
-        // It keeps its value where it is hidden, and changes nothing there.
-        let mut state = click(planet(), "N. winter");
-        for view in ["Elevation", "Plates"] {
-            state = click(state, view);
-            assert_eq!(state.season, Season::NorthernWinter);
-            assert_eq!(state.look(MapShape::Planet).season, Season::Year, "{view}");
+        // The button plays the year, then stops it: the planet stays.
+        let state = planet(0.6);
+        let settings = state.settings;
+        let playing = click(state, "▶");
+        assert!(playing.playing && !playing.regenerate && playing.settings == settings);
+        assert!(!click(playing, "⏸").playing);
+    }
+
+    #[test]
+    fn the_year_goes_by_where_it_shows() {
+        let mut state = State {
+            shown: MapShape::Planet,
+            date: 0.95,
+            ..State::default()
+        };
+        assert!(!state.play(1.) && state.date == 0.95, "it was not played");
+        // A year in 20 seconds, then the next one.
+        state.playing = true;
+        for expected in [0.975, 0., 0.025] {
+            assert!(state.play(0.5));
+            let gap = (state.date - expected).abs();
+            assert!(gap.min(1. - gap) < 1e-5, "{}, not {expected}", state.date);
+            assert!((0. ..1.).contains(&state.date));
         }
-        state.shown = MapShape::Flat;
-        let mut state = click(state, "Biomes");
-        assert_eq!(state.look(MapShape::Flat).season, Season::Year);
-        state.shown = MapShape::Planet;
-        // The ice and the snow follow it as the temperature does.
-        assert_eq!(state.look(MapShape::Planet).season, Season::NorthernWinter);
-        let state = click(state, "N. summer");
-        assert_eq!(state.view, View::Biomes);
-        assert_eq!(state.look(MapShape::Planet).season, Season::NorthernSummer);
-        let state = click(state, "N. winter");
-        let state = click(state, "Temperature");
-        let look = state.look(MapShape::Planet);
-        assert_eq!(look.season, Season::NorthernWinter, "the value is lost");
+        // It waits where nothing shows it, and goes on from there.
+        let date = state.date;
+        for (view, shown) in [
+            (View::Elevation, MapShape::Planet),
+            (View::Plates, MapShape::Planet),
+            (View::Biomes, MapShape::Flat),
+        ] {
+            (state.view, state.shown) = (view, shown);
+            assert!(!state.play(1.) && state.date == date, "{view:?}, {shown:?}");
+        }
+        (state.view, state.shown) = (View::Temperature, MapShape::Planet);
+        assert!(state.play(1.) && state.date > date);
     }
 
     #[test]

@@ -29,7 +29,7 @@ use MapGenerator::background::{Drawing, Job, Part, Worker};
 use MapGenerator::mesh::{MapColors, MapMesh};
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::view::{Look, View};
-use MapGenerator::{draw_params, State, UniformStorage, VertexColor};
+use MapGenerator::{draw_params, State, UniformStorage, VertexColor, VertexSeason};
 
 fn boundary() -> Boundary {
     Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.)
@@ -238,7 +238,8 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
             ];
             let indices = [mesh.ground.indices.len(), mesh.outlines.indices.len()];
             let bytes = vertices.iter().sum::<usize>() * size_of::<VertexColor>()
-                + indices.iter().sum::<usize>() * size_of::<u32>();
+                + indices.iter().sum::<usize>() * size_of::<u32>()
+                + mesh.seasons.len() * size_of::<VertexSeason>();
             let start = Instant::now();
             pipelines.upload(display, &mesh);
             display.finish();
@@ -252,14 +253,15 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
             display.finish();
             let colors_uploaded = start.elapsed();
             let mut frames = vec![];
-            for _ in 0..20 {
+            // Another date at each frame, as while the year is played.
+            for step in 0..20 {
                 let start = Instant::now();
                 let mut frame = display.draw();
                 frame.clear_color_and_depth((0., 0., 0., 1.), 1.);
                 let params = draw_params();
+                let seen = (view, step as f32 / 20.);
                 pipelines
-                    .ground
-                    .draw(&mut frame, &uniforms, &params)
+                    .draw_ground(shape, seen, &mut frame, &uniforms, &params)
                     .unwrap();
                 pipelines
                     .layers

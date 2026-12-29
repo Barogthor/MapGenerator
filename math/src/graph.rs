@@ -7,7 +7,7 @@ use spade::Triangulation;
 
 use crate::biomes::Biome;
 use crate::boundaries::PlateBoundary;
-use crate::climate::Season;
+use crate::climate::sun_of;
 use crate::currents::Current;
 use crate::delaunay::{
     DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
@@ -58,15 +58,18 @@ pub struct Region {
     /// planet, see `climate::FREEZING`. Always 0, under that scale, on a flat map, which has no
     /// climate.
     pub temperature: f32,
-    /// What the summer of the north adds to the temperature, and its winter takes away:
-    /// negative in the south. Always 0 on a flat map.
+    /// What the seasons add to the temperature at most, in the summer of the north, and take
+    /// away in its winter: negative in the south. Always 0 on a flat map.
     pub seasonal_gap: f32,
+    /// How late the seasons come after the sun, in radians, a whole year being 2π: from about
+    /// 54 days far inland to 88 at sea.
+    pub seasonal_lag: f32,
     /// Mean moisture of the corners.
     pub moisture: f32,
     /// `true` for the land of a planet lying on a mountain, whose snow needs no moisture: a
     /// steep relief around it, not a high plateau. Always `false` on a flat map.
     pub mountain: bool,
-    /// That of the year, see `Region::biome_at` for the seasons.
+    /// That of the year, see `Region::biome_when` for the seasons.
     pub biome: Biome,
     /// That of its biome over the year, see `map::region_color`.
     pub color: [f32; 3],
@@ -79,14 +82,24 @@ impl Region {
         self.in_map && !self.water
     }
 
-    /// Returns the temperature at a `Season`, as a `f32`: at `Season::Year`, exactly
-    /// `Region::temperature`. That of a hot summer may leave `climate::TEMPERATURE_SCALE`.
-    pub fn temperature_at(&self, season: Season) -> f32 {
-        match season {
-            Season::Year => self.temperature,
-            Season::NorthernSummer => self.temperature + self.seasonal_gap,
-            Season::NorthernWinter => self.temperature - self.seasonal_gap,
-        }
+    /// Returns what the temperature follows over the year, as a `[f32; 3]`: its mean, then
+    /// what it takes from each of both numbers of `climate::sun_of` at a date.
+    pub fn seasonal_waves(&self) -> [f32; 3] {
+        let (sin, cos) = self.seasonal_lag.sin_cos();
+        [
+            self.temperature,
+            self.seasonal_gap * cos,
+            self.seasonal_gap * sin,
+        ]
+    }
+
+    /// Returns the temperature at a `date: f32` of the year, see `climate::sun_of`, as a `f32`.
+    /// That of a hot summer may leave `climate::TEMPERATURE_SCALE`. The shader of the seasons
+    /// computes the same.
+    pub fn temperature_at(&self, date: f32) -> f32 {
+        let [mean, with_sun, after_sun] = self.seasonal_waves();
+        let [cos, sin] = sun_of(date);
+        mean + with_sun * cos + after_sun * sin
     }
 }
 

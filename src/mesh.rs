@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 
 use math::biomes::FRESH_WATER_COLOR;
-use math::climate::Season;
 use math::color::PresetColors;
 use math::glm::{Vec2, Vec3};
 use math::graph::{MapGraph, Region};
@@ -15,7 +14,7 @@ use crate::edges::EdgeLines;
 use crate::globe::{globe_colors, globe_mesh};
 use crate::relief::{relief_colors, relief_mesh};
 use crate::view::{boundary_color, volcano_color, Look, View};
-use crate::VertexColor;
+use crate::{VertexColor, VertexSeason};
 
 /// Height of the rivers and arrows, above the outlines.
 const OVERLAY_Z: f32 = 2.;
@@ -83,10 +82,12 @@ pub struct MapMesh {
     /// Triangles of the arrows of the wind over a planet, in the order they cover each
     /// other, the same in every `View`: none on a flat map, nor without any wind.
     pub winds: Vec<VertexColor>,
+    /// What each vertex of the ground of a planet follows over the year, the same in every
+    /// `View`: none on a flat map.
+    pub seasons: Vec<VertexSeason>,
 }
 
-/// What a `View` alone changes in a `MapMesh`: the map and the display stay the same. The
-/// season of a planet in the same view changes less, see `globe_ground`.
+/// What a `View` alone changes in a `MapMesh`: the map and the display stay the same.
 pub struct MapColors {
     /// Vertices of `MapMesh::ground`, whose indices do not change.
     pub ground: Vec<VertexColor>,
@@ -95,7 +96,7 @@ pub struct MapColors {
 }
 
 impl MapColors {
-    /// Builds what the view and the season of a `Look` change in the `MapMesh` of a `Map`.
+    /// Builds what the view of a `Look` changes in the `MapMesh` of a `Map`.
     pub fn new(map: &Map, look: Look) -> Self {
         if map.settings().shape == MapShape::Planet {
             return globe_colors(map, look);
@@ -105,9 +106,7 @@ impl MapColors {
             return relief_colors(map, view);
         }
         let edges = EdgeLines::new(map);
-        let ground = region_triangles(&edges, |region| {
-            view.color(region, Season::Year, map.settings())
-        });
+        let ground = region_triangles(&edges, |region| view.color(region, map.settings()));
         Self {
             ground: ground.vertices,
             layers: view_layers(&edges, map, view),
@@ -133,13 +132,12 @@ impl MapMesh {
     pub fn flat(map: &Map, view: View) -> Self {
         let edges = EdgeLines::new(map);
         Self {
-            ground: region_triangles(&edges, |region| {
-                view.color(region, Season::Year, map.settings())
-            }),
+            ground: region_triangles(&edges, |region| view.color(region, map.settings())),
             layers: view_layers(&edges, map, view),
             sites: region_sites(map.graph()),
             outlines: map_outlines(&edges, map),
             winds: vec![],
+            seasons: vec![],
         }
     }
 }

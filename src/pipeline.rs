@@ -1,13 +1,19 @@
-//! OpenGL pipelines of the map: its filled regions, its outlines, its sites and its winds.
+//! OpenGL pipelines of the map: its filled regions, those of a planet over the year, its
+//! outlines, its sites and its winds.
 
 use glium::glutin::surface::{ResizeableSurface, SurfaceTypeTrait};
 use glium::index::{IndicesSource, NoIndices, PrimitiveType};
+use glium::texture::{MipmapsOption, Texture1d, UncompressedFloatFormat};
+use glium::uniforms::{SamplerBehavior, SamplerWrapFunction, UniformValue};
 use glium::{
     Display, DrawError, DrawParameters, Frame, IndexBuffer, Program, Surface, VertexBuffer,
 };
+use math::climate::{sun_of, FREEZING, MELTING, TEMPERATURE_SCALE};
+use math::map::MapShape;
 
 use crate::mesh::{IndexedMesh, MapColors, MapMesh};
-use crate::{UniformStorage, VertexColor};
+use crate::view::{temperature_gradient, View};
+use crate::{UniformStorage, VertexColor, VertexSeason};
 
 /// Vertices on the graphics card, with the indices of the shapes drawn from them when
 /// they share their vertices.
@@ -57,6 +63,14 @@ impl Buffers {
         self.indexes = Some(indexes.expect("failed to build an index buffer"));
     }
 
+    /// Which vertices the shapes are drawn from, in order.
+    fn indices(&self) -> IndicesSource<'_> {
+        match &self.indexes {
+            Some(indexes) => indexes.into(),
+            None => NoIndices(self.primitive).into(),
+        }
+    }
+
     /// Draws the shapes on a `Frame`.
     fn draw(
         &self,
@@ -64,13 +78,9 @@ impl Buffers {
         uniforms: &UniformStorage,
         draw_parameters: &DrawParameters<'_>,
     ) -> Result<(), DrawError> {
-        let indexes: IndicesSource = match &self.indexes {
-            Some(indexes) => indexes.into(),
-            None => NoIndices(self.primitive).into(),
-        };
         frame.draw(
             &self.vertexes,
-            indexes,
+            self.indices(),
             &self.program,
             uniforms,
             draw_parameters,
@@ -196,9 +206,95 @@ impl RegionPipeline {
     }
 }
 
+/// Draws the ground of a planet at a date of the year, in the views the seasons change: the
+/// graphics card works out its colors, so that another date sends it nothing else.
+pub struct SeasonPipeline {
+    /// What each vertex of the ground follows over the year, in the same order.
+    vertexes: VertexBuffer<VertexSeason>,
+    /// Colors of `TEMPERATURE_SCALE`, from its start to its end.
+    gradient: Texture1d,
+    program: Program,
+}
+
+impl SeasonPipeline {
+    /// Builds the pipeline of the seasons, without any vertex yet.
+    pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
+        let vertex_src = include_str!("../resources/shaders/season.vs.glsl");
+        let frag_src = include_str!("../resources/shaders/map.fs.glsl");
+        let colors = temperature_gradient()
+            .into_iter()
+            .map(|[r, g, b]| (r, g, b));
+        let gradient = Texture1d::with_format(
+            display,
+            colors.collect::<Vec<_>>(),
+            UncompressedFloatFormat::F32F32F32,
+            MipmapsOption::NoMipmap,
+        );
+        Self {
+            vertexes: VertexBuffer::empty(display, 0).expect("failed to build a vertex buffer"),
+            gradient: gradient.expect("failed to build the gradient of the temperatures"),
+            program: Program::from_source(display, vertex_src, frag_src, None).unwrap(),
+        }
+    }
+
+    /// Replaces what the ground follows by `data: &[VertexSeason]`, one per vertex.
+    pub fn update_vertexes(
+        &mut self,
+        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
+        data: &[VertexSeason],
+    ) {
+        self.vertexes = VertexBuffer::new(display, data).expect("failed to build a vertex buffer");
+    }
+
+    /// Draws the triangles of the `ground: &RegionPipeline` of a planet on a `Frame`, in the
+    /// colors of a `View` at a `date: f32` of the year, see `math::climate::sun_of`.
+    /// The ground must come from the same `MapMesh`: both have as many vertices.
+    pub fn draw(
+        &self,
+        ground: &RegionPipeline,
+        (view, date): (View, f32),
+        frame: &mut Frame,
+        uniforms: &UniformStorage,
+        draw_parameters: &DrawParameters<'_>,
+    ) -> Result<(), DrawError> {
+        // Without this, the graphics card would read past the shorter one.
+        assert_eq!(ground.0.vertexes.len(), self.vertexes.len());
+        let clamped = SamplerBehavior {
+            wrap_function: (
+                SamplerWrapFunction::Clamp,
+                SamplerWrapFunction::Clamp,
+                SamplerWrapFunction::Clamp,
+            ),
+            ..SamplerBehavior::default()
+        };
+        let scale = [*TEMPERATURE_SCALE.start(), *TEMPERATURE_SCALE.end()];
+        let mut uniforms = uniforms.clone();
+        uniforms.add("sun", UniformValue::Vec2(sun_of(date)));
+        uniforms.add("freezing", UniformValue::Float(FREEZING));
+        uniforms.add("melting", UniformValue::Float(MELTING));
+        uniforms.add("scale", UniformValue::Vec2(scale));
+        uniforms.add(
+            "temperatures",
+            UniformValue::Bool(view == View::Temperature),
+        );
+        uniforms.add(
+            "gradient",
+            UniformValue::Texture1d(&self.gradient, Some(clamped)),
+        );
+        frame.draw(
+            (&ground.0.vertexes, &self.vertexes),
+            ground.0.indices(),
+            &self.program,
+            &uniforms,
+            draw_parameters,
+        )
+    }
+}
+
 /// The pipelines drawing a map: what a `MapMesh` is sent to.
 pub struct MapPipelines {
     pub ground: RegionPipeline,
+    pub seasons: SeasonPipeline,
     pub layers: RegionPipeline,
     pub sites: SitePipeline,
     pub outlines: WirePipeline,
@@ -210,6 +306,7 @@ impl MapPipelines {
     pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
         Self {
             ground: RegionPipeline::new(display),
+            seasons: SeasonPipeline::new(display),
             layers: RegionPipeline::new(display),
             sites: SitePipeline::new(display),
             outlines: WirePipeline::new(display),
@@ -228,26 +325,37 @@ impl MapPipelines {
         self.sites.update_vertexes(display, &mesh.sites);
         self.outlines.update_indexed(display, &mesh.outlines);
         self.winds.update_vertexes(display, &mesh.winds);
+        self.seasons.update_vertexes(display, &mesh.seasons);
     }
 
     /// Sends what another view changes in the `MapMesh` already there: the rest stays
-    /// on the graphics card. A season alone goes through `upload_ground`.
+    /// on the graphics card.
     pub fn upload_colors(
         &mut self,
         display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
         colors: &MapColors,
     ) {
-        self.upload_ground(display, &colors.ground);
+        self.ground.update_vertexes(display, &colors.ground);
         self.layers.update_vertexes(display, &colors.layers);
     }
 
-    /// Sends what a season changes in the `MapMesh` already there: the vertices of its ground,
-    /// as a `&[VertexColor]`.
-    pub fn upload_ground(
-        &mut self,
-        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
-        ground: &[VertexColor],
-    ) {
-        self.ground.update_vertexes(display, ground);
+    /// Draws the ground of a map of a given `MapShape` on a `Frame`: in the colors of a `date:
+    /// f32` of the year where the seasons change the `View` it was built for, else as it is.
+    pub fn draw_ground(
+        &self,
+        shape: MapShape,
+        (view, date): (View, f32),
+        frame: &mut Frame,
+        uniforms: &UniformStorage,
+        draw_parameters: &DrawParameters<'_>,
+    ) -> Result<(), DrawError> {
+        match view.follows_seasons(shape) {
+            true => {
+                let seen = (view, date);
+                self.seasons
+                    .draw(&self.ground, seen, frame, uniforms, draw_parameters)
+            }
+            false => self.ground.draw(frame, uniforms, draw_parameters),
+        }
     }
 }

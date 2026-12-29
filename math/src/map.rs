@@ -6,7 +6,7 @@ use crate::spade::{InsertionError, Triangulation};
 use crate::{
     biomes::{assign_biomes, assign_moisture, Biome},
     boundaries::assign_boundaries,
-    climate::{assign_temperature, Season, SUNLIGHTS, TEMPERATURES, TILTS},
+    climate::{assign_temperature, SUNLIGHTS, TEMPERATURES, TILTS},
     color::RGB,
     currents::assign_currents,
     delaunay::{NormalTriangulation, VertexType},
@@ -270,7 +270,7 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     assign_moisture(&mut graph, &settings);
     assign_biomes(&mut graph, &settings);
     for region in &mut graph.regions {
-        region.color = region_color(region, Season::Year, settings.sea_level).into();
+        region.color = region_color(region, region.biome, settings.sea_level).into();
     }
 
     Map {
@@ -430,10 +430,9 @@ pub(crate) fn average_elevation(graph: &mut MapGraph) {
     }
 }
 
-/// Returns the `RGB` color of a `Region` at a `Season`: that of its biome, the ocean darkening
-/// with its depth below the `sea_level: f32`.
-pub fn region_color(region: &Region, season: Season, sea_level: f32) -> RGB {
-    let biome = region.biome_at(season);
+/// Returns the `RGB` color of a `Region` under a `Biome`, that of the year or of a season: the
+/// ocean darkens with its depth below the `sea_level: f32`.
+pub fn region_color(region: &Region, biome: Biome, sea_level: f32) -> RGB {
     let RGB { r, g, b } = biome.color();
     if biome != Biome::Ocean {
         return RGB { r, g, b };
@@ -975,7 +974,7 @@ mod tests {
             biome: Biome::Ocean,
             ..Region::default()
         };
-        region_color(&region, Season::Year, sea_level).into()
+        region_color(&region, region.biome, sea_level).into()
     }
 
     #[test]

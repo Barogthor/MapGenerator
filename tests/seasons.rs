@@ -1,0 +1,190 @@
+//! Checks that the shader of the seasons gives the colors worked out here, in a hidden window: it
+//! needs a graphics card. They are drawn as in the application, by `MapPipelines`.
+
+use glium::backend::glutin::SimpleWindowBuilder;
+use glium::glutin::surface::WindowSurface;
+use glium::uniforms::AsUniformValue;
+use glium::winit::dpi::PhysicalSize;
+use glium::winit::event_loop::EventLoop;
+use glium::winit::window::Window;
+use glium::{Display, Surface};
+
+use math::climate::{FREEZING, MELTING};
+use math::graph::Region;
+use math::map::MapShape;
+use MapGenerator::mesh::{IndexedMesh, MapColors, MapMesh};
+use MapGenerator::pipeline::MapPipelines;
+use MapGenerator::view::{temperature_color, View};
+use MapGenerator::{draw_params, UniformStorage, VertexColor, VertexSeason};
+
+/// Number of cells on each side of the window, and side of a cell in pixels.
+const CELLS: usize = 32;
+const PIXELS: usize = 8;
+
+/// What a cell of the window is drawn from.
+struct Cell {
+    region: Region,
+    light: f32,
+    frozen: [f32; 3],
+    thawed: [f32; 3],
+}
+
+impl Cell {
+    /// Any cell: around the freezing point or all over the scale, and even beyond.
+    fn new(id: usize) -> Self {
+        // Evenly spread, and different for each number.
+        let share = |step: f32| (id as f32 * step).fract();
+        let color = |step: f32| [1., 2., 3.].map(|i| (255. * share(step * i)).round() / 255.);
+        let around = if id.is_multiple_of(2) { 0.02 } else { 1.4 };
+        Self {
+            region: Region {
+                temperature: FREEZING + around * (share(0.618_034) - 0.5),
+                seasonal_gap: around * (share(0.414_214) - 0.5) / 2.,
+                seasonal_lag: share(0.732_051) * std::f32::consts::FRAC_PI_2,
+                ..Region::default()
+            },
+            light: 0.35 + share(0.236_068),
+            frozen: color(0.302_776),
+            thawed: color(0.316_625),
+        }
+    }
+
+    /// Its color in a view at a date.
+    fn color(&self, view: View, date: f32) -> [f32; 3] {
+        let temperature = self.region.temperature_at(date);
+        let color = if view == View::Temperature {
+            temperature_color(temperature)
+        } else {
+            let thaw = ((temperature - FREEZING + MELTING) / (2. * MELTING)).clamp(0., 1.);
+            let thaw = thaw * thaw * (3. - 2. * thaw);
+            [0, 1, 2].map(|i| self.frozen[i] + thaw * (self.thawed[i] - self.frozen[i]))
+        };
+        color.map(|channel| (channel * self.light).min(1.))
+    }
+}
+
+/// The squares of the cells, each in the color given by `color`.
+fn ground(cells: &[Cell], color: impl Fn(&Cell) -> [f32; 3]) -> IndexedMesh {
+    let mut mesh = IndexedMesh::default();
+    for (id, cell) in cells.iter().enumerate() {
+        let at = |place: usize| 2. * place as f32 / CELLS as f32 - 1.;
+        let (x, y) = (id % CELLS, id / CELLS);
+        let first = mesh.vertices.len() as u32;
+        for (x, y) in [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)] {
+            let vertex = VertexColor::new(at(x), at(y), 0., color(cell));
+            mesh.vertices.push(vertex);
+        }
+        mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+    }
+    mesh
+}
+
+/// Color of the middle of every cell once `draw` has filled a frame.
+fn drawn(display: &Display<WindowSurface>, draw: impl Fn(&mut glium::Frame)) -> Vec<[u8; 3]> {
+    let mut frame = display.draw();
+    frame.clear_color_and_depth((0., 0., 0., 1.), 1.);
+    draw(&mut frame);
+    frame.finish().unwrap();
+    let image: glium::texture::RawImage2d<u8> = display.read_front_buffer().unwrap();
+    let side = CELLS * PIXELS;
+    assert_eq!((image.width, image.height), (side as u32, side as u32));
+    let middle = |place: usize| place * PIXELS + PIXELS / 2;
+    let cells = (0..CELLS * CELLS).map(|id| {
+        let pixel = 4 * (middle(id / CELLS) * side + middle(id % CELLS));
+        [0, 1, 2].map(|channel| image.data[pixel + channel])
+    });
+    cells.collect()
+}
+
+fn main() {
+    let event_loop = EventLoop::builder().build().unwrap();
+    let side = (CELLS * PIXELS) as u32;
+    let window = Window::default_attributes()
+        .with_visible(false)
+        .with_decorations(false)
+        .with_inner_size(PhysicalSize::new(side, side));
+    #[allow(deprecated)]
+    let (_window, display) = SimpleWindowBuilder::new()
+        .set_window_builder(window)
+        .build(&event_loop);
+    let identity = [0, 1, 2, 3].map(|i| [0, 1, 2, 3].map(|j| if i == j { 1f32 } else { 0. }));
+    let mut uniforms = UniformStorage::default();
+    uniforms.add("vp", identity.as_uniform_value());
+    uniforms.add("model", identity.as_uniform_value());
+
+    let cells: Vec<_> = (1..=CELLS * CELLS).map(Cell::new).collect();
+    let seasons = cells.iter().flat_map(|cell| {
+        let waves = cell.region.seasonal_waves();
+        [VertexSeason::new(waves, cell.light, cell.frozen, cell.thawed); 4]
+    });
+    let mut pipelines = MapPipelines::new(&display);
+    // The colors of the ground come later, as those of another view.
+    let mesh = MapMesh {
+        ground: ground(&cells, |_| [0.; 3]),
+        layers: vec![],
+        sites: vec![],
+        outlines: IndexedMesh::default(),
+        winds: vec![],
+        seasons: seasons.collect(),
+    };
+    pipelines.upload(&display, &mesh);
+
+    let mut previous = vec![];
+    for view in [View::Biomes, View::Temperature] {
+        for date in [0., 0.15, 0.4, 0.65, 0.9] {
+            // The colors worked out here, for the views and the maps without any season.
+            let colors = MapColors {
+                ground: ground(&cells, |cell| cell.color(view, date)).vertices,
+                layers: vec![],
+            };
+            pipelines.upload_colors(&display, &colors);
+            let seen = |shape, view| {
+                drawn(&display, |frame| {
+                    pipelines
+                        .draw_ground(shape, (view, date), frame, &uniforms, &draw_params())
+                        .unwrap();
+                })
+            };
+            let expected = seen(MapShape::Flat, view);
+            assert!(seen(MapShape::Planet, View::Elevation) == expected);
+            // Those of the shader, whatever the colors of the ground.
+            pipelines.upload_colors(
+                &display,
+                &MapColors {
+                    ground: ground(&cells, |_| [0.; 3]).vertices,
+                    layers: vec![],
+                },
+            );
+            let actual = drawn(&display, |frame| {
+                pipelines
+                    .draw_ground(
+                        MapShape::Planet,
+                        (view, date),
+                        frame,
+                        &uniforms,
+                        &draw_params(),
+                    )
+                    .unwrap();
+            });
+            let mut widest = 0;
+            for (id, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                for (a, b) in actual.iter().zip(expected) {
+                    let gap = a.abs_diff(*b);
+                    assert!(
+                        gap <= 2,
+                        "{view:?}, {date}, cell {id}: {actual:?}, {expected:?}"
+                    );
+                    widest = widest.max(gap);
+                }
+            }
+            let changed = actual.iter().zip(&previous).filter(|(a, b)| a != b).count();
+            println!("{view:?}, {date}: {widest} levels apart at most, {changed} cells changed");
+            assert!(
+                previous.is_empty() || changed > 200,
+                "{changed} cells changed"
+            );
+            previous = actual;
+        }
+    }
+    println!("the shader has the colors of the seasons");
+}

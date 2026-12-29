@@ -15,6 +15,11 @@ glium = "0.36.0"
 egui= { version = "0.31.1" }
 egui_glium= { version = "0.31.1" }
 
+# On the main thread: it opens a hidden window.
+[[test]]
+name = "seasons"
+harness = false
+
 # The tests generate many maps: unoptimized, the suite of `math` takes more than an hour.
 [profile.test]
 opt-level = 3
