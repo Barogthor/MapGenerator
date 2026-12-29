@@ -9,6 +9,7 @@ use glium::{
     Display, DrawError, DrawParameters, Frame, IndexBuffer, Program, Surface, VertexBuffer,
 };
 use math::climate::{sun_of, FREEZING, MELTING, TEMPERATURE_SCALE};
+use math::map::MapShape;
 
 use crate::mesh::{IndexedMesh, MapColors, MapMesh};
 use crate::view::{temperature_gradient, View};
@@ -247,6 +248,7 @@ impl SeasonPipeline {
 
     /// Draws the triangles of the `ground: &RegionPipeline` of a planet on a `Frame`, in the
     /// colors of a `View` at a `date: f32` of the year, see `math::climate::sun_of`.
+    /// The ground must come from the same `MapMesh`: both have as many vertices.
     pub fn draw(
         &self,
         ground: &RegionPipeline,
@@ -333,5 +335,25 @@ impl MapPipelines {
     ) {
         self.ground.update_vertexes(display, &colors.ground);
         self.layers.update_vertexes(display, &colors.layers);
+    }
+
+    /// Draws the ground of a map of a given `MapShape` on a `Frame`: in the colors of a `date:
+    /// f32` of the year where the seasons change the `View` it was built for, else as it is.
+    pub fn draw_ground(
+        &self,
+        shape: MapShape,
+        (view, date): (View, f32),
+        frame: &mut Frame,
+        uniforms: &UniformStorage,
+        draw_parameters: &DrawParameters<'_>,
+    ) -> Result<(), DrawError> {
+        match view.follows_seasons(shape) {
+            true => {
+                let seen = (view, date);
+                self.seasons
+                    .draw(&self.ground, seen, frame, uniforms, draw_parameters)
+            }
+            false => self.ground.draw(frame, uniforms, draw_parameters),
+        }
     }
 }

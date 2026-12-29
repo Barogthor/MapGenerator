@@ -766,6 +766,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_ice_takes_weeks_to_come() {
+        let mut days = vec![];
+        for (_, graph) in PLANETS.iter() {
+            for region in graph.regions.iter().filter(|r| r.ocean) {
+                let [least, most] = [-1., 1.]
+                    .map(|side| region.temperature + side * region.seasonal_gap.abs() - FREEZING);
+                // The seas that freeze in winter, and thaw in summer.
+                if least < -MELTING && most > MELTING {
+                    let year = (0..365).map(|day| region.temperature_at(day as f32 / 365.));
+                    let between = year.filter(|t| (t - FREEZING).abs() < MELTING).count();
+                    days.push(between as f32 / 2.);
+                }
+            }
+        }
+        days.sort_by(f32::total_cmp);
+        let middle = days[days.len() / 2];
+        println!(
+            "{} seas freeze in {middle} days, {:?}",
+            days.len(),
+            days.last()
+        );
+        assert!(days.len() > 100, "{} seas", days.len());
+        assert!((7. ..=60.).contains(&middle), "{middle} days");
+    }
+
+    #[test]
     fn the_hemispheres_have_opposite_seasons() {
         let mut largest = 0f32;
         for (settings, graph) in PLANETS.iter() {

@@ -259,14 +259,10 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
                 let mut frame = display.draw();
                 frame.clear_color_and_depth((0., 0., 0., 1.), 1.);
                 let params = draw_params();
-                let (ground, seasons) = (&pipelines.ground, &pipelines.seasons);
-                if view.follows_seasons(shape) {
-                    let seen = (view, step as f32 / 20.);
-                    seasons.draw(ground, seen, &mut frame, &uniforms, &params)
-                } else {
-                    ground.draw(&mut frame, &uniforms, &params)
-                }
-                .unwrap();
+                let seen = (view, step as f32 / 20.);
+                pipelines
+                    .draw_ground(shape, seen, &mut frame, &uniforms, &params)
+                    .unwrap();
                 pipelines
                     .layers
                     .draw(&mut frame, &uniforms, &params)

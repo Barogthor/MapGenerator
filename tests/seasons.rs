@@ -1,5 +1,5 @@
 //! Checks that the shader of the seasons gives the colors worked out here, in a hidden window: it
-//! needs a graphics card.
+//! needs a graphics card. They are drawn as in the application, by `MapPipelines`.
 
 use glium::backend::glutin::SimpleWindowBuilder;
 use glium::glutin::surface::WindowSurface;
@@ -11,8 +11,9 @@ use glium::{Display, Surface};
 
 use math::climate::{FREEZING, MELTING};
 use math::graph::Region;
-use MapGenerator::mesh::IndexedMesh;
-use MapGenerator::pipeline::{RegionPipeline, SeasonPipeline};
+use math::map::MapShape;
+use MapGenerator::mesh::{IndexedMesh, MapColors, MapMesh};
+use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::view::{temperature_color, View};
 use MapGenerator::{draw_params, UniformStorage, VertexColor, VertexSeason};
 
@@ -34,7 +35,7 @@ impl Cell {
         // Evenly spread, and different for each number.
         let share = |step: f32| (id as f32 * step).fract();
         let color = |step: f32| [1., 2., 3.].map(|i| (255. * share(step * i)).round() / 255.);
-        let around = if id % 2 == 0 { 0.02 } else { 1.4 };
+        let around = if id.is_multiple_of(2) { 0.02 } else { 1.4 };
         Self {
             region: Region {
                 temperature: FREEZING + around * (share(0.618_034) - 0.5),
@@ -112,28 +113,57 @@ fn main() {
     uniforms.add("model", identity.as_uniform_value());
 
     let cells: Vec<_> = (1..=CELLS * CELLS).map(Cell::new).collect();
-    let mut region_pipeline = RegionPipeline::new(&display);
-    let mut season_pipeline = SeasonPipeline::new(&display);
-    let vertices = cells.iter().flat_map(|cell| {
+    let seasons = cells.iter().flat_map(|cell| {
         let waves = cell.region.seasonal_waves();
         [VertexSeason::new(waves, cell.light, cell.frozen, cell.thawed); 4]
     });
-    season_pipeline.update_vertexes(&display, &vertices.collect::<Vec<_>>());
+    let mut pipelines = MapPipelines::new(&display);
+    // The colors of the ground come later, as those of another view.
+    let mesh = MapMesh {
+        ground: ground(&cells, |_| [0.; 3]),
+        layers: vec![],
+        sites: vec![],
+        outlines: IndexedMesh::default(),
+        winds: vec![],
+        seasons: seasons.collect(),
+    };
+    pipelines.upload(&display, &mesh);
 
     let mut previous = vec![];
     for view in [View::Biomes, View::Temperature] {
         for date in [0., 0.15, 0.4, 0.65, 0.9] {
-            // The colors worked out here, drawn as those of any other view.
-            region_pipeline
-                .update_indexed(&display, &ground(&cells, |cell| cell.color(view, date)));
-            let params = draw_params();
-            let expected = drawn(&display, |frame| {
-                region_pipeline.draw(frame, &uniforms, &params).unwrap();
-            });
+            // The colors worked out here, for the views and the maps without any season.
+            let colors = MapColors {
+                ground: ground(&cells, |cell| cell.color(view, date)).vertices,
+                layers: vec![],
+            };
+            pipelines.upload_colors(&display, &colors);
+            let seen = |shape, view| {
+                drawn(&display, |frame| {
+                    pipelines
+                        .draw_ground(shape, (view, date), frame, &uniforms, &draw_params())
+                        .unwrap();
+                })
+            };
+            let expected = seen(MapShape::Flat, view);
+            assert!(seen(MapShape::Planet, View::Elevation) == expected);
+            // Those of the shader, whatever the colors of the ground.
+            pipelines.upload_colors(
+                &display,
+                &MapColors {
+                    ground: ground(&cells, |_| [0.; 3]).vertices,
+                    layers: vec![],
+                },
+            );
             let actual = drawn(&display, |frame| {
-                let seen = (view, date);
-                season_pipeline
-                    .draw(&region_pipeline, seen, frame, &uniforms, &params)
+                pipelines
+                    .draw_ground(
+                        MapShape::Planet,
+                        (view, date),
+                        frame,
+                        &uniforms,
+                        &draw_params(),
+                    )
                     .unwrap();
             });
             let mut widest = 0;

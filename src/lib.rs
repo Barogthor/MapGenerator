@@ -822,7 +822,7 @@ pub fn show_compass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, vec2, RawInput, Shape};
+    use egui::{pos2, vec2, Pos2, RawInput, Shape};
 
     /// Shapes drawn by the real interface in a `View`.
     fn shapes(view: View) -> Vec<Shape> {
@@ -852,12 +852,7 @@ mod tests {
 
     /// Height of the middle of a text on the screen, `None` when it is not written.
     fn height(shapes: &[Shape], label: &str) -> Option<f32> {
-        shapes.iter().find_map(|shape| match shape {
-            Shape::Text(text) if text.galley.text() == label => {
-                Some(shape.visual_bounding_rect().center().y)
-            }
-            _ => None,
-        })
+        place(shapes, label).map(|place| place.y)
     }
 
     #[test]
@@ -961,7 +956,24 @@ mod tests {
     }
 
     /// Clicks on a text of the real interface, then returns the new `State`.
-    fn click(mut state: State, label: &str) -> State {
+    fn click(state: State, label: &str) -> State {
+        let clicked = click_at(state, |shapes| place(shapes, label));
+        clicked.unwrap_or_else(|| panic!("no {label}"))
+    }
+
+    /// Center of a text on the screen, `None` when it is not written.
+    fn place(shapes: &[Shape], label: &str) -> Option<Pos2> {
+        shapes.iter().find_map(|shape| match shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(shape.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    }
+
+    /// Clicks on the point of the interface found by `target` among its shapes: returns the
+    /// `State` after it, `None` when there is no such point.
+    fn click_at(mut state: State, target: impl Fn(&[Shape]) -> Option<Pos2>) -> Option<State> {
         let context = Context::default();
         let mut button = None;
         for step in 0..6 {
@@ -983,15 +995,10 @@ mod tests {
             let output = context.run(input, |egui| {
                 show_window(egui, &mut state);
             });
-            button = output.shapes.iter().find_map(|s| match &s.shape {
-                Shape::Text(text) if text.galley.text() == label => {
-                    Some(s.shape.visual_bounding_rect().center())
-                }
-                _ => None,
-            });
+            let shapes: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
+            button = target(&shapes);
         }
-        assert!(button.is_some(), "no {label}");
-        state
+        button.map(|_| state)
     }
 
     #[test]
@@ -1642,6 +1649,17 @@ mod tests {
             ..seen(View::Biomes, MapShape::Planet, MapShape::Planet)
         };
         assert!(height(&shapes_of(planet(0.6)), "N. summer").is_some());
+
+        // The slider, 100 points wide right after the button, goes from a winter to the next.
+        for (share, dates) in [(0.05, 0. ..=0.1), (0.5, 0.4..=0.6), (0.95, 0.9..=1.)] {
+            let moved = click_at(planet(0.3), |shapes| {
+                let button = place(shapes, "▶")?;
+                Some(pos2(button.x + 19. + 100. * share, button.y))
+            });
+            let date = moved.unwrap().date;
+            println!("the slider at {share}: {date}");
+            assert!(dates.contains(&date), "{date} at {share}");
+        }
 
         // The button plays the year, then stops it: the planet stays.
         let state = planet(0.6);

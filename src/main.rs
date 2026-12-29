@@ -263,15 +263,13 @@ impl App {
     /// order, and hidden by the ground before it.
     fn draw_relief(&self, frame: &mut Frame, uniforms: &UniformStorage) {
         let context = &self.context;
-        let (ground, seasons) = (&context.pipelines.ground, &context.pipelines.seasons);
-        let (view, params) = (context.drawn.view, relief_ground_params());
-        if view.follows_seasons(context.map.settings().shape) {
-            let seen = (view, context.ui_state.date);
-            seasons.draw(ground, seen, frame, uniforms, &params)
-        } else {
-            ground.draw(frame, uniforms, &params)
-        }
-        .unwrap();
+        let shape = context.map.settings().shape;
+        let seen = (context.drawn.view, context.ui_state.date);
+        let params = relief_ground_params();
+        context
+            .pipelines
+            .draw_ground(shape, seen, frame, uniforms, &params)
+            .unwrap();
         let params = relief_layer_params();
         self.draw_marks(frame, uniforms, &params);
         let layers = &context.pipelines.layers;
