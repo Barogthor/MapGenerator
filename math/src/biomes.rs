@@ -162,7 +162,7 @@ const MOUNTAIN_REACH: f32 = 2.;
 const MOUNTAIN_RELIEF: f32 = 0.2;
 
 /// Distance over which the climate of a planet is smoothed to choose its vegetation, through the
-/// land, as well as the slope of its coasts to choose its beaches, along them.
+/// land, as well as the rise of its coasts to choose its beaches, along them.
 const CLIMATE_REACH: f32 = 1.5;
 
 /// Lowest `wetness` of the banks of the rivers and of the lakes of a planet: forests, or shrubs
@@ -530,7 +530,8 @@ fn mountains(graph: &MapGraph, cell_side: f32) -> Vec<bool> {
     spans.map(|span| span > MOUNTAIN_RELIEF).collect()
 }
 
-/// Difference between the highest and the lowest land within a `reach: f32` of each region.
+/// Difference between the highest and the lowest land within a `reach: f32` of each region, that
+/// beyond a narrow water included.
 fn land_spans(graph: &MapGraph, cell_side: f32, reach: f32) -> Vec<f32> {
     let steps = (reach / cell_side).round() as usize;
     // Lowest and highest land around each region, one more cell away at each step. The water
