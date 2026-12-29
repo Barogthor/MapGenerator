@@ -527,17 +527,19 @@ mod tests {
     }
 
     #[test]
-    fn the_planet_offers_its_sunlight_to_the_next_generation() {
+    fn the_planet_offers_its_orbit_to_the_next_generation() {
         let mut asked = state(View::Temperature, false);
         asked.settings = MapSettings {
             shape: MapShape::Planet,
             sunlight: 0.5,
+            eccentricity: 0.3,
             ..MapSettings::default()
         };
         asked.regenerate = true;
         let job = Job::next(&mut asked, &map(), Look::new(View::Biomes, false)).unwrap();
         let built = run(&mut Worker::default(), job);
         assert_eq!(built.map.settings().sunlight, 0.5);
+        assert_eq!(built.map.settings().eccentricity, 0.3);
         // Its equator is frozen, unlike that of any planet in full sunlight.
         let mut regions = built.map.graph().regions.iter();
         assert!(regions.all(|r| r.temperature < math::climate::FREEZING));
