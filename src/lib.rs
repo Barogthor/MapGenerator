@@ -301,23 +301,35 @@ fn percentage_slider(share: &mut f32, range: RangeInclusive<f32>) -> egui::Slide
 /// Distance of a planet to its star, that of the Earth being 1, then the eccentricity of its
 /// orbit: side by side, as the panel has no room left for another row.
 fn show_orbit_widgets(ui: &mut Ui, settings: &mut MapSettings) {
+    const DECIMALS: usize = 2;
     // The settings only hold the light: the closest planet gets the most of it.
     let distances = distance_of(*SUNLIGHTS.end())..=distance_of(*SUNLIGHTS.start());
     let sunlight = &mut settings.sunlight;
     let distance = egui::DragValue::from_get_set(|distance| {
-        if let Some(distance) = distance {
+        // Left without a change, a field gives back its value as it is shown: rounded.
+        let shown = egui::emath::round_to_decimals(f64::from(distance_of(*sunlight)), DECIMALS);
+        if let Some(distance) = distance.filter(|&distance| distance != shown) {
             *sunlight = sunlight_at(distance as f32);
         }
         f64::from(distance_of(*sunlight))
     });
-    let distance = distance.range(distances).prefix("Distance ");
-    let eccentricity = egui::DragValue::new(&mut settings.eccentricity).range(ECCENTRICITIES);
+    let distance = distance
+        .range(distances)
+        .prefix("Distance ")
+        .speed(0.005)
+        .fixed_decimals(DECIMALS);
+    let eccentricity = egui::DragValue::new(&mut settings.eccentricity)
+        .range(ECCENTRICITIES)
+        .prefix("Eccentricity ")
+        .speed(0.002)
+        .fixed_decimals(DECIMALS);
     ui.horizontal(|ui| {
-        ui.add(distance.speed(0.005).fixed_decimals(2))
+        ui.add(distance)
             .on_hover_text("From its star, that of the Earth being 1: the farther, the colder");
-        let eccentricity = eccentricity.prefix("Eccentricity ");
-        ui.add(eccentricity.speed(0.002).fixed_decimals(2))
-            .on_hover_text("The planet is the closest to its star in the winter of the north");
+        ui.add(eccentricity).on_hover_text(
+            "0 for a circle. The planet is the closest to its star in the winter of the north: \
+             the seasons of the south get stronger, those of the north milder",
+        );
     });
 }
 
@@ -1749,6 +1761,15 @@ mod tests {
         for value in ["Distance 1.00", "Eccentricity 0.00"] {
             assert!(on_row(&shapes, value), "no {value}");
         }
+        // It does not widen the panel: the row of the views is the widest.
+        let right = |label: &str| {
+            let text = shapes.iter().find(|shape| match shape {
+                Shape::Text(text) => text.galley.text() == label,
+                _ => false,
+            });
+            text.expect(label).visual_bounding_rect().right()
+        };
+        assert!(right("Eccentricity 0.00") < right("Temperature"));
 
         // Hidden on a flat map, it keeps its value from one shape to the other.
         let told = |state: State| {
@@ -1822,6 +1843,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_distance_left_as_it_is_keeps_the_sunlight() {
+        // Clicked, then left with a key, a value is read again from its two decimals.
+        let left = |sunlight, shown: &str, typed: Option<&str>| {
+            let mut state = State::default();
+            state.settings.shape = MapShape::Planet;
+            state.settings.sunlight = sunlight;
+            let context = Context::default();
+            let mut place_of_value = None;
+            for step in 0..8 {
+                let press = |pressed| egui::Event::PointerButton {
+                    pos: place_of_value.unwrap(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                };
+                let events = match step {
+                    2 => vec![egui::Event::PointerMoved(place_of_value.unwrap())],
+                    3 => vec![press(true)],
+                    4 => vec![press(false)],
+                    6 => typed
+                        .map(|text| egui::Event::Text(text.to_string()))
+                        .into_iter()
+                        .collect(),
+                    7 => vec![egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::default(),
+                    }],
+                    _ => vec![],
+                };
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 680.))),
+                    events,
+                    ..RawInput::default()
+                };
+                let output = context.run(input, |egui| {
+                    show_window(egui, &mut state);
+                });
+                let shapes: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
+                if step < 2 {
+                    place_of_value = place(&shapes, shown);
+                }
+                if step == 5 {
+                    assert_eq!(height(&shapes, shown), None, "{shown} is not edited");
+                }
+            }
+            state.settings.sunlight
+        };
+        for (sunlight, shown) in [
+            (1.5, "Distance 0.82"),
+            (0.83, "Distance 1.10"),
+            (0.5, "Distance 1.41"),
+        ] {
+            assert_eq!(left(sunlight, shown, None), sunlight, "{shown}");
+        }
+        // Another one is taken: 1 / 1.25² = 0.64.
+        let typed = left(1.5, "Distance 0.82", Some("1.25"));
+        assert!((typed - 0.64).abs() < 1e-6, "{typed}");
     }
 
     #[test]
@@ -2005,23 +2089,22 @@ mod tests {
             (-900., 1.5, 0., ["Distance 0.82", "Eccentricity 0.00"]),
             (900., 0.5, 0.3, ["Distance 1.41", "Eccentricity 0.30"]),
         ] {
-            let closer = drag(State { ..state }, "Distance 1.10", by);
-            let gap = (closer.settings.sunlight - sunlight).abs();
-            assert!(gap < 1e-6, "{}", closer.settings.sunlight);
-            assert!(SUNLIGHTS.contains(&closer.settings.sunlight));
-            let sunlight = before.sunlight;
-            let others = MapSettings {
-                sunlight,
-                ..closer.settings
+            let by_distance = drag(State { ..state }, "Distance 1.10", by);
+            let actual = by_distance.settings.sunlight;
+            assert!((actual - sunlight).abs() < 1e-6, "{actual}");
+            assert!(SUNLIGHTS.contains(&actual), "{actual}");
+            let expected = MapSettings {
+                sunlight: actual,
+                ..before
             };
-            assert_eq!(others, before);
-            let rounder = drag(State { ..state }, "Eccentricity 0.17", by);
+            assert_eq!(by_distance.settings, expected);
+            let by_eccentricity = drag(State { ..state }, "Eccentricity 0.17", by);
             let expected = MapSettings {
                 eccentricity,
                 ..before
             };
-            assert_eq!(rounder.settings, expected);
-            for (after, told) in [closer, rounder].into_iter().zip(told) {
+            assert_eq!(by_eccentricity.settings, expected);
+            for (after, told) in [by_distance, by_eccentricity].into_iter().zip(told) {
                 assert!(!after.regenerate, "the planet is generated again");
                 let shapes = shapes_of(after);
                 let [row, value] = ["Orbit:", told].map(|label| height(&shapes, label));

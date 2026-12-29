@@ -128,12 +128,13 @@ pub struct MapSettings {
     pub tilt: f32,
     /// Share of the light of the Sun the planet gets from its star, in `SUNLIGHTS`: the higher,
     /// the warmer every cell, and the wider the gap between the equator and the poles. Only
-    /// used on a planet. The distance to the star makes it, see `climate::sunlight_at`.
+    /// used on a planet. The interface sets it by the distance to the star, see
+    /// `climate::sunlight_at`.
     pub sunlight: f32,
-    /// How far from a circle the orbit is, in `ECCENTRICITIES`: null, it is one. The planet is
-    /// the closest to its star on the winter solstice of the north, whose seasons get milder as
-    /// those of the south get stronger. The mean of the year never changes, nor what comes from
-    /// it. Only used on a planet.
+    /// How far from a circle the orbit is, in `ECCENTRICITIES`: a circle at 0. The planet is the
+    /// closest to its star on the winter solstice of the north, whose seasons get milder as
+    /// those of the south get stronger. Only the seasons change: neither the temperature of the
+    /// year, nor its biomes, its rain and its currents. Only used on a planet.
     pub eccentricity: f32,
 }
 

@@ -69,7 +69,8 @@ pub fn sun_of(date: f32) -> [f32; 2] {
 }
 
 /// Returns the sunlight, as a `f32` in `SUNLIGHTS`, that a planet gets at a `distance: f32` from
-/// its star, that of the Earth being 1: a farther or closer one gets the end of the range.
+/// its star, that of the Earth being 1. It never leaves the range, even by the rounding of the
+/// distance of its ends.
 pub fn sunlight_at(distance: f32) -> f32 {
     distance
         .powi(-2)
@@ -119,9 +120,9 @@ fn temperature(sin_latitude: f32, height: f32, settings: &MapSettings) -> f32 {
 /// What the summer solstice of the north adds to the temperature of a place that would follow
 /// the sun at once, as a `f32`, from the sine of its latitude. The tilt gives the first order of
 /// the approximation whose second one is the `insolation` of the year. The planet is then the
-/// farthest from its star: the eccentricity takes away its own first order, `2e` of that
-/// insolation everywhere, and gives it back on the winter solstice. The mean of the year stays:
-/// a real one gains less than 5 % of sunlight at an eccentricity of 0.3.
+/// farthest from its star: an eccentricity `e` takes away a share `2e` of that insolation, and
+/// gives it back on the winter solstice. The mean of the year is kept, where that of a real
+/// orbit would get up to 5 % more sunlight.
 fn solstice(sin_latitude: f32, settings: &MapSettings) -> f32 {
     let sun = SUN * settings.sunlight * 2.;
     let tilt = sun * settings.tilt.to_radians().sin() * sin_latitude;
@@ -776,8 +777,8 @@ pub(crate) mod tests {
         graph
     }
 
-    /// The warmest date of the north in a region, half a year away from its coldest one: later
-    /// than the solstice, by as much as its warmth is late.
+    /// The warmest date of the north in a region, on a round orbit, half a year away from its
+    /// coldest one: later than the solstice, by as much as its warmth is late.
     pub(crate) fn summer_of(region: &Region) -> f32 {
         0.5 + region.seasonal_lag / TAU
     }
@@ -1053,7 +1054,7 @@ pub(crate) mod tests {
             println!("AC-7: {tilt}°, {sunlight}, {temperature}: {lowest:.3} to {highest:.3}");
             [lowest, highest]
         };
-        // With any tilt, the other settings being those of the app.
+        // With any tilt on a round orbit, the other settings being those of the app.
         for tilt in [0., 23., 45., 60., 90.] {
             for end in ends(tilt, 1., 0.5) {
                 assert!(TEMPERATURE_SCALE.contains(&end), "{tilt}°: {end}");
