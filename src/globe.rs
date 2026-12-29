@@ -81,6 +81,14 @@ pub fn globe_colors(map: &Map, look: Look) -> MapColors {
     }
 }
 
+/// Builds what a season alone changes in the `globe_mesh` of a planet: the vertices of its
+/// ground, as a `Vec<VertexColor>`. What lies on it stays.
+pub fn globe_ground(map: &Map, look: Look) -> Vec<VertexColor> {
+    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
+    let ground = globe.ground(|region| look.view.color(region, look.season, map.settings()));
+    ground.vertices
+}
+
 /// Draws the wind of a planet: `WIND_ARROWS` arrows of the same length, as `Facet`s, where each
 /// one points the way of the `PlanetWinds`. White over a dark background.
 fn wind_arrows(winds: &PlanetWinds) -> Vec<Facet> {

@@ -240,4 +240,14 @@ impl MapPipelines {
         self.ground.update_vertexes(display, &colors.ground);
         self.layers.update_vertexes(display, &colors.layers);
     }
+
+    /// Sends what a season changes in the `MapMesh` already there: the vertices of its ground,
+    /// as a `&[VertexColor]`.
+    pub fn upload_ground(
+        &mut self,
+        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
+        ground: &[VertexColor],
+    ) {
+        self.ground.update_vertexes(display, ground);
+    }
 }

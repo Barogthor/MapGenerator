@@ -242,9 +242,11 @@ impl App {
         match &built.drawing {
             Drawing::Whole(mesh) => context.pipelines.upload(&self.display, mesh),
             Drawing::Colors(colors) => context.pipelines.upload_colors(&self.display, colors),
+            Drawing::Ground(ground) => context.pipelines.upload_ground(&self.display, ground),
         }
         context.map = built.map;
         context.ui_state.shown = context.map.settings().shape;
+        context.ui_state.currents = !context.map.graph().currents.is_empty();
         context.drawn = built.look;
         self.window.request_redraw();
     }

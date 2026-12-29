@@ -282,23 +282,27 @@ fn settled_air(around: &Crossings, air: &[f32]) -> Vec<f32> {
             *weight /= sum;
         }
     }
-    // What a pass adds to some air, the water giving its moisture or not.
-    let change = |air: &[f64], evaporation: f64| -> Vec<f64> {
-        let mut next = air.to_vec();
+    // What a pass adds to some air, the water giving its moisture or not: left in `change`.
+    let pass = |air: &[f64], evaporation: f64, change: &mut [f64]| {
+        change.clone_from_slice(air);
         for crossing in crossings {
             let upwind = links[crossing.upwind.clone()].iter();
-            let air_in: f64 = upwind.map(|&(n, weight)| weight * next[n]).sum();
-            next[crossing.region] =
+            let air_in: f64 = upwind.map(|&(n, weight)| weight * change[n]).sum();
+            change[crossing.region] =
                 evaporation * f64::from(crossing.gained) + f64::from(crossing.kept) * air_in;
         }
-        next.iter().zip(air).map(|(next, air)| next - air).collect()
+        for (change, air) in change.iter_mut().zip(air) {
+            *change -= air;
+        }
     };
     let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
 
     let first = air;
     let mut air: Vec<_> = first.iter().map(|&air| f64::from(air)).collect();
     // What a pass would still change; the other names are those of the method.
-    let mut left = change(&air, 1.);
+    let mut left = vec![0.; air.len()];
+    pass(&air, 1., &mut left);
+    let (mut along, mut across) = (left.clone(), left.clone());
     let mut shadow = left.clone();
     let mut direction = left.clone();
     let mut rho = dot(&shadow, &left);
@@ -306,7 +310,7 @@ fn settled_air(around: &Crossings, air: &[f32]) -> Vec<f32> {
         if left.iter().all(|left| left.abs() < SETTLED) {
             break;
         }
-        let along = change(&direction, 0.);
+        pass(&direction, 0., &mut along);
         let pivot = dot(&shadow, &along);
         if !rho.is_normal() || !pivot.is_normal() {
             // The method broke down: it starts again from the air it reached.
@@ -322,7 +326,7 @@ fn settled_air(around: &Crossings, air: &[f32]) -> Vec<f32> {
         for (left, along) in left.iter_mut().zip(&along) {
             *left += alpha * along;
         }
-        let across = change(&left, 0.);
+        pass(&left, 0., &mut across);
         let omega = -dot(&across, &left) / dot(&across, &across).max(f64::MIN_POSITIVE);
         for (i, air) in air.iter_mut().enumerate() {
             *air += alpha * direction[i] + omega * left[i];
@@ -1216,7 +1220,7 @@ mod tests {
             let count = rng.random_range(2..8_usize);
             let (mut crossings, mut links) = (vec![], vec![]);
             let mut first = vec![0.; count];
-            for region in 0..count {
+            for (region, first) in first.iter_mut().enumerate() {
                 let start = links.len();
                 for _ in 0..rng.random_range(1..=3.min(count - 1)) {
                     let upwind = (region + rng.random_range(1..count)) % count;
@@ -1227,7 +1231,7 @@ mod tests {
                 let (kept, gained) = match rng.random_range(0..3) {
                     0 => (1., 0.),
                     1 => {
-                        first[region] = 1.;
+                        *first = 1.;
                         let kept = rng.random_range(0.3_f32..0.9);
                         (kept, 1. - kept)
                     }

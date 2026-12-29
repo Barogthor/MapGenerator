@@ -7,9 +7,10 @@ use std::thread;
 
 use math::map::{Map, MapSettings, MapShape};
 
+use crate::globe::globe_ground;
 use crate::mesh::{MapColors, MapMesh};
 use crate::view::Look;
-use crate::State;
+use crate::{State, VertexColor};
 
 /// What the worker is doing, shown to the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,6 +35,9 @@ pub struct Job {
     /// Whether the map on display only changes its view or its season: the worker then leaves out
     /// what stays the same.
     pub colors_only: bool,
+    /// Whether the planet on display only changes its season: the worker then leaves out what
+    /// lies on the ground as well.
+    pub ground_only: bool,
 }
 
 impl Job {
@@ -54,9 +58,11 @@ impl Job {
             return None;
         }
         state.regenerate = false;
+        let colors_only = settings.is_none() && same_display;
         Some(Self {
             map: shown.clone(),
-            colors_only: settings.is_none() && same_display,
+            colors_only,
+            ground_only: colors_only && look.view == drawn.view,
             settings,
             look,
         })
@@ -69,6 +75,8 @@ pub enum Drawing {
     Whole(MapMesh),
     /// What changes in the vertices already drawn, see `Job::colors_only`.
     Colors(MapColors),
+    /// The vertices of the ground alone, see `Job::ground_only`.
+    Ground(Vec<VertexColor>),
 }
 
 /// What the worker gives back: the map of a `Job`, generated or not, and its vertices.
@@ -149,12 +157,15 @@ fn build(job: Job) -> Built {
         settings,
         look,
         colors_only,
+        ground_only,
     } = job;
     let map = match settings {
         Some(settings) => Arc::new(map.regenerate(settings)),
         None => map,
     };
-    let drawing = if colors_only {
+    let drawing = if ground_only {
+        Drawing::Ground(globe_ground(&map, look))
+    } else if colors_only {
         Drawing::Colors(MapColors::new(&map, look))
     } else {
         Drawing::Whole(MapMesh::new(&map, look))
@@ -197,7 +208,7 @@ mod tests {
     fn whole(built: &Built) -> &MapMesh {
         match &built.drawing {
             Drawing::Whole(mesh) => mesh,
-            Drawing::Colors(_) => panic!("only the colors were built"),
+            Drawing::Colors(_) | Drawing::Ground(_) => panic!("only the colors were built"),
         }
     }
 
@@ -260,6 +271,7 @@ mod tests {
             settings,
             look: Look::default(),
             colors_only: false,
+            ground_only: false,
         };
         let wake = move || sender.send(()).unwrap();
         assert!(worker.start(job(None), wake));
@@ -382,6 +394,7 @@ mod tests {
             asked.settings = *planet.settings();
             let job = Job::next(&mut asked, &planet, Look::new(drawn, false)).unwrap();
             assert!(job.settings.is_none() && job.colors_only, "{view:?}");
+            assert!(!job.ground_only, "{view:?}: the layers of another view");
             let built = run(&mut worker, job);
             assert!(Arc::ptr_eq(&built.map, &planet));
             let Drawing::Colors(colors) = &built.drawing else {
@@ -517,30 +530,30 @@ mod tests {
             // Nothing else than colors, neither a planet nor its vertices.
             let mut asked = seen(View::Temperature, season);
             let job = Job::next(&mut asked, &planet, year).expect("the season changes nothing");
-            assert!(job.settings.is_none() && job.colors_only, "{season:?}");
+            assert!(job.settings.is_none() && job.ground_only, "{season:?}");
             let look = Look { season, ..year };
             assert_eq!(job.look, look);
             let built = run(&mut worker, job);
             assert!(Arc::ptr_eq(&built.map, &planet) && built.look == look);
-            let Drawing::Colors(colors) = &built.drawing else {
-                panic!("the whole globe was built again");
+            // Not even what lies on the ground: the rivers and the currents stay.
+            let Drawing::Ground(ground) = &built.drawing else {
+                panic!("more than the ground was built again");
             };
             let expected = MapMesh::new(&planet, look);
-            assert_eq!(raw(&colors.ground), raw(&expected.ground.vertices));
-            assert_eq!(raw(&colors.layers), raw(&whole_year.layers));
+            assert_eq!(raw(ground), raw(&expected.ground.vertices));
             assert_eq!(expected.ground.indices, whole_year.ground.indices);
-            let vertices = colors.ground.iter().zip(&whole_year.ground.vertices);
+            let vertices = ground.iter().zip(&whole_year.ground.vertices);
             let mut changed = 0;
             for (new, old) in vertices {
                 assert_eq!(new.position, old.position, "another geometry");
                 changed += usize::from(new.color != old.color);
             }
-            assert!(changed > colors.ground.len() / 2, "{changed} colors");
+            assert!(changed > ground.len() / 2, "{changed} colors");
             // The middle of each water has the color of its temperature at that time, as the
             // light changes nothing there.
             let mut middle = 0;
             for region in &planet.graph().regions {
-                let shown = math::glm::Vec3::from(colors.ground[middle].color);
+                let shown = math::glm::Vec3::from(ground[middle].color);
                 middle += 1 + 4 * region.corners.len();
                 if region.water {
                     let temperature = region.temperature_at(season);
@@ -609,12 +622,12 @@ mod tests {
                 ..state(View::Biomes, false)
             };
             let job = Job::next(&mut asked, &planet, year).expect("the season changes nothing");
-            assert!(job.settings.is_none() && job.colors_only, "{season:?}");
+            assert!(job.settings.is_none() && job.ground_only, "{season:?}");
             let look = Look { season, ..year };
             assert_eq!(job.look, look);
             let built = run(&mut Worker::default(), job);
             assert!(Arc::ptr_eq(&built.map, &planet), "another planet");
-            assert!(matches!(built.drawing, Drawing::Colors(_)), "{season:?}");
+            assert!(matches!(built.drawing, Drawing::Ground(_)), "{season:?}");
             assert!(built.is_wanted(&asked, &planet));
             assert!(Job::next(&mut asked, &planet, look).is_none());
             asked.season = Season::Year;

@@ -147,6 +147,8 @@ pub struct State {
     pub settings: MapSettings,
     /// Shape of the map on display: a planet is always shown as a globe.
     pub shown: MapShape,
+    /// Whether the map on display has currents: a planet with an ocean.
+    pub currents: bool,
 }
 
 impl Default for State {
@@ -177,6 +179,7 @@ impl Default for State {
                 ..MapSettings::default()
             },
             shown: MapShape::Flat,
+            currents: false,
         }
     }
 }
@@ -530,7 +533,7 @@ fn show_biome_legend(ui: &mut Ui) {
 
 /// Tells what the colors of the cells stand for in the view of the temperature: a bar from
 /// the coldest to the hottest of `TEMPERATURE_SCALE`, with a mark on the freezing point.
-fn show_temperature_legend(ui: &mut Ui) {
+fn show_temperature_legend(ui: &mut Ui, currents: bool) {
     const BAR: egui::Vec2 = egui::vec2(200., 12.);
     const STEPS: usize = 50;
     const MARK: f32 = 6.;
@@ -567,7 +570,9 @@ fn show_temperature_legend(ui: &mut Ui) {
         );
         // On the same row, before it: the panel has no room for another one.
         let row = egui::pos2(ui.min_rect().left(), mark.y + MARK);
-        show_current_legend(ui, row);
+        if currents {
+            show_current_legend(ui, row);
+        }
     });
     // The room of the texts painted under the bar.
     ui.add_space(MARK + ui.text_style_height(&egui::TextStyle::Body));
@@ -672,7 +677,7 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
                         show_boundary_legend(ui);
                         show_volcano_legend(ui);
                     }
-                    View::Temperature => show_temperature_legend(ui),
+                    View::Temperature => show_temperature_legend(ui, state.currents),
                     View::Elevation => (),
                 }
             });
@@ -1743,18 +1748,21 @@ mod tests {
     #[test]
     fn the_legend_tells_the_currents() {
         const LABEL: &str = "Currents";
-        let shown = |view, shown| {
+        let seen = |view, shown, currents| {
             let mut state = State {
                 view,
                 shown,
+                currents,
                 ..State::default()
             };
             state.settings.shape = shown;
             shapes_of(state)
         };
-        // Only along with their arrows: a flat map has neither.
+        let shown = |view, shown| seen(view, shown, shown == MapShape::Planet);
+        // Only along with their arrows: a flat map has neither, nor a planet without ocean.
         for view in View::ALL {
             assert_eq!(height(&shown(view, MapShape::Flat), LABEL), None);
+            assert_eq!(height(&seen(view, MapShape::Planet, false), LABEL), None);
             let told = height(&shown(view, MapShape::Planet), LABEL).is_some();
             assert_eq!(told, view == View::Temperature, "{view:?}");
         }

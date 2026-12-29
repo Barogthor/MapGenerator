@@ -2156,29 +2156,42 @@ mod tests {
 
     #[test]
     fn a_strong_tilt_brings_snowy_winters() {
-        // Land under the snow, then all of it, of the hemispheres in winter and in summer.
-        let (mut winter, mut year, mut summer) = ([0; 2], [0; 2], [0; 2]);
-        for (_, graph) in planets_under(0.5, 60.) {
-            for region in land_regions(&graph) {
-                for (season, sign) in SOLSTICES {
-                    let of_season = match in_hemisphere(region, sign) {
-                        true => &mut winter,
-                        false => &mut summer,
-                    };
-                    of_season[0] += usize::from(region.biome_at(season) == Snow);
-                    of_season[1] += 1;
+        // Without any local wind, then with those of the app, whose currents move the cold.
+        for local_wind_count in [0, 6] {
+            // Land under the snow, then all of it, of the hemispheres in winter and in summer.
+            let (mut winter, mut year, mut summer) = ([0; 2], [0; 2], [0; 2]);
+            for (settings, graph) in PLANETS.iter() {
+                let settings = MapSettings {
+                    temperature: 0.5,
+                    tilt: 60.,
+                    local_wind_count,
+                    ..*settings
+                };
+                let mut graph = graph.clone();
+                assign_currents(&mut graph, &settings);
+                let graph = under(&graph, settings);
+                for region in land_regions(&graph) {
+                    for (season, sign) in SOLSTICES {
+                        let of_season = match in_hemisphere(region, sign) {
+                            true => &mut winter,
+                            false => &mut summer,
+                        };
+                        of_season[0] += usize::from(region.biome_at(season) == Snow);
+                        of_season[1] += 1;
+                    }
+                    year[0] += usize::from(region.biome == Snow);
+                    year[1] += 1;
                 }
-                year[0] += usize::from(region.biome == Snow);
-                year[1] += 1;
             }
+            let [winter, year, summer] =
+                [winter, year, summer].map(|[snowy, all]| snowy as f32 / all as f32);
+            println!(
+                "AC-10, {local_wind_count} local winds: snow on {winter:.4} in winter, \
+                 {year:.4} over the year, {summer:.4} in summer"
+            );
+            assert!(winter >= 0.1, "{winter} of the land in winter");
+            assert!(summer <= 0.01, "{summer} of the land in summer");
         }
-        let [winter, year, summer] =
-            [winter, year, summer].map(|[snowy, all]| snowy as f32 / all as f32);
-        println!(
-            "AC-10: snow on {winter:.4} in winter, {year:.4} over the year, {summer:.4} in summer"
-        );
-        assert!(winter >= 0.1, "{winter} of the land in winter");
-        assert!(summer <= 0.01, "{summer} of the land in summer");
     }
 
     #[test]

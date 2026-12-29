@@ -305,6 +305,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
             settings: Some(settings),
             look: Look::default(),
             colors_only: false,
+            ground_only: false,
         };
         let start = Instant::now();
         worker.start(job, || ());
