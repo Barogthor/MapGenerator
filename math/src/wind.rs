@@ -111,7 +111,8 @@ const SETTLED: f64 = 1e-12;
 const MAX_STEPS: usize = 500;
 
 /// Share of the lengths of two vectors under which their product counts as null, where the
-/// method of the settled air divides by it: it reaches 5e-12 on the planets.
+/// method of the settled air divides by it, and starts again: about a planet in a hundred
+/// goes under it at size 64.
 const BREAKDOWN: f64 = 1e-14;
 
 /// Change of the air in a pass over which the method of the settled air has failed.
@@ -1304,7 +1305,8 @@ mod tests {
         let air = settled_air(&around, &first);
         let passes = air_after(&around, first.to_vec(), 200_000);
         for (air, passes) in air.iter().zip(&passes) {
-            assert!((air - passes).abs() < 1e-3, "{air:?}, not {passes:?}");
+            // The usual passes alone, where the method would give way, are 3e-5 away.
+            assert!((air - passes).abs() < 1e-6, "{air:?}, not {passes:?}");
         }
     }
 

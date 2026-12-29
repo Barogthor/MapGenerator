@@ -238,7 +238,11 @@ mod tests {
                 ..MapSettings::default()
             };
             let job = Job::next(&mut asked, &old, Look::new(View::Elevation, in_relief)).unwrap();
-            assert_eq!(job.part, Part::Whole, "another map keeps its vertices");
+            assert_eq!(
+                job.part,
+                Part::Whole,
+                "another map keeps nothing of the vertices"
+            );
             let (sender, woken) = channel();
             assert!(worker.start(job, move || sender.send(()).unwrap()));
             assert_eq!(worker.work(), Work::Generating);
