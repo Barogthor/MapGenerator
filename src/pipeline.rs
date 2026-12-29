@@ -257,6 +257,8 @@ impl SeasonPipeline {
         uniforms: &UniformStorage,
         draw_parameters: &DrawParameters<'_>,
     ) -> Result<(), DrawError> {
+        // Without this, the graphics card would read past the shorter one.
+        assert_eq!(ground.0.vertexes.len(), self.vertexes.len());
         let clamped = SamplerBehavior {
             wrap_function: (
                 SamplerWrapFunction::Clamp,
