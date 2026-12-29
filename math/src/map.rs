@@ -6,8 +6,9 @@ use crate::spade::{InsertionError, Triangulation};
 use crate::{
     biomes::{assign_biomes, assign_moisture, Biome},
     boundaries::assign_boundaries,
-    climate::{assign_temperature, SUNLIGHTS, TEMPERATURES, TILTS},
+    climate::{assign_temperature, Season, SUNLIGHTS, TEMPERATURES, TILTS},
     color::RGB,
+    currents::assign_currents,
     delaunay::{NormalTriangulation, VertexType},
     erosion::{cut_volcanic_peaks, erode, EROSIONS},
     graph::{MapGraph, Region},
@@ -117,7 +118,7 @@ pub struct MapSettings {
     pub wind_angle: f32,
     /// Number of local winds, in `LOCAL_WIND_COUNTS`, each turning those of the latitudes
     /// aside around a place drawn from the seed; one more keeps the others. Only used on a
-    /// planet, and without effect when `wind` is null.
+    /// planet, where they push the currents even when `wind` is null.
     pub local_wind_count: usize,
     /// Global temperature, in `TEMPERATURES`: the higher, the warmer every cell. Only used
     /// on a planet, like `tilt`.
@@ -263,12 +264,13 @@ pub fn new_map(boundary: Boundary, settings: MapSettings) -> Map {
     }
     assign_rivers(&mut graph, settings.seed, settings.river_count);
     if settings.shape == MapShape::Planet {
+        assign_currents(&mut graph, &settings);
         assign_temperature(&mut graph, &settings);
     }
     assign_moisture(&mut graph, &settings);
     assign_biomes(&mut graph, &settings);
     for region in &mut graph.regions {
-        region.color = region_color(region, settings.sea_level).into();
+        region.color = region_color(region, Season::Year, settings.sea_level).into();
     }
 
     Map {
@@ -428,11 +430,12 @@ pub(crate) fn average_elevation(graph: &mut MapGraph) {
     }
 }
 
-/// Color of a region: that of its biome, the ocean darkening with its depth
-/// below the sea level.
-pub(crate) fn region_color(region: &Region, sea_level: f32) -> RGB {
-    let RGB { r, g, b } = region.biome.color();
-    if region.biome != Biome::Ocean {
+/// Returns the `RGB` color of a `Region` at a `Season`: that of its biome, the ocean darkening
+/// with its depth below the `sea_level: f32`.
+pub fn region_color(region: &Region, season: Season, sea_level: f32) -> RGB {
+    let biome = region.biome_at(season);
+    let RGB { r, g, b } = biome.color();
+    if biome != Biome::Ocean {
         return RGB { r, g, b };
     }
     // Avoids 0 / 0 when the sea level is null.
@@ -698,14 +701,15 @@ mod tests {
         }
     }
 
-    /// The expected planets were generated when the land got warmer (a lapse of 0.25): only
-    /// their temperatures, and what comes from them, differ from those of commit `aa0c99c`.
+    /// The expected planets were generated when the currents of the ocean started to carry
+    /// warmth: only their temperatures, and what comes from them, differ from those of commit
+    /// `f6e07d3`.
     #[test]
     fn the_planets_keep_their_climate() {
         for (seed, expected) in [
-            (1, 0xf493_ab99_b6d8_e899),
-            (42, 0x7697_20da_c1ba_021a),
-            (12345, 0xca30_059d_7a49_b063),
+            (1, 0x25c5_f7ec_5035_000d),
+            (42, 0xd031_b6de_465a_23e7),
+            (12345, 0x060b_faa0_024d_7116),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let graph = new_map(boundary, windy(seed, MapShape::Planet)).graph;
@@ -714,13 +718,14 @@ mod tests {
         }
     }
 
-    /// The expected planets are the first ones with local winds: 6 of them, as in the app.
+    /// The expected planets have 6 local winds, as in the app. They were generated with those
+    /// of `the_planets_keep_their_climate`, and changed for the same reason.
     #[test]
     fn the_planets_keep_their_local_winds() {
         for (seed, expected) in [
-            (1, 0x5ac5_6c6e_0359_9c96),
-            (42, 0x5c60_9486_eed1_5847),
-            (12345, 0x976b_6192_717e_2226),
+            (1, 0x365b_e610_0bde_cb42),
+            (42, 0x7e25_a7f6_d41b_3840),
+            (12345, 0x89b0_52e7_ea60_06c6),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let settings = MapSettings {
@@ -970,7 +975,7 @@ mod tests {
             biome: Biome::Ocean,
             ..Region::default()
         };
-        region_color(&region, sea_level).into()
+        region_color(&region, Season::Year, sea_level).into()
     }
 
     #[test]

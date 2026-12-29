@@ -5,12 +5,13 @@ use egui::{
 use glium::draw_parameters::PolygonOffset;
 use glium::uniforms::{UniformValue, Uniforms};
 use glium::DrawParameters;
+use globe::DARK;
 use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
-use math::climate::{FREEZING, SUNLIGHTS, TEMPERATURES, TEMPERATURE_SCALE, TILTS};
+use math::climate::{Season, FREEZING, SUNLIGHTS, TEMPERATURES, TEMPERATURE_SCALE, TILTS};
 use math::color::PresetColors;
 use math::erosion::EROSIONS;
-use math::map::{DistanceFn, MapSettings, MapShape, ReliefSource, ReshapingFn, MAP_SIZES};
+use math::map::{DistanceFn, Map, MapSettings, MapShape, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use math::tectonics::{EPOCHS, ITERATIONS};
 use math::volcanoes::{HOTSPOT_COUNTS, VOLCANO_SHARES};
@@ -18,8 +19,8 @@ use math::wind::{LOCAL_WIND_COUNTS, WINDS, WIND_ANGLES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use view::{
-    biome_label, boundary_color, boundary_label, temperature_color, volcano_color, volcano_label,
-    View,
+    biome_label, boundary_color, boundary_label, season_label, temperature_color, volcano_color,
+    volcano_label, Look, View,
 };
 
 pub mod background;
@@ -136,6 +137,8 @@ pub struct State {
     pub view: View,
     /// Whether the map is shown in relief (3D) or from above (2D).
     pub in_relief: bool,
+    /// When a planet is seen: kept while a map or a view without any season is shown.
+    pub season: Season,
     /// Asks for another map: set by the interface, taken once its generation starts.
     pub regenerate: bool,
     /// What is being prepared away from the window, shown next to the button.
@@ -144,6 +147,8 @@ pub struct State {
     pub settings: MapSettings,
     /// Shape of the map on display: a planet is always shown as a globe.
     pub shown: MapShape,
+    /// Whether the map on display has currents: a planet with an ocean.
+    pub currents: bool,
 }
 
 impl Default for State {
@@ -158,6 +163,7 @@ impl Default for State {
             show_winds: false,
             view: View::default(),
             in_relief: false,
+            season: Season::Year,
             regenerate: false,
             work: Work::Idle,
             settings: MapSettings {
@@ -173,6 +179,29 @@ impl Default for State {
                 ..MapSettings::default()
             },
             shown: MapShape::Flat,
+            currents: false,
+        }
+    }
+}
+
+impl State {
+    /// Takes note of the `Map` put on display: its shape, and whether it has currents.
+    pub fn show(&mut self, map: &Map) {
+        self.shown = map.settings().shape;
+        self.currents = !map.graph().currents.is_empty();
+    }
+
+    /// Returns the `Look` asked for a map of a given `MapShape`: a view it does not offer is
+    /// the default one, and a season that changes nothing is the year.
+    pub fn look(&self, shape: MapShape) -> Look {
+        let view = self.view.on(shape);
+        Look {
+            view,
+            in_relief: self.in_relief,
+            season: match view.follows_seasons(shape) {
+                true => self.season,
+                false => Season::Year,
+            },
         }
     }
 }
@@ -379,6 +408,16 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         });
         ui.end_row();
     }
+    // Never along with the display: the legends have no room left for one more row.
+    if state.view.follows_seasons(state.shown) {
+        ui.add(label("Season"));
+        ui.horizontal(|ui| {
+            for season in Season::ALL {
+                ui.selectable_value(&mut state.season, season, season_label(season));
+            }
+        });
+        ui.end_row();
+    }
     ui.add(label("Shape"));
     ui.horizontal(|ui| {
         for shape in [MapShape::Flat, MapShape::Planet] {
@@ -500,7 +539,7 @@ fn show_biome_legend(ui: &mut Ui) {
 
 /// Tells what the colors of the cells stand for in the view of the temperature: a bar from
 /// the coldest to the hottest of `TEMPERATURE_SCALE`, with a mark on the freezing point.
-fn show_temperature_legend(ui: &mut Ui) {
+fn show_temperature_legend(ui: &mut Ui, currents: bool) {
     const BAR: egui::Vec2 = egui::vec2(200., 12.);
     const STEPS: usize = 50;
     const MARK: f32 = 6.;
@@ -535,9 +574,41 @@ fn show_temperature_legend(ui: &mut Ui) {
             egui::TextStyle::Body.resolve(ui.style()),
             color,
         );
+        // On the same row, before it: the panel has no room for another one.
+        let row = egui::pos2(ui.min_rect().left(), mark.y + MARK);
+        if currents {
+            show_current_legend(ui, row);
+        }
     });
-    // The room of the text painted under the bar.
+    // The room of the texts painted under the bar.
     ui.add_space(MARK + ui.text_style_height(&egui::TextStyle::Body));
+}
+
+/// Tells what the arrows over the ocean stand for: one of them, then its name, painted from
+/// `at: Pos2`, their top left corner.
+fn show_current_legend(ui: &Ui, at: egui::Pos2) {
+    const LENGTH: f32 = 16.;
+    const HEAD: f32 = 7.;
+    /// Half the widths of the shaft and of the base of the head.
+    const WIDTHS: [f32; 2] = [1., 4.];
+    const MARGIN: f32 = 1.5;
+
+    let painter = ui.painter();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let left = at + egui::vec2(LENGTH + 6., 0.);
+    let color = ui.visuals().text_color();
+    let text = painter.text(left, egui::Align2::LEFT_TOP, "Currents", font, color);
+    let tail = egui::pos2(at.x, text.center().y);
+    for (color, margin) in [(Color32::WHITE, MARGIN), (swatch_color(DARK), 0.)] {
+        let base = LENGTH - HEAD - margin;
+        let [shaft, head] = WIDTHS.map(|width| width + margin);
+        let shaft = [egui::vec2(-margin, -shaft), egui::vec2(base, shaft)];
+        let shaft = Rect::from_min_max(tail + shaft[0], tail + shaft[1]);
+        painter.rect_filled(shaft, 0., color);
+        let head = [(base, -head), (LENGTH + 2. * margin, 0.), (base, head)];
+        let head = head.map(|(x, y)| tail + egui::vec2(x, y)).to_vec();
+        painter.add(egui::Shape::convex_polygon(head, color, egui::Stroke::NONE));
+    }
 }
 
 /// Shows a `color: [f32; 3]` of the map, then its `label: &str`.
@@ -612,7 +683,7 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
                         show_boundary_legend(ui);
                         show_volcano_legend(ui);
                     }
-                    View::Temperature => show_temperature_legend(ui),
+                    View::Temperature => show_temperature_legend(ui, state.currents),
                     View::Elevation => (),
                 }
             });
@@ -1309,12 +1380,12 @@ mod tests {
         assert!(ticked.show_winds && !ticked.regenerate);
         assert!(ticked.show_outlines && !ticked.show_sites);
         assert_eq!(ticked.settings, settings);
-        let drawn = (ticked.view, ticked.in_relief);
+        let drawn = ticked.look(MapShape::Planet);
         let job = Job::next(&mut ticked, &planet, drawn);
         assert!(job.is_none(), "the worker is asked for the arrows");
         // The same ones in every view: switching it leaves them on the graphics card.
         let arrows = |view| -> Vec<_> {
-            let winds = MapMesh::new(&planet, view, false).winds;
+            let winds = MapMesh::new(&planet, Look::new(view, false)).winds;
             winds.iter().map(|v| (v.position, v.color)).collect()
         };
         let biomes = arrows(View::Biomes);
@@ -1457,6 +1528,109 @@ mod tests {
     }
 
     #[test]
+    fn the_planet_offers_its_seasons() {
+        const ROW: &str = "Season:";
+        const CHOICES: [(Season, &str); 3] = [
+            (Season::Year, "Year"),
+            (Season::NorthernSummer, "N. summer"),
+            (Season::NorthernWinter, "N. winter"),
+        ];
+        let seen = |view, shown, shape| {
+            let mut state = State {
+                view,
+                shown,
+                ..State::default()
+            };
+            state.settings.shape = shape;
+            state
+        };
+        assert_eq!(State::default().season, Season::Year);
+        assert_eq!(CHOICES.map(|(season, _)| season), Season::ALL);
+
+        // Where it changes something, whatever is asked for: on a row of its own.
+        for relief in [ReliefSource::Tectonic, ReliefSource::Noise] {
+            for shape in [MapShape::Flat, MapShape::Planet] {
+                for (view, shown) in View::ALL
+                    .into_iter()
+                    .flat_map(|view| [MapShape::Flat, MapShape::Planet].map(|shown| (view, shown)))
+                {
+                    let mut state = seen(view, shown, shape);
+                    state.settings.relief = relief;
+                    let shapes = shapes_of(state);
+                    let case = format!("{relief:?}, {view:?}, {shown:?} shown, {shape:?} asked");
+                    let seasonal = [View::Biomes, View::Temperature].contains(&view);
+                    let offered = seasonal && shown == MapShape::Planet;
+                    let row = height(&shapes, ROW);
+                    assert_eq!(row.is_some(), offered, "{case}");
+                    for (_, label) in CHOICES {
+                        let on = height(&shapes, label);
+                        assert_eq!(on.is_some(), offered, "{case}: {label}");
+                        if let (Some(row), Some(on)) = (row, on) {
+                            assert!((on - row).abs() < 4., "{case}: {label} on another row");
+                        }
+                    }
+                    // Everything stays in the window, down to the end of the legend.
+                    if offered && view == View::Temperature {
+                        assert!(height(&shapes, "Freezing point").is_some(), "{case}");
+                    }
+                    if offered && view == View::Biomes {
+                        for biome in Biome::ALL {
+                            let row = height(&shapes, biome_label(biome));
+                            assert!(row.is_some(), "{case}: no legend for {biome:?}");
+                        }
+                    }
+                    let texts = shapes.iter().filter(|s| matches!(s, Shape::Text(_)));
+                    let bottoms = texts.map(|text| text.visual_bounding_rect().bottom());
+                    let lowest = bottoms.fold(0., f32::max);
+                    println!("AC-5: {case}: down to {lowest}");
+                    assert!(lowest <= 680., "{case}: out of the window, {lowest}");
+                }
+            }
+        }
+
+        // A choice is only a choice: the planet stays, and so does the legend.
+        let planet = || seen(View::Temperature, MapShape::Planet, MapShape::Planet);
+        let mark = height(&shapes_of(planet()), "Freezing point");
+        for (season, label) in CHOICES {
+            let other = CHOICES.map(|(other, _)| other);
+            for from in other.into_iter().filter(|&from| from != season) {
+                let state = State {
+                    season: from,
+                    ..planet()
+                };
+                let settings = state.settings;
+                let chosen = click(state, label);
+                assert_eq!(chosen.season, season, "from {from:?}");
+                assert_eq!(chosen.look(MapShape::Planet).season, season);
+                assert!(!chosen.regenerate, "the planet is generated again");
+                assert!(chosen.settings == settings && chosen.view == View::Temperature);
+                assert_eq!(height(&shapes_of(chosen), "Freezing point"), mark);
+            }
+        }
+
+        // It keeps its value where it is hidden, and changes nothing there.
+        let mut state = click(planet(), "N. winter");
+        for view in ["Elevation", "Plates"] {
+            state = click(state, view);
+            assert_eq!(state.season, Season::NorthernWinter);
+            assert_eq!(state.look(MapShape::Planet).season, Season::Year, "{view}");
+        }
+        state.shown = MapShape::Flat;
+        let mut state = click(state, "Biomes");
+        assert_eq!(state.look(MapShape::Flat).season, Season::Year);
+        state.shown = MapShape::Planet;
+        // The ice and the snow follow it as the temperature does.
+        assert_eq!(state.look(MapShape::Planet).season, Season::NorthernWinter);
+        let state = click(state, "N. summer");
+        assert_eq!(state.view, View::Biomes);
+        assert_eq!(state.look(MapShape::Planet).season, Season::NorthernSummer);
+        let state = click(state, "N. winter");
+        let state = click(state, "Temperature");
+        let look = state.look(MapShape::Planet);
+        assert_eq!(look.season, Season::NorthernWinter, "the value is lost");
+    }
+
+    #[test]
     fn the_planet_offers_its_sunlight() {
         const ROW: &str = "Sunlight:";
         let on_row = |shapes: &[Shape], value: &str| {
@@ -1575,6 +1749,77 @@ mod tests {
         let ratio = (mark.x - left) / width;
         assert!((ratio - 0.490_91).abs() < 0.005, "the mark is at {ratio}");
         assert!(mark.x > left && mark.x < left + width);
+    }
+
+    #[test]
+    fn the_state_notes_the_map_on_display() {
+        use math::glm::Vec2;
+        let shown = |shape, sea_level| {
+            let boundary = math::Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let settings = MapSettings {
+                shape,
+                sea_level,
+                ..MapSettings::default()
+            };
+            let mut state = State::default();
+            state.show(&math::map::new_map(boundary, settings));
+            (state.shown, state.currents)
+        };
+        // Currents on a planet with an ocean alone.
+        assert_eq!(shown(MapShape::Planet, 0.5), (MapShape::Planet, true));
+        assert_eq!(shown(MapShape::Planet, 0.), (MapShape::Planet, false));
+        assert_eq!(shown(MapShape::Flat, 0.5), (MapShape::Flat, false));
+    }
+
+    #[test]
+    fn the_legend_tells_the_currents() {
+        const LABEL: &str = "Currents";
+        let seen = |view, shown, currents| {
+            let mut state = State {
+                view,
+                shown,
+                currents,
+                ..State::default()
+            };
+            state.settings.shape = shown;
+            shapes_of(state)
+        };
+        let shown = |view, shown| seen(view, shown, shown == MapShape::Planet);
+        // Only along with their arrows: a flat map has neither, nor a planet without ocean.
+        for view in View::ALL {
+            assert_eq!(height(&shown(view, MapShape::Flat), LABEL), None);
+            assert_eq!(height(&seen(view, MapShape::Planet, false), LABEL), None);
+            let told = height(&shown(view, MapShape::Planet), LABEL).is_some();
+            assert_eq!(told, view == View::Temperature, "{view:?}");
+        }
+
+        // On the row of the freezing point, beside it, in the smallest window.
+        let shapes = shown(View::Temperature, MapShape::Planet);
+        let [label, freezing] = [LABEL, "Freezing point"].map(|label| {
+            let mut texts = shapes.iter().filter(|shape| match shape {
+                Shape::Text(text) => text.galley.text() == label,
+                _ => false,
+            });
+            texts.next().expect(label).visual_bounding_rect()
+        });
+        assert!((label.center().y - freezing.center().y).abs() < 2.);
+        assert!(
+            label.right() + 4. < freezing.left(),
+            "{label:?}, {freezing:?}"
+        );
+        assert!(label.bottom() < 680., "out of the window: {label:?}");
+        // One of the arrows of the globe before it: dark over white.
+        let heads = shapes.iter().filter_map(|shape| match shape {
+            Shape::Path(path) if path.closed => Some((shape.visual_bounding_rect(), path.fill)),
+            _ => None,
+        });
+        let heads = heads.filter(|(head, _)| (head.center().y - label.center().y).abs() < 4.);
+        let heads: Vec<_> = heads.collect();
+        let colors: Vec<_> = heads.iter().map(|(_, color)| *color).collect();
+        assert_eq!(colors, [Color32::WHITE, swatch_color(globe::DARK)]);
+        for (head, _) in heads {
+            assert!(head.left() > 0. && head.right() < label.left(), "{head:?}");
+        }
     }
 
     #[test]

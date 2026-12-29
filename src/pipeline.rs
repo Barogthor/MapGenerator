@@ -231,13 +231,23 @@ impl MapPipelines {
     }
 
     /// Sends what another view changes in the `MapMesh` already there: the rest stays
-    /// on the graphics card.
+    /// on the graphics card. A season alone goes through `upload_ground`.
     pub fn upload_colors(
         &mut self,
         display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
         colors: &MapColors,
     ) {
-        self.ground.update_vertexes(display, &colors.ground);
+        self.upload_ground(display, &colors.ground);
         self.layers.update_vertexes(display, &colors.layers);
+    }
+
+    /// Sends what a season changes in the `MapMesh` already there: the vertices of its ground,
+    /// as a `&[VertexColor]`.
+    pub fn upload_ground(
+        &mut self,
+        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
+        ground: &[VertexColor],
+    ) {
+        self.ground.update_vertexes(display, ground);
     }
 }

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::iter::once;
 
+use math::climate::Season;
 use math::glm::{vec3, Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::Map;
@@ -26,7 +27,7 @@ pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
     let edges = EdgeLines::new(map);
     let relief = Relief::new(edges, map.settings().sea_level);
     MapMesh {
-        ground: relief.ground(|region| view.color(region, map.settings())),
+        ground: relief.ground(|region| view.color(region, Season::Year, map.settings())),
         layers: relief.drape(&view_layers(&edges, map, view)),
         sites: raise(region_sites(map.graph()), relief.site_heights()),
         outlines: relief.outlines(map_outlines(&edges, map)),
@@ -38,7 +39,7 @@ pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
 pub fn relief_colors(map: &Map, view: View) -> MapColors {
     let edges = EdgeLines::new(map);
     let relief = Relief::new(edges, map.settings().sea_level);
-    let ground = relief.ground(|region| view.color(region, map.settings()));
+    let ground = relief.ground(|region| view.color(region, Season::Year, map.settings()));
     MapColors {
         ground: ground.vertices,
         layers: relief.drape(&view_layers(&edges, map, view)),
@@ -570,7 +571,7 @@ mod tests {
             let name = format!("seed {}, size {}", map.settings().seed, map.settings().size);
             let graph = map.graph();
             let segments = EdgeLines::new(map).segments();
-            let color = |region: &Region| View::Biomes.color(region, map.settings());
+            let color = |region: &Region| View::Biomes.color(region, Season::Year, map.settings());
             let straight = Relief::new(EdgeLines::straight(graph), map.settings().sea_level);
             let straight = straight.ground(color).vertices;
             let ground = relief_mesh(map, View::Biomes).ground;
@@ -652,6 +653,7 @@ mod tests {
             ],
             plates: vec![],
             volcanoes: vec![],
+            currents: vec![],
         }
     }
 

@@ -5,7 +5,8 @@
 //! number of passes timing the generation and the vertices of the view of the biomes. With
 //! both shapes, each pass times the planet and the flat map one after the other, as the
 //! times of a machine vary from a pass to the next: only their ratios mean something. A
-//! planet is then timed with and without its wind in the same way, to tell what its rain costs.
+//! planet is then timed with and without its wind in the same way, to tell what its rain costs,
+//! and its currents on their own, with the warmth they carry.
 //!
 //! The frames only count the time of the graphics card for the map, without the
 //! interface, and the uploads vary a lot from a run to the next: orders of magnitude.
@@ -20,13 +21,14 @@ use glium::winit::event_loop::EventLoop;
 use glium::winit::window::Window;
 use glium::{Display, Surface};
 
+use math::currents::assign_currents;
 use math::glm::Vec2;
 use math::map::{new_map, Map, MapSettings, MapShape};
 use math::Boundary;
-use MapGenerator::background::{Drawing, Job, Worker};
+use MapGenerator::background::{Drawing, Job, Part, Worker};
 use MapGenerator::mesh::{MapColors, MapMesh};
 use MapGenerator::pipeline::MapPipelines;
-use MapGenerator::view::View;
+use MapGenerator::view::{Look, View};
 use MapGenerator::{draw_params, State, UniformStorage, VertexColor};
 
 fn boundary() -> Boundary {
@@ -68,7 +70,7 @@ impl Times {
         let map = new_map(boundary(), settings);
         self.generation.push(milliseconds(start.elapsed()));
         let start = Instant::now();
-        let mesh = MapMesh::new(&map, View::Biomes, true);
+        let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
         self.mesh.push(milliseconds(start.elapsed()));
         std::hint::black_box(mesh);
         map
@@ -114,6 +116,24 @@ fn measure_wind(settings: MapSettings, passes: usize) {
     );
 }
 
+/// Prints what the currents of the ocean and their warmth add to the generation of a planet:
+/// they are computed again from its final relief.
+fn measure_currents(map: &Map, passes: usize) {
+    let mut graph = map.graph().clone();
+    let times = (0..passes).map(|_| {
+        let start = Instant::now();
+        assign_currents(&mut graph, map.settings());
+        milliseconds(start.elapsed())
+    });
+    let times: Vec<_> = times.collect();
+    std::hint::black_box(graph);
+    println!(
+        "size {}: currents and their warmth {times:.1?} ms, median {:.1}",
+        map.settings().size,
+        median(&times),
+    );
+}
+
 fn main() {
     let mut arguments = std::env::args().skip(1);
     let size = arguments.next().map_or(512, |s| s.parse().unwrap());
@@ -145,6 +165,10 @@ fn main() {
     }
     if shapes.contains(&MapShape::Planet) {
         measure_wind(settings(MapShape::Planet), passes);
+    }
+    let mut maps_made = maps.iter().flatten();
+    if let Some(planet) = maps_made.find(|map| map.settings().shape == MapShape::Planet) {
+        measure_currents(planet, passes);
     }
     for (shape, times) in shapes.iter().zip(&times) {
         times.print(&format!("size {size}, {shape:?}"));
@@ -203,7 +227,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
     for &in_relief in displays {
         for view in View::offered(shape) {
             let start = Instant::now();
-            let mesh = MapMesh::new(&map, view, in_relief);
+            let mesh = MapMesh::new(&map, Look::new(view, in_relief));
             let built = start.elapsed();
             let vertices = [
                 mesh.ground.vertices.len(),
@@ -221,7 +245,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
             let uploaded = start.elapsed();
             // What a switch from another view of the same display costs instead.
             let start = Instant::now();
-            let colors = MapColors::new(&map, view, in_relief);
+            let colors = MapColors::new(&map, Look::new(view, in_relief));
             let colors_built = start.elapsed();
             let start = Instant::now();
             pipelines.upload_colors(display, &colors);
@@ -279,9 +303,8 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
         let job = Job {
             map: map.clone(),
             settings: Some(settings),
-            view: View::Biomes,
-            in_relief: false,
-            colors_only: false,
+            look: Look::default(),
+            part: Part::Whole,
         };
         let start = Instant::now();
         worker.start(job, || ());
@@ -320,7 +343,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
         let again = new_map(boundary(), settings);
         let generated = start.elapsed();
         let start = Instant::now();
-        std::hint::black_box(MapMesh::new(&again, View::Biomes, false));
+        std::hint::black_box(MapMesh::new(&again, Look::new(View::Biomes, false)));
         let alone = generated + start.elapsed();
         println!(
             "on the worker, the window {}: map and vertices ready in {:.0} ms ({:.0} ms alone \

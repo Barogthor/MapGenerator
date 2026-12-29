@@ -6,6 +6,7 @@ pub mod biomes;
 pub mod boundaries;
 pub mod climate;
 pub mod color;
+pub mod currents;
 pub mod delaunay;
 pub mod erosion;
 pub mod graph;

@@ -1,5 +1,5 @@
-//! The planet as a globe: its ground, outlines, sites, rivers, plates, volcanoes and winds
-//! on a sphere, independent of any window.
+//! The planet as a globe: its ground, outlines, sites, rivers, currents, plates, volcanoes and
+//! winds on a sphere, independent of any window.
 //!
 //! The sea is at `PLANET_RADIUS` from the center, whatever its level.
 
@@ -9,6 +9,7 @@ use std::iter::once;
 
 use math::biomes::FRESH_WATER_COLOR;
 use math::color::PresetColors;
+use math::currents::Current;
 use math::glm::{Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::Map;
@@ -22,13 +23,24 @@ use crate::mesh::{
     STRIP_WIDTH,
 };
 use crate::relief::{clip, height_above_sea, lit_from, LIGHT, MAX_HEIGHT};
-use crate::view::{boundary_color, volcano_color, View};
+use crate::view::{boundary_color, volcano_color, Look, View};
 use crate::VertexColor;
 
 /// Number of arrows of the wind around a planet.
 const WIND_ARROWS: u16 = 400;
 
-/// A triangle of what the plates or the wind show, before it is laid on the ground: its three
+/// Sizes of an arrow of the wind, in map units: its whole length, that of its head, half the
+/// widths of its shaft and of the base of its head, and the width of the background around it.
+const LENGTH: f32 = 1.8;
+const HEAD: f32 = 0.75;
+const HALF_SHAFT: f32 = 0.09;
+const HALF_HEAD: f32 = 0.33;
+const MARGIN: f32 = 0.1;
+
+/// Color of the arrows over white, and under it.
+pub(crate) const DARK: [f32; 3] = [20. / 255., 20. / 255., 30. / 255.];
+
+/// A triangle of what the plates, the wind or the currents show, before it is laid on the ground: its three
 /// points near the sphere, counterclockwise seen from the sky, and its color.
 type Facet = ([Vec3; 3], [f32; 3]);
 
@@ -42,14 +54,14 @@ fn facet(points: [Vec3; 3], color: [f32; 3]) -> Facet {
     }
 }
 
-/// Builds what is drawn for a planet in a given `View`: a `MapMesh` whose layers, sites and
+/// Builds what is drawn for a planet with a given `Look`: a `MapMesh` whose layers, sites and
 /// outlines lie exactly on the ground, along the same irregular edges, with the arrows of its
 /// winds, none on a planet generated without wind.
-pub fn globe_mesh(map: &Map, view: View) -> MapMesh {
-    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
+pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
+    let (globe, ground) = globe_of(map, look);
     MapMesh {
-        ground: globe.ground(|region| view.color(region, map.settings())),
-        layers: globe.layers(view, map.cell_side()),
+        ground,
+        layers: globe.layers(look.view, map.cell_side()),
         sites: globe.sites(),
         outlines: globe.outlines(),
         winds: match map.settings().wind > 0. {
@@ -59,36 +71,32 @@ pub fn globe_mesh(map: &Map, view: View) -> MapMesh {
     }
 }
 
-/// Builds what a `View` changes in the `globe_mesh` of a planet, as a `MapColors`.
-pub fn globe_colors(map: &Map, view: View) -> MapColors {
-    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
-    let ground = globe.ground(|region| view.color(region, map.settings()));
+/// Builds what a `Look` changes in the `globe_mesh` of a planet, as a `MapColors`.
+pub fn globe_colors(map: &Map, look: Look) -> MapColors {
+    let (globe, ground) = globe_of(map, look);
     MapColors {
         ground: ground.vertices,
-        layers: globe.layers(view, map.cell_side()),
+        layers: globe.layers(look.view, map.cell_side()),
     }
 }
 
-/// Draws the wind of a planet: `WIND_ARROWS` arrows of the same length, as `Facet`s in the
-/// planes touching the planet at their middles, where each one points the way of the
-/// `PlanetWinds`. White over a dark background a little wider, they show on any color.
-fn wind_arrows(winds: &PlanetWinds) -> Vec<Facet> {
-    /// Sizes of an arrow, in map units: its whole length, that of its head, half the widths
-    /// of its shaft and of the base of its head, and the width of the background around it.
-    const LENGTH: f32 = 1.8;
-    const HEAD: f32 = 0.75;
-    const HALF_SHAFT: f32 = 0.09;
-    const HALF_HEAD: f32 = 0.33;
-    const MARGIN: f32 = 0.1;
+/// Builds what a season alone changes in the `globe_mesh` of a planet: the vertices of its
+/// ground, as a `Vec<VertexColor>`. What lies on it stays.
+pub fn globe_ground(map: &Map, look: Look) -> Vec<VertexColor> {
+    globe_of(map, look).1.vertices
+}
 
-    // The background reaches past the tip by more than its margin: its sides are parallel
-    // to those of the head.
-    let slope = HALF_HEAD / HEAD;
-    let point = MARGIN * (1. + slope * slope).sqrt() / slope;
-    let shapes = [
-        (MARGIN, point, PresetColors::Other(20, 20, 30, 255).into()),
-        (0., 0., PresetColors::WHITE.into()),
-    ];
+/// Raises the planet of a `Map` as a `Globe`, with its ground in the colors of a `Look`, as an
+/// `IndexedMesh`.
+fn globe_of(map: &Map, look: Look) -> (Globe<'_>, IndexedMesh) {
+    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
+    let ground = globe.ground(|region| look.view.color(region, look.season, map.settings()));
+    (globe, ground)
+}
+
+/// Draws the wind of a planet: `WIND_ARROWS` arrows of the same length, as `Facet`s, where each
+/// one points the way of the `PlanetWinds`. White over a dark background.
+fn wind_arrows(winds: &PlanetWinds) -> Vec<Facet> {
     let arrows = (0..WIND_ARROWS).flat_map(|i| {
         // A spiral from a pole to the other, whose places are as far from each other
         // everywhere: each one is a golden angle further around the axis.
@@ -97,22 +105,37 @@ fn wind_arrows(winds: &PlanetWinds) -> Vec<Facet> {
         let radius = (1. - height * height).sqrt();
         let up = Vec3::new(radius * cos, radius * sin, height);
         // Around their places, the arrows of two winds facing each other do not meet.
-        let along = winds.at(up);
-        let side = up.cross(&along);
-        let at = move |x: f32, y: f32| up * PLANET_RADIUS + along * (x - LENGTH / 2.) + side * y;
-        shapes.into_iter().flat_map(move |(margin, point, color)| {
-            let (tail, base, tip) = (-margin, LENGTH - HEAD - margin, LENGTH + point);
-            let (shaft, head) = (HALF_SHAFT + margin, slope * (tip - base));
-            let [a, b] = [at(tail, -shaft), at(base, -shaft)];
-            let [c, d] = [at(base, shaft), at(tail, shaft)];
-            [
-                facet([a, b, c], color),
-                facet([a, c, d], color),
-                facet([at(base, -head), at(tip, 0.), at(base, head)], color),
-            ]
-        })
+        arrow(up, winds.at(up), 1., [PresetColors::WHITE.into(), DARK])
     });
     arrows.collect()
+}
+
+/// An arrow over a planet in a direction `up: Vec3` from its center, pointing `along: Vec3`,
+/// both unit vectors: `Facet`s in the plane touching the planet at its middle. Its color comes
+/// first, then that of a background a little wider, with which it shows on any other one. Its
+/// `size: f32` multiplies all its lengths.
+fn arrow(up: Vec3, along: Vec3, size: f32, [color, background]: [[f32; 3]; 2]) -> [Facet; 6] {
+    // The background reaches past the tip by more than its margin: its sides are parallel
+    // to those of the head.
+    let slope = HALF_HEAD / HEAD;
+    let point = MARGIN * (1. + slope * slope).sqrt() / slope;
+    let side = up.cross(&along);
+    let at = |x: f32, y: f32| {
+        up * PLANET_RADIUS + along * (size * (x - LENGTH / 2.)) + side * (size * y)
+    };
+    let shape = |margin: f32, point: f32, color| {
+        let (tail, base, tip) = (-margin, LENGTH - HEAD - margin, LENGTH + point);
+        let (shaft, head) = (HALF_SHAFT + margin, slope * (tip - base));
+        let [a, b] = [at(tail, -shaft), at(base, -shaft)];
+        let [c, d] = [at(base, shaft), at(tail, shaft)];
+        [
+            facet([a, b, c], color),
+            facet([a, c, d], color),
+            facet([at(base, -head), at(tip, 0.), at(base, head)], color),
+        ]
+    };
+    let ([a, b, c], [d, e, f]) = (shape(MARGIN, point, background), shape(0., 0., color));
+    [a, b, c, d, e, f]
 }
 
 /// Slope of the ground at a point of the planet: its normal, without the part which only
@@ -354,7 +377,8 @@ impl<'a> Globe<'a> {
     }
 
     /// Triangles of what runs over the regions in a `View`, as a `Vec<VertexColor>`: the
-    /// boundaries, the movements and the volcanoes of the plates, or the rivers. As on a
+    /// boundaries, the movements and the volcanoes of the plates, or the rivers, with the
+    /// currents of the ocean over the temperature. As on a
     /// flat map, only the rivers follow the irregular edges: the plates are an information
     /// over the planet, along straight edges, each painted over the one before.
     fn layers(&self, view: View, cell_side: f32) -> Vec<VertexColor> {
@@ -368,7 +392,12 @@ impl<'a> Globe<'a> {
                 ];
                 self.drape(&shapes.concat())
             }
-            View::Biomes | View::Elevation | View::Temperature => self.rivers(cell_side),
+            View::Temperature => {
+                let mut layers = self.rivers(cell_side);
+                layers.extend(self.drape(&self.current_arrows()));
+                layers
+            }
+            View::Biomes | View::Elevation => self.rivers(cell_side),
         }
     }
 
@@ -450,6 +479,69 @@ impl<'a> Globe<'a> {
             facet(points, PresetColors::WHITE.into())
         });
         arrows.collect()
+    }
+
+    /// Draws the currents of the ocean: arrows as `Facet`s, the longer and the wider the faster
+    /// the water, neither on the land nor on each other. Dark over a white background, unlike
+    /// those of the wind.
+    fn current_arrows(&self) -> Vec<Facet> {
+        /// Sizes of the arrows of a still water and of the fastest current, those of the wind
+        /// being 1.
+        const SIZES: [f32; 2] = [0.5, 1.2];
+        /// Share of the speed of the fastest current under which the water is not worth an arrow.
+        const STILL: f32 = 0.01;
+        /// Distance between the middles of two arrows: more than the largest one is long, with
+        /// its background.
+        const SPACING: f32 = 2.6;
+
+        let graph = self.graph;
+        let speed = |current: &Current| current.velocity.norm();
+        let fastest = graph.currents.iter().map(speed);
+        let fastest = fastest.fold(f32::MIN_POSITIVE, f32::max);
+        let mut currents: Vec<_> = graph.currents.iter().collect();
+        // The main streams first: the others show in the room they leave.
+        currents.sort_by(|a, b| speed(b).total_cmp(&speed(a)));
+
+        // Where the land starts, with how far it reaches around: nothing else is by the ocean.
+        let coasts = graph.regions.iter().enumerate();
+        let coasts = coasts.filter(|(_, region)| region.coast);
+        let coasts = coasts.map(|(id, region)| {
+            let outline = self.outline(id).iter();
+            let at_sea_level = outline.map(|point| point.normalize() * PLANET_RADIUS);
+            let reach = at_sea_level.map(|point| (point - region.site).norm());
+            (region.site, reach.fold(0., f32::max))
+        });
+        let coasts: Vec<(Vec3, f32)> = coasts.collect();
+
+        let mut places: Vec<Vec3> = vec![];
+        let mut arrows = vec![];
+        for current in currents {
+            let share = speed(current) / fastest;
+            if share < STILL {
+                break;
+            }
+            let place = current.site;
+            if places.iter().any(|other| (other - place).norm() < SPACING) {
+                continue;
+            }
+            // Half of the currents are ten times slower than the fastest one: the square root
+            // tells them apart.
+            let size = SIZES[0] + (SIZES[1] - SIZES[0]) * share.sqrt();
+            let along = current.velocity.normalize();
+            let half = size * LENGTH / 2.;
+            let on_the_land = coasts.iter().any(|&(site, reach)| {
+                let offset = site - place;
+                let nearest = along * offset.dot(&along).clamp(-half, half);
+                // The head on its background, whose sides lean out of its margin.
+                (offset - nearest).norm() < reach + size * (HALF_HEAD + 2. * MARGIN)
+            });
+            if !on_the_land {
+                places.push(place);
+                let colors = [DARK, PresetColors::WHITE.into()];
+                arrows.extend(arrow(place.normalize(), along, size, colors));
+            }
+        }
+        arrows
     }
 
     /// Marks the volcanoes standing out of the water like `volcano_marks`: two discs each,
@@ -667,8 +759,9 @@ pub(crate) mod tests {
 
     use math::biomes::{Biome, FRESH_WATER_COLOR};
     use math::boundaries::BoundaryKind;
-    use math::climate::FREEZING;
+    use math::climate::{Season, FREEZING};
     use math::color::PresetColors;
+    use math::currents::Current;
     use math::glm::{Vec2, Vec3};
     use math::graph::MapGraph;
     use math::map::{new_map, Map, MapSettings, MapShape, ReliefSource};
@@ -681,7 +774,7 @@ pub(crate) mod tests {
     use crate::edges::EdgeLines;
     use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
-    use crate::view::{boundary_color, temperature_color, volcano_color, View};
+    use crate::view::{boundary_color, temperature_color, volcano_color, Look, View};
     use crate::{State, VertexColor};
 
     /// A planet raised by its plates, then worn by the water, without any volcano: their
@@ -735,7 +828,7 @@ pub(crate) mod tests {
         let strip_colors = BoundaryKind::ALL.map(boundary_color);
 
         // Whatever raises a planet, it has plates to show.
-        let noise = MapMesh::new(&PLANETS[0], View::Plates, true);
+        let noise = MapMesh::new(&PLANETS[0], Look::new(View::Plates, true));
         assert!(
             !noise.layers.is_empty(),
             "nothing of the plates of a planet"
@@ -753,7 +846,7 @@ pub(crate) mod tests {
         for map in &planets {
             let name = name(map);
             let graph = map.graph();
-            let mesh = MapMesh::new(map, View::Plates, true);
+            let mesh = MapMesh::new(map, Look::new(View::Plates, true));
             let ground = Surface::new(&mesh.ground.unrolled());
 
             // Everything lies on the ground and faces the sky, each shape in one colour.
@@ -909,14 +1002,14 @@ pub(crate) mod tests {
             }
 
             // Another view of the same globe: its colours alone bring the same plates.
-            let colors = MapColors::new(map, View::Plates, true);
+            let colors = MapColors::new(map, Look::new(View::Plates, true));
             let raw = |vertices: &[VertexColor]| -> Vec<_> {
                 vertices.iter().map(|v| (v.position, v.color)).collect()
             };
             assert!(raw(&colors.layers) == raw(&mesh.layers), "{name}: colours");
             assert_eq!(colors.ground.len(), mesh.ground.vertices.len(), "{name}");
             // The other views keep their rivers, and nothing of the plates.
-            let rivers = MapMesh::new(map, View::Biomes, true).layers;
+            let rivers = MapMesh::new(map, Look::new(View::Biomes, true)).layers;
             let water: [f32; 3] = FRESH_WATER_COLOR.into();
             assert!(!rivers.is_empty(), "{name}: no river");
             assert!(rivers.iter().all(|vertex| vertex.color == water), "{name}");
@@ -1082,7 +1175,7 @@ pub(crate) mod tests {
 
             // The craters of lava of the view of the biomes: over every active volcano away
             // from the water, and never on the coast.
-            let biomes = MapMesh::new(map, View::Biomes, true);
+            let biomes = MapMesh::new(map, Look::new(View::Biomes, true));
             let cells = graph.regions.iter().zip(fans(map, &biomes.ground));
             for (id, (region, fan)) in cells.enumerate() {
                 let mut around = region.neighbors.iter().map(|&i| &graph.regions[i]);
@@ -1108,14 +1201,14 @@ pub(crate) mod tests {
             }
 
             // The marks of the view of the plates, over everything else.
-            let plates = MapMesh::new(map, View::Plates, true);
+            let plates = MapMesh::new(map, Look::new(View::Plates, true));
             let ground = Surface::new(&plates.ground.unrolled());
             let [lit, out] = assert_marks(graph, &plates.layers, &ground, &name);
             active += lit;
             extinct += out;
             hidden += graph.volcanoes.len() - lit - out;
             // Another view of the same globe: its colours alone bring the same marks.
-            let colors = MapColors::new(map, View::Plates, true);
+            let colors = MapColors::new(map, Look::new(View::Plates, true));
             let raw = |vertices: &[VertexColor]| -> Vec<_> {
                 vertices.iter().map(|v| (v.position, v.color)).collect()
             };
@@ -1125,7 +1218,7 @@ pub(crate) mod tests {
             );
             // The other views keep their rivers, and no mark.
             for view in [View::Biomes, View::Elevation] {
-                let layers = MapMesh::new(map, view, true).layers;
+                let layers = MapMesh::new(map, Look::new(view, true)).layers;
                 assert!(!layers.is_empty(), "{name}: no river in {view:?}");
                 let marked = layers.iter().any(|v| marks.contains(&v.color));
                 assert!(!marked, "{name}: a mark in {view:?}");
@@ -1158,7 +1251,7 @@ pub(crate) mod tests {
             let map = planet(seed, temperature, tilt);
             let name = name(&map);
             let regions = &map.graph().regions;
-            let mesh = MapMesh::new(&map, View::Biomes, true);
+            let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
             for (region, fan) in regions.iter().zip(fans(&map, &mesh.ground)) {
                 let cold = region.water && region.temperature < FREEZING;
                 // The light leaves the color of the ice on its site, whatever its depth.
@@ -1176,7 +1269,7 @@ pub(crate) mod tests {
             // The climate leaves the rivers, the craters and the layers of the plates alone.
             let warm = planet(seed, 1., tilt);
             let raw = |map: &Map, view| -> Vec<_> {
-                let layers = MapMesh::new(map, view, true).layers;
+                let layers = MapMesh::new(map, Look::new(view, true)).layers;
                 layers.iter().map(|v| (v.position, v.color)).collect()
             };
             for view in [View::Biomes, View::Plates] {
@@ -1199,6 +1292,103 @@ pub(crate) mod tests {
         }
         let gap = gap(temperature_color(FREEZING), ice);
         assert!(gap > 0.15, "the ice looks like the freezing point: {gap}");
+    }
+
+    #[test]
+    fn the_globe_shows_the_ice_of_the_season() {
+        let raw = |vertices: &[VertexColor]| -> Vec<_> {
+            vertices.iter().map(|v| (v.position, v.color)).collect()
+        };
+        let positions =
+            |vertices: &[VertexColor]| -> Vec<_> { vertices.iter().map(|v| v.position).collect() };
+        let color_of = |biome: Biome| Vec3::from(<[f32; 3]>::from(biome.color()));
+        let (mut frozen, mut thawed, mut snowy, mut bare) = (0, 0, 0, 0);
+        for (seed, tilt) in [(1, 23.), (2, 60.)] {
+            let settings = MapSettings {
+                tilt,
+                ..*volcanic_planet(seed, 64).settings()
+            };
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let map = new_map(boundary, settings);
+            let name = format!("{}, {tilt}°", name(&map));
+            let regions = &map.graph().regions;
+            for season in Season::ALL {
+                // Neither the ground, the rivers nor the marks of the volcanoes move.
+                for view in [View::Biomes, View::Plates, View::Temperature] {
+                    let year = MapMesh::new(&map, Look::new(view, false));
+                    let look = Look {
+                        season,
+                        ..Look::new(view, false)
+                    };
+                    let mesh = MapMesh::new(&map, look);
+                    let case = format!("{name}, {view:?}, {season:?}");
+                    assert!(mesh.ground.indices == year.ground.indices, "{case}");
+                    let [ground, before] =
+                        [&mesh, &year].map(|mesh| positions(&mesh.ground.vertices));
+                    assert!(ground == before, "{case}: another ground");
+                    assert!(!year.layers.is_empty(), "{case}: no layer");
+                    assert!(raw(&mesh.layers) == raw(&year.layers), "{case}: layers");
+                    assert!(raw(&mesh.sites) == raw(&year.sites), "{case}: sites");
+                    assert!(raw(&mesh.winds) == raw(&year.winds), "{case}: winds");
+                    let outlines = [&mesh, &year].map(|mesh| raw(&mesh.outlines.vertices));
+                    assert!(outlines[0] == outlines[1], "{case}: outlines");
+                    // The colors sent alone are those of the whole globe.
+                    let colors = MapColors::new(&map, look);
+                    assert!(raw(&colors.ground) == raw(&mesh.ground.vertices), "{case}");
+                    assert!(raw(&colors.layers) == raw(&mesh.layers), "{case}");
+                }
+
+                let look = |season| Look {
+                    season,
+                    ..Look::new(View::Biomes, false)
+                };
+                let [year, mesh] = [Season::Year, season].map(|s| MapMesh::new(&map, look(s)));
+                let cells = fans(&map, &year.ground)
+                    .into_iter()
+                    .zip(fans(&map, &mesh.ground));
+                for (region, (before, fan)) in regions.iter().zip(cells) {
+                    let case = format!("{name}, {season:?}: {region:?}");
+                    let is_cold = region.temperature_at(season) < FREEZING;
+                    let was_cold = region.temperature < FREEZING;
+                    if is_cold == was_cold {
+                        assert!(raw(&fan) == raw(&before), "{case}");
+                        continue;
+                    }
+                    let expected = match (region.water, is_cold) {
+                        (true, true) => color_of(Biome::Ice),
+                        // The deeper the darker, as over the year.
+                        (true, false) if region.ocean => {
+                            let depth = region.elevation / settings.sea_level;
+                            color_of(Biome::Ocean) * depth.clamp(0., 1.)
+                        }
+                        (true, false) => color_of(Biome::Lake),
+                        (false, _) => color_of(region.biome_at(season)),
+                    };
+                    // The light on the land is the same: it multiplies the color.
+                    for (vertex, before) in fan.iter().zip(&before) {
+                        for channel in 0..3 {
+                            let light = match region.water {
+                                true => 1.,
+                                false => before.color[channel] / region.color[channel],
+                            };
+                            let lit = (expected[channel] * light).min(1.);
+                            let cut = before.color[channel] == 1.;
+                            let gap = (vertex.color[channel] - lit).abs();
+                            assert!(cut || gap < 1e-3, "{case}: {:?}", vertex.color);
+                        }
+                    }
+                    let is = |biome| usize::from(region.biome_at(season) == biome);
+                    frozen += is(Biome::Ice);
+                    snowy += is(Biome::Snow);
+                    thawed += is(Biome::Ocean) + is(Biome::Lake);
+                    bare += is(Biome::Tundra);
+                }
+            }
+        }
+        println!("AC-12: {frozen} cells frozen, {thawed} thawed, {snowy} snowy, {bare} bare");
+        for count in [frozen, thawed, snowy, bare] {
+            assert!(count > 20, "{count} cells of a kind");
+        }
     }
 
     /// The marks do not depend on where the plates raise their volcanoes: at both poles,
@@ -1432,7 +1622,7 @@ pub(crate) mod tests {
         let mut heights = vec![];
         for map in &maps {
             let sea_level = map.settings().sea_level;
-            let mesh = MapMesh::new(map, View::Biomes, true);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
             for (region, site) in map.graph().regions.iter().zip(&mesh.sites) {
                 if !region.water {
                     let above = (region.elevation - sea_level) / (1. - sea_level);
@@ -1468,7 +1658,7 @@ pub(crate) mod tests {
             let name = name(map);
             let graph = map.graph();
             let sea_level = map.settings().sea_level;
-            let shown = MapMesh::new(map, View::Biomes, false);
+            let shown = MapMesh::new(map, Look::new(View::Biomes, false));
             for (region, fan) in graph.regions.iter().zip(fans(map, &shown.ground)) {
                 let site = position(&fan[0]);
                 let off = (site.normalize() - region.site.normalize()).norm();
@@ -1542,7 +1732,7 @@ pub(crate) mod tests {
             // The display and the view only change the colors: there is no flat planet.
             for view in View::ALL {
                 for in_relief in [false, true] {
-                    let other = MapMesh::new(map, view, in_relief);
+                    let other = MapMesh::new(map, Look::new(view, in_relief));
                     assert!(other.ground.indices == shown.ground.indices, "{name}");
                     let same = other.ground.vertices.iter().zip(&shown.ground.vertices);
                     assert!(
@@ -1551,7 +1741,7 @@ pub(crate) mod tests {
                     );
                     let cells = graph.regions.iter().zip(fans(map, &other.ground));
                     for (region, fan) in cells.filter(|(region, _)| region.water) {
-                        let color = view.color(region, map.settings());
+                        let color = view.color(region, Season::Year, map.settings());
                         assert!(fan.iter().all(|v| v.color == color), "{name}: lit water");
                     }
                 }
@@ -1576,7 +1766,7 @@ pub(crate) mod tests {
                 assert_eq!(settings.wind, 0.7);
                 let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
                 let map = new_map(boundary, settings);
-                let mesh = MapMesh::new(&map, View::Biomes, true);
+                let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
                 (map, mesh)
             };
             let planets: Vec<_> = planets
@@ -1586,9 +1776,9 @@ pub(crate) mod tests {
         })
     });
 
-    /// An arrow of the wind as it is drawn: its dark background, then its white shape, both
-    /// as triangles, and where the white starts and ends on the sphere of the planet.
-    struct WindArrow<'a> {
+    /// An arrow as it is drawn: its background, then its shape over it, both as triangles, and
+    /// where the shape starts and ends on the sphere of the planet.
+    struct DrawnArrow<'a> {
         background: &'a [VertexColor],
         shape: &'a [VertexColor],
         tail: Vec3,
@@ -1596,15 +1786,26 @@ pub(crate) mod tests {
     }
 
     /// Tells the arrows of the wind apart: each one is dark, then white over it.
-    fn wind_arrows<'a>(winds: &'a [VertexColor], name: &str) -> Vec<WindArrow<'a>> {
+    fn wind_arrows<'a>(winds: &'a [VertexColor], name: &str) -> Vec<DrawnArrow<'a>> {
         let white: [f32; 3] = PresetColors::WHITE.into();
-        let runs: Vec<_> = winds.chunk_by(|a, b| a.color == b.color).collect();
-        assert_eq!(runs.len() % 2, 0, "{name}: an arrow without its background");
-        let arrows = runs.chunks(2).map(|pair| {
-            let [background, shape] = [pair[0], pair[1]];
+        let arrows = drawn_arrows(winds, name);
+        for DrawnArrow {
+            background, shape, ..
+        } in &arrows
+        {
             assert!(shape[0].color == white, "{name}: {:?}", shape[0].color);
             let dark = background[0].color.iter().all(|&channel| channel < 0.2);
             assert!(dark, "{name}: {:?} under an arrow", background[0].color);
+        }
+        arrows
+    }
+
+    /// Tells arrows apart, whatever they show: each one is of two colors, one over the other.
+    fn drawn_arrows<'a>(vertices: &'a [VertexColor], name: &str) -> Vec<DrawnArrow<'a>> {
+        let runs: Vec<_> = vertices.chunk_by(|a, b| a.color == b.color).collect();
+        assert_eq!(runs.len() % 2, 0, "{name}: an arrow without its background");
+        let arrows = runs.chunks(2).map(|pair| {
+            let [background, shape] = [pair[0], pair[1]];
             assert_eq!((background.len() % 3, shape.len() % 3), (0, 0), "{name}");
 
             let points: Vec<Vec3> = shape.iter().map(|v| level(position(v))).collect();
@@ -1633,7 +1834,7 @@ pub(crate) mod tests {
                 false => (others, ends),
             };
             assert!(sharp < 0.03 && blunt > 0.06, "{name}: {sharp}, {blunt}");
-            WindArrow {
+            DrawnArrow {
                 background,
                 shape,
                 tail,
@@ -1695,7 +1896,7 @@ pub(crate) mod tests {
             }
 
             // None touches another one, even where two winds blow against each other.
-            let on_arrow = |arrow: &WindArrow| {
+            let on_arrow = |arrow: &DrawnArrow| {
                 let (tail, along) = (arrow.tail, arrow.tip - arrow.tail);
                 (0..=10).map(move |i| tail + along * (0.1 * i as f32))
             };
@@ -1745,7 +1946,7 @@ pub(crate) mod tests {
             };
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let map = new_map(boundary, settings);
-            let mesh = MapMesh::new(&map, View::Biomes, true);
+            let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
             let name = format!("{}, {count} local winds", name(&map));
             // Those which carry the rain of this planet.
             let winds = PlanetWinds::new(&settings);
@@ -1832,13 +2033,158 @@ pub(crate) mod tests {
         );
     }
 
+    /// Vertices of the arrows of the currents of a planet: what its rivers leave of the layers
+    /// of the view of the temperature.
+    fn current_layers(map: &Map, mesh: &MapMesh) -> Vec<VertexColor> {
+        let raw = |vertices: &[VertexColor]| -> Vec<_> {
+            vertices.iter().map(|v| (v.position, v.color)).collect()
+        };
+        let name = name(map);
+        let rivers = MapMesh::new(map, Look::new(View::Biomes, true)).layers;
+        let (below, arrows) = mesh.layers.split_at(rivers.len());
+        assert!(raw(below) == raw(&rivers), "{name}: other rivers");
+        // Another view of the same globe: its colours alone bring the same arrows.
+        let colors = MapColors::new(map, Look::new(View::Temperature, true));
+        assert!(raw(&colors.layers) == raw(&mesh.layers), "{name}: colours");
+        // The other views show none of them.
+        let dark = arrows.last().map(|vertex| vertex.color);
+        for view in [View::Biomes, View::Elevation, View::Plates] {
+            let layers = MapMesh::new(map, Look::new(view, true)).layers;
+            let mut colors = layers.iter().map(|vertex| Some(vertex.color));
+            assert!(colors.all(|color| color != dark), "{name}: {view:?}");
+        }
+        arrows.to_vec()
+    }
+
+    #[test]
+    fn the_currents_show_on_the_globe() {
+        let white: [f32; 3] = PresetColors::WHITE.into();
+        let planet = |seed, size, sea_level| {
+            let settings = MapSettings {
+                seed,
+                size,
+                shape: MapShape::Planet,
+                sea_level,
+                ..State::default().settings
+            };
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            new_map(boundary, settings)
+        };
+        let check = |seed, size| {
+            let map = planet(seed, size, 0.5);
+            let name = name(&map);
+            let mesh = MapMesh::new(&map, Look::new(View::Temperature, true));
+            let layers = current_layers(&map, &mesh);
+            let arrows = drawn_arrows(&layers, &name);
+            assert!(arrows.len() > 100, "{name}: {} arrows", arrows.len());
+
+            // On the ground, turned outwards, and away from any land or lake.
+            let graph = map.graph();
+            let ground = Surface::new(&mesh.ground.unrolled());
+            let cells = graph.regions.iter().zip(fans(&map, &mesh.ground));
+            let dry = cells.filter(|(region, _)| !region.ocean);
+            let dry = dry.flat_map(|(_, fan)| {
+                let count = fan.len() - 1;
+                (0..count).flat_map(move |i| [fan[0], fan[1 + i], fan[1 + (i + 1) % count]])
+            });
+            let dry = Surface::new(&dry.collect::<Vec<_>>());
+            for triangle in layers.chunks(3) {
+                let points = [0, 1, 2].map(|i| position(&triangle[i]));
+                ground.assert_holds(&points, &format!("{name}: arrow of a current"));
+                let [a, b, c] = points;
+                let outwards = (b - a).cross(&(c - a)).dot(&(a + b + c).normalize()) / 2.;
+                assert!(outwards > -1e-5, "{name}: seen from inside, at {a:?}");
+                for point in [a, b, c, (a + b + c) / 3.] {
+                    // On the ground, and yet off its land: a slope may face it from afar.
+                    let gap = dry.gap(point);
+                    assert!(gap.abs() > 0.01, "{name}: on the land, {gap} at {point:?}");
+                }
+            }
+
+            // The way of the water, the longer the faster.
+            let middles: Vec<Vec3> = arrows.iter().map(|a| level(a.tail + a.tip)).collect();
+            let mut lengths = vec![];
+            for (arrow, middle) in arrows.iter().zip(&middles) {
+                assert!(arrow.background[0].color == white, "{name}: background");
+                assert!(arrow.shape[0].color.iter().all(|&c| c < 0.2), "{name}");
+                let away = |current: &&Current| (current.site - middle).norm();
+                let currents = graph.currents.iter();
+                let current = currents.min_by(|a, b| away(a).total_cmp(&away(b)));
+                let current = current.unwrap();
+                assert!(
+                    away(&current) < 0.05,
+                    "{name}: an arrow between two currents"
+                );
+                let along = arrow.tip - arrow.tail;
+                let off = along.normalize().dot(&current.velocity.normalize());
+                assert!(off > 0.998, "{name}: {off} at {middle:?}");
+                lengths.push((current.velocity.norm(), along.norm()));
+            }
+            lengths.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for pair in lengths.windows(2) {
+                assert!(pair[1].1 > pair[0].1 - 0.03, "{name}: {pair:?}");
+            }
+            let (slowest, fastest) = (lengths[0], lengths[lengths.len() - 1]);
+            assert!(
+                fastest.1 > 1.5 * slowest.1,
+                "{name}: {slowest:?}, {fastest:?}"
+            );
+
+            // None touches another one.
+            let shapes = arrows.iter().map(|arrow| Surface::new(arrow.background));
+            let shapes: Vec<_> = shapes.collect();
+            for (id, arrow) in arrows.iter().enumerate() {
+                for (other, shape) in shapes.iter().enumerate() {
+                    if other == id || (middles[other] - middles[id]).norm() > 4. {
+                        continue;
+                    }
+                    for triangle in arrow.background.chunks(3) {
+                        let points = [0, 1, 2].map(|i| position(&triangle[i]));
+                        let middle = points.iter().sum::<Vec3>() / 3.;
+                        for point in points.into_iter().chain([middle]) {
+                            let gap = shape.gap(point);
+                            assert!(gap == f32::MAX, "{name}: {id} touches {other}");
+                        }
+                    }
+                }
+            }
+            (arrows.len(), slowest.1, fastest.1)
+        };
+
+        let check = &check;
+        let shown = std::thread::scope(|scope| {
+            let planets = (1..=20).map(|seed| (seed, 64));
+            let planets = planets.chain([(1, 128), (2, 128), (3, 128), (1, 192), (2, 192)]);
+            let shown: Vec<_> = planets
+                .map(|(seed, size)| scope.spawn(move || (seed, size, check(seed, size))))
+                .collect();
+            let shown = shown.into_iter().map(|planet| planet.join().unwrap());
+            shown.collect::<Vec<_>>()
+        });
+        println!("AC-6: {shown:.2?}");
+        // About as many at every size.
+        for &(seed, size, (count, ..)) in &shown[20..] {
+            let small = shown[seed as usize - 1].2 .0;
+            let ratio = count as f32 / small as f32;
+            assert!(
+                (0.9..=1.1).contains(&ratio),
+                "seed {seed}, size {size}: {count} arrows, {small} at 64"
+            );
+        }
+
+        // Without any ocean, only the rivers are left.
+        let dry = planet(1, 64, 0.);
+        let mesh = MapMesh::new(&dry, Look::new(View::Temperature, true));
+        assert!(current_layers(&dry, &mesh).is_empty(), "arrows on the land");
+    }
+
     #[test]
     fn rivers_lie_on_the_globe() {
         let mut flowing = 0;
         for map in PLANETS.iter() {
             let name = name(map);
             let graph = map.graph();
-            let mesh = MapMesh::new(map, View::Biomes, true);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
             let ground = Surface::new(&mesh.ground.unrolled());
             let lines = edge_lines(map, &mesh.ground);
 
@@ -1888,7 +2234,7 @@ pub(crate) mod tests {
                 );
             }
             for view in [View::Biomes, View::Elevation] {
-                let colors = MapColors::new(map, view, true);
+                let colors = MapColors::new(map, Look::new(view, true));
                 assert_eq!(colors.layers.len(), mesh.layers.len(), "{name}: {view:?}");
             }
 
@@ -1921,7 +2267,7 @@ pub(crate) mod tests {
             let name = name(map);
             let graph = map.graph();
             let segments = segments(map);
-            let mesh = MapMesh::new(map, View::Biomes, true);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
             let lines = edge_lines(map, &mesh.ground);
             let (mut count, mut broken, mut broken_again) = (0, 0, 0);
             for (&[from, to], line) in &lines {
@@ -2106,10 +2452,13 @@ pub(crate) mod tests {
         // On real planets, the slopes are shaded on every side, and none is in the dark.
         let mut sides: [Vec<f32>; 6] = Default::default();
         for map in PLANETS.iter() {
-            let mesh = MapMesh::new(map, View::Biomes, true);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
             let cells = map.graph().regions.iter().zip(fans(map, &mesh.ground));
             for (region, fan) in cells.filter(|(region, _)| !region.water) {
-                let unlit: f32 = View::Biomes.color(region, map.settings()).iter().sum();
+                let unlit: f32 = View::Biomes
+                    .color(region, Season::Year, map.settings())
+                    .iter()
+                    .sum();
                 for vertex in fan {
                     let place = position(&vertex);
                     let axis = place.iamax();

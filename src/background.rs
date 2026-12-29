@@ -7,9 +7,10 @@ use std::thread;
 
 use math::map::{Map, MapSettings, MapShape};
 
+use crate::globe::globe_ground;
 use crate::mesh::{MapColors, MapMesh};
-use crate::view::View;
-use crate::State;
+use crate::view::Look;
+use crate::{State, VertexColor};
 
 /// What the worker is doing, shown to the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,49 +18,63 @@ pub enum Work {
     /// Nothing.
     #[default]
     Idle,
-    /// Building the vertices of the map for another view or display.
+    /// Building the vertices of the map for another view, season or display.
     Drawing,
     /// Generating another map, then building its vertices.
     Generating,
 }
 
-/// What is asked to the worker: the vertices of a map in a view and a display.
+/// What is asked to the worker: the vertices of a map with a given look.
 pub struct Job {
     /// The map to draw, or the one the generated map takes the `Boundary` of.
     pub map: Arc<Map>,
     /// Settings of the map to generate first; `None` to draw `map` as it is.
     pub settings: Option<MapSettings>,
-    /// What the colors of the map stand for.
-    pub view: View,
-    /// Whether the map is drawn in relief (3D) or from above (2D).
-    pub in_relief: bool,
-    /// Whether the map on display only changes its view: the worker then leaves out
-    /// what stays the same.
-    pub colors_only: bool,
+    /// The one to draw it with.
+    pub look: Look,
+    /// What the worker builds of them: it leaves out what stays the same on the map on display.
+    pub part: Part,
+}
+
+/// What a `Job` changes in the vertices of the map on display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Everything: another map, or another display of a flat one.
+    Whole,
+    /// The colors of another view, and what lies on the ground.
+    Colors,
+    /// The colors of the ground alone: another season of a planet in the same view.
+    Ground,
 }
 
 impl Job {
     /// Returns the `Job` the interface asks for, if any: another map when
-    /// `State::regenerate`, taken here, from `State::settings`, or the `shown: &Arc<Map>` in the view and the
-    /// display of the `State` when they differ from the `drawn: (View, bool)` ones. A planet
-    /// is a globe in every display, and a view the map does not offer is the default one.
-    pub fn next(state: &mut State, shown: &Arc<Map>, drawn: (View, bool)) -> Option<Self> {
-        let same_display = shown.settings().shape == MapShape::Planet || state.in_relief == drawn.1;
+    /// `State::regenerate`, taken here, from `State::settings`, or the `shown: &Arc<Map>` with
+    /// the look of the `State` when it differs from the `drawn: Look` one. A planet is a globe
+    /// in every display.
+    pub fn next(state: &mut State, shown: &Arc<Map>, drawn: Look) -> Option<Self> {
         let settings = state.regenerate.then_some(state.settings);
         // The interface only leaves a view the next map does not offer once it is shown.
-        let view = state
-            .view
-            .on(settings.as_ref().unwrap_or(shown.settings()).shape);
-        if settings.is_none() && view == drawn.0 && same_display {
+        let look = state.look(settings.as_ref().unwrap_or(shown.settings()).shape);
+        let planet = shown.settings().shape == MapShape::Planet;
+        let same_display = planet || look.in_relief == drawn.in_relief;
+        if settings.is_none()
+            && (look.view, look.season) == (drawn.view, drawn.season)
+            && same_display
+        {
             return None;
         }
         state.regenerate = false;
+        let part = match settings.is_none() && same_display {
+            false => Part::Whole,
+            true if planet && look.view == drawn.view => Part::Ground,
+            true => Part::Colors,
+        };
         Some(Self {
             map: shown.clone(),
-            colors_only: settings.is_none() && same_display,
+            part,
             settings,
-            view,
-            in_relief: state.in_relief,
+            look,
         })
     }
 }
@@ -68,8 +83,10 @@ impl Job {
 pub enum Drawing {
     /// Everything drawn for the map.
     Whole(MapMesh),
-    /// What changes in the vertices already drawn, see `Job::colors_only`.
+    /// What changes in the vertices already drawn, see `Part::Colors`.
     Colors(MapColors),
+    /// The vertices of the ground alone, see `Part::Ground`.
+    Ground(Vec<VertexColor>),
 }
 
 /// What the worker gives back: the map of a `Job`, generated or not, and its vertices.
@@ -77,19 +94,16 @@ pub struct Built {
     /// The map of the `Job`, or the one generated from its settings.
     pub map: Arc<Map>,
     pub drawing: Drawing,
-    /// View and display the vertices were built for, those of the `Job`.
-    pub view: View,
-    pub in_relief: bool,
+    /// What the vertices were built for: the one of the `Job`.
+    pub look: Look,
 }
 
 impl Built {
     /// Tells whether the result is still to be shown, as a `bool`: another map always
     /// is, but the `shown: &Arc<Map>` drawn again is not once the `State` asks for
-    /// another view or display than the one it was built for.
+    /// another look than the one it was built for.
     pub fn is_wanted(&self, state: &State, shown: &Arc<Map>) -> bool {
-        let shape = shown.settings().shape;
-        !Arc::ptr_eq(&self.map, shown)
-            || (self.view, self.in_relief) == (state.view.on(shape), state.in_relief)
+        !Arc::ptr_eq(&self.map, shown) || self.look == state.look(shown.settings().shape)
     }
 }
 
@@ -151,30 +165,26 @@ fn build(job: Job) -> Built {
     let Job {
         map,
         settings,
-        view,
-        in_relief,
-        colors_only,
+        look,
+        part,
     } = job;
     let map = match settings {
         Some(settings) => Arc::new(map.regenerate(settings)),
         None => map,
     };
-    let drawing = if colors_only {
-        Drawing::Colors(MapColors::new(&map, view, in_relief))
-    } else {
-        Drawing::Whole(MapMesh::new(&map, view, in_relief))
+    let drawing = match part {
+        Part::Whole => Drawing::Whole(MapMesh::new(&map, look)),
+        Part::Colors => Drawing::Colors(MapColors::new(&map, look)),
+        Part::Ground => Drawing::Ground(globe_ground(&map, look)),
     };
-    Built {
-        map,
-        drawing,
-        view,
-        in_relief,
-    }
+    Built { map, drawing, look }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::View;
+    use math::climate::Season;
     use math::glm::Vec2;
     use math::map::new_map;
     use math::Boundary;
@@ -205,7 +215,7 @@ mod tests {
     fn whole(built: &Built) -> &MapMesh {
         match &built.drawing {
             Drawing::Whole(mesh) => mesh,
-            Drawing::Colors(_) => panic!("only the colors were built"),
+            Drawing::Colors(_) | Drawing::Ground(_) => panic!("only a part was built"),
         }
     }
 
@@ -227,9 +237,10 @@ mod tests {
                 seed: 77,
                 ..MapSettings::default()
             };
-            let job = Job::next(&mut asked, &old, (View::Elevation, in_relief)).unwrap();
-            assert!(
-                !job.colors_only,
+            let job = Job::next(&mut asked, &old, Look::new(View::Elevation, in_relief)).unwrap();
+            assert_eq!(
+                job.part,
+                Part::Whole,
                 "another map keeps nothing of the vertices"
             );
             let (sender, woken) = channel();
@@ -246,8 +257,8 @@ mod tests {
             };
             assert_eq!(corners(&built.map), corners(&old));
             assert_ne!(built.map.graph(), old.graph());
-            assert_eq!((built.view, built.in_relief), (View::Elevation, in_relief));
-            let expected = MapMesh::new(&built.map, View::Elevation, in_relief);
+            assert_eq!(built.look, Look::new(View::Elevation, in_relief));
+            let expected = MapMesh::new(&built.map, Look::new(View::Elevation, in_relief));
             let mesh = whole(&built);
             assert!(!mesh.ground.indices.is_empty());
             assert_eq!(mesh.ground.indices, expected.ground.indices);
@@ -266,9 +277,8 @@ mod tests {
         let job = |settings| Job {
             map: map(),
             settings,
-            view: View::Biomes,
-            in_relief: false,
-            colors_only: false,
+            look: Look::default(),
+            part: Part::Whole,
         };
         let wake = move || sender.send(()).unwrap();
         assert!(worker.start(job(None), wake));
@@ -292,12 +302,12 @@ mod tests {
         let mut worker = Worker::default();
         let map = map();
         let mut asked = state(View::Plates, true);
-        let job = Job::next(&mut asked, &map, (View::Plates, false)).unwrap();
-        assert!(job.settings.is_none() && !job.colors_only);
+        let job = Job::next(&mut asked, &map, Look::new(View::Plates, false)).unwrap();
+        assert!(job.settings.is_none() && job.part == Part::Whole);
         let built = run(&mut worker, job);
         assert!(Arc::ptr_eq(&built.map, &map));
-        assert_eq!((built.view, built.in_relief), (View::Plates, true));
-        let expected = MapMesh::new(&map, View::Plates, true);
+        assert_eq!(built.look, Look::new(View::Plates, true));
+        let expected = MapMesh::new(&map, Look::new(View::Plates, true));
         let mesh = whole(&built);
         assert!(!mesh.layers.is_empty());
         assert_eq!(mesh.layers.len(), expected.layers.len());
@@ -313,14 +323,14 @@ mod tests {
         let map = map();
         for in_relief in [false, true] {
             let mut asked = state(View::Plates, in_relief);
-            let job = Job::next(&mut asked, &map, (View::Biomes, in_relief)).unwrap();
-            assert!(job.settings.is_none() && job.colors_only);
+            let job = Job::next(&mut asked, &map, Look::new(View::Biomes, in_relief)).unwrap();
+            assert!(job.settings.is_none() && job.part == Part::Colors);
             let built = run(&mut worker, job);
             assert!(Arc::ptr_eq(&built.map, &map));
             let Drawing::Colors(colors) = &built.drawing else {
                 panic!("the whole map was built again");
             };
-            let expected = MapMesh::new(&map, View::Plates, in_relief);
+            let expected = MapMesh::new(&map, Look::new(View::Plates, in_relief));
             assert_eq!(colors.ground.len(), expected.ground.vertices.len());
             assert_eq!(colors.layers.len(), expected.layers.len());
             let color = |vertices: &[crate::VertexColor]| -> Vec<_> {
@@ -346,7 +356,7 @@ mod tests {
         asked.settings.shape = MapShape::Planet;
         asked.regenerate = true;
         assert_eq!(asked.settings.relief, ReliefSource::Tectonic);
-        let job = Job::next(&mut asked, &flat, (View::Biomes, false)).unwrap();
+        let job = Job::next(&mut asked, &flat, Look::new(View::Biomes, false)).unwrap();
         // The plates cover a planet: the worker is given the relief of the interface.
         let settings = job.settings.expect("no generation");
         assert_eq!(settings.shape, MapShape::Planet);
@@ -357,7 +367,7 @@ mod tests {
             ReliefSource::Tectonic,
             "setting lost"
         );
-        assert!(!job.colors_only);
+        assert!(job.part == Part::Whole);
 
         // The globe is built by the worker, away from the window.
         let (sender, woken) = channel();
@@ -389,18 +399,21 @@ mod tests {
         ] {
             let mut asked = state(view, false);
             asked.settings = *planet.settings();
-            let job = Job::next(&mut asked, &planet, (drawn, false)).unwrap();
-            assert!(job.settings.is_none() && job.colors_only, "{view:?}");
+            let job = Job::next(&mut asked, &planet, Look::new(drawn, false)).unwrap();
+            assert!(
+                job.settings.is_none() && job.part == Part::Colors,
+                "{view:?}"
+            );
             let built = run(&mut worker, job);
             assert!(Arc::ptr_eq(&built.map, &planet));
             let Drawing::Colors(colors) = &built.drawing else {
                 panic!("the whole globe was built again");
             };
-            let expected = MapMesh::new(&planet, view, false);
+            let expected = MapMesh::new(&planet, Look::new(view, false));
             assert_eq!(raw(&colors.ground), raw(&expected.ground.vertices));
             assert_eq!(raw(&colors.layers), raw(&expected.layers));
             // There is no flat planet: the display asked for changes nothing.
-            let other = MapColors::new(&planet, view, true);
+            let other = MapColors::new(&planet, Look::new(view, true));
             assert_eq!(raw(&other.ground), raw(&colors.ground), "{view:?}");
             assert_eq!(raw(&other.layers), raw(&colors.layers), "{view:?}");
             // The vertices which stay on the graphics card are those of the globe.
@@ -420,11 +433,11 @@ mod tests {
         // The display chosen while the planet was generated changes nothing of a globe.
         let mut asked = state(View::Biomes, true);
         asked.settings = *planet.settings();
-        let job = Job::next(&mut asked, &planet, (View::Biomes, false));
+        let job = Job::next(&mut asked, &planet, Look::new(View::Biomes, false));
         assert!(job.is_none(), "the globe is built again for a display");
         asked.view = View::Elevation;
-        let job = Job::next(&mut asked, &planet, (View::Biomes, false)).unwrap();
-        assert!(job.settings.is_none() && job.colors_only);
+        let job = Job::next(&mut asked, &planet, Look::new(View::Biomes, false)).unwrap();
+        assert!(job.settings.is_none() && job.part == Part::Colors);
         let built = run(&mut worker, job);
         assert!(matches!(built.drawing, Drawing::Colors(_)));
         assert!(built.is_wanted(&asked, &planet));
@@ -444,9 +457,9 @@ mod tests {
         let mut asked = state(View::Temperature, false);
         asked.settings = settings;
         asked.shown = MapShape::Planet;
-        let job = Job::next(&mut asked, &planet, (View::Biomes, false)).unwrap();
-        assert_eq!(job.view, View::Temperature);
-        assert!(job.settings.is_none() && job.colors_only);
+        let job = Job::next(&mut asked, &planet, Look::new(View::Biomes, false)).unwrap();
+        assert_eq!(job.look.view, View::Temperature);
+        assert!(job.settings.is_none() && job.part == Part::Colors);
         let built = run(&mut worker, job);
         assert!(Arc::ptr_eq(&built.map, &planet) && built.is_wanted(&asked, &planet));
         let Drawing::Colors(colors) = &built.drawing else {
@@ -478,26 +491,166 @@ mod tests {
         // follows, even before the interface has gone back to them.
         asked.settings.shape = MapShape::Flat;
         asked.regenerate = true;
-        let drawn = (View::Temperature, false);
+        let drawn = Look::new(View::Temperature, false);
         let job = Job::next(&mut asked, &planet, drawn).unwrap();
-        assert_eq!(job.view, View::Biomes);
+        assert_eq!(job.look.view, View::Biomes);
         let built = run(&mut worker, job);
-        assert_eq!(built.view, View::Biomes);
+        assert_eq!(built.look.view, View::Biomes);
         assert!(built.is_wanted(&asked, &planet));
         assert_eq!(asked.view, View::Temperature, "the planet is still shown");
-        assert!(Job::next(&mut asked, &built.map, (built.view, built.in_relief)).is_none());
+        assert!(Job::next(&mut asked, &built.map, built.look).is_none());
         // Even when another view was on display meanwhile: its biomes are wanted, not drawn
         // over and over.
         let flat = built.map.clone();
-        let job = Job::next(&mut asked, &flat, (View::Elevation, false)).unwrap();
-        assert!(job.view == View::Biomes && job.colors_only);
+        let job = Job::next(&mut asked, &flat, Look::new(View::Elevation, false)).unwrap();
+        assert!(job.look.view == View::Biomes && job.part == Part::Colors);
         let built = run(&mut worker, job);
         assert!(built.is_wanted(&asked, &flat), "the biomes are drawn again");
         // While a planet asked for from this view keeps it.
         asked.settings.shape = MapShape::Planet;
         asked.regenerate = true;
         let job = Job::next(&mut asked, &planet, drawn).unwrap();
-        assert_eq!(job.view, View::Temperature);
+        assert_eq!(job.look.view, View::Temperature);
+    }
+
+    #[test]
+    fn another_season_only_changes_the_colors() {
+        const SOLSTICES: [Season; 2] = [Season::NorthernSummer, Season::NorthernWinter];
+        let raw = |vertices: &[crate::VertexColor]| -> Vec<_> {
+            vertices.iter().map(|v| (v.position, v.color)).collect()
+        };
+        let mut worker = Worker::default();
+        let flat = map();
+        let settings = MapSettings {
+            shape: MapShape::Planet,
+            ..MapSettings::default()
+        };
+        let planet = Arc::new(flat.regenerate(settings));
+        let seen = |view, season| State {
+            season,
+            settings,
+            shown: MapShape::Planet,
+            ..state(view, false)
+        };
+        let year = Look::new(View::Temperature, false);
+        let whole_year = MapMesh::new(&planet, year);
+
+        for season in SOLSTICES {
+            // Nothing else than colors, neither a planet nor its vertices.
+            let mut asked = seen(View::Temperature, season);
+            let job = Job::next(&mut asked, &planet, year).expect("the season changes nothing");
+            assert!(
+                job.settings.is_none() && job.part == Part::Ground,
+                "{season:?}"
+            );
+            let look = Look { season, ..year };
+            assert_eq!(job.look, look);
+            let built = run(&mut worker, job);
+            assert!(Arc::ptr_eq(&built.map, &planet) && built.look == look);
+            // Not even what lies on the ground: the rivers and the currents stay.
+            let Drawing::Ground(ground) = &built.drawing else {
+                panic!("more than the ground was built again");
+            };
+            let expected = MapMesh::new(&planet, look);
+            assert_eq!(raw(ground), raw(&expected.ground.vertices));
+            assert_eq!(expected.ground.indices, whole_year.ground.indices);
+            let vertices = ground.iter().zip(&whole_year.ground.vertices);
+            let mut changed = 0;
+            for (new, old) in vertices {
+                assert_eq!(new.position, old.position, "another geometry");
+                changed += usize::from(new.color != old.color);
+            }
+            assert!(changed > ground.len() / 2, "{changed} colors");
+            // The middle of each water has the color of its temperature at that time, as the
+            // light changes nothing there.
+            let mut middle = 0;
+            for region in &planet.graph().regions {
+                let shown = math::glm::Vec3::from(ground[middle].color);
+                middle += 1 + 4 * region.corners.len();
+                if region.water {
+                    let temperature = region.temperature_at(season);
+                    let color = crate::view::temperature_color(temperature);
+                    let gap = (shown - math::glm::Vec3::from(color)).norm();
+                    assert!(gap < 1e-3, "{season:?}: {shown:?}, not {color:?}");
+                }
+            }
+
+            // Once it is shown, nothing is left to do; the user may also have left it.
+            assert!(built.is_wanted(&asked, &planet));
+            assert!(Job::next(&mut asked, &planet, look).is_none());
+            for other in Season::ALL.into_iter().filter(|&other| other != season) {
+                let mut asked = seen(View::Temperature, other);
+                assert!(!built.is_wanted(&asked, &planet), "{season:?}, {other:?}");
+                assert!(Job::next(&mut asked, &planet, look).is_some());
+            }
+
+            // The season waits in the views where it changes nothing.
+            for view in [View::Elevation, View::Plates] {
+                let mut asked = seen(view, season);
+                let drawn = Look::new(view, false);
+                assert!(Job::next(&mut asked, &planet, drawn).is_none(), "{view:?}");
+                let job = Job::next(&mut asked, &planet, look).unwrap();
+                assert!(job.look == drawn && job.part == Part::Colors, "{view:?}");
+                let built = run(&mut worker, job);
+                assert!(built.is_wanted(&seen(view, Season::Year), &planet));
+                asked.view = View::Temperature;
+                let back = Job::next(&mut asked, &planet, drawn).unwrap();
+                assert_eq!(back.look, look, "the season is lost");
+            }
+
+            // The next planet comes at the season asked for, and a flat map has none.
+            let mut asked = seen(View::Temperature, season);
+            asked.settings.seed = 5;
+            asked.regenerate = true;
+            let job = Job::next(&mut asked, &planet, look).unwrap();
+            let built = run(&mut worker, job);
+            assert_eq!(built.look, look);
+            let expected = MapMesh::new(&built.map, look);
+            let ground = &whole(&built).ground.vertices;
+            assert!(raw(ground) == raw(&expected.ground.vertices));
+            let of_year = MapMesh::new(&built.map, year).ground.vertices;
+            assert!(raw(ground) != raw(&of_year), "at another season");
+            assert!(Job::next(&mut asked, &built.map, built.look).is_none());
+            asked.settings.shape = MapShape::Flat;
+            asked.regenerate = true;
+            let job = Job::next(&mut asked, &planet, look).unwrap();
+            assert_eq!(job.look, Look::default());
+        }
+    }
+
+    #[test]
+    fn another_season_only_changes_the_colors_of_the_biomes() {
+        let settings = MapSettings {
+            shape: MapShape::Planet,
+            ..MapSettings::default()
+        };
+        let planet = Arc::new(map().regenerate(settings));
+        let year = Look::new(View::Biomes, false);
+        for season in [Season::NorthernSummer, Season::NorthernWinter] {
+            let mut asked = State {
+                season,
+                settings,
+                shown: MapShape::Planet,
+                ..state(View::Biomes, false)
+            };
+            let job = Job::next(&mut asked, &planet, year).expect("the season changes nothing");
+            assert!(
+                job.settings.is_none() && job.part == Part::Ground,
+                "{season:?}"
+            );
+            let look = Look { season, ..year };
+            assert_eq!(job.look, look);
+            let built = run(&mut Worker::default(), job);
+            assert!(Arc::ptr_eq(&built.map, &planet), "another planet");
+            assert!(matches!(built.drawing, Drawing::Ground(_)), "{season:?}");
+            assert!(built.is_wanted(&asked, &planet));
+            assert!(Job::next(&mut asked, &planet, look).is_none());
+            asked.season = Season::Year;
+            assert!(
+                !built.is_wanted(&asked, &planet),
+                "{season:?} is out of date"
+            );
+        }
     }
 
     #[test]
@@ -509,7 +662,7 @@ mod tests {
             ..MapSettings::default()
         };
         asked.regenerate = true;
-        let job = Job::next(&mut asked, &map(), (View::Biomes, false)).unwrap();
+        let job = Job::next(&mut asked, &map(), Look::new(View::Biomes, false)).unwrap();
         let built = run(&mut Worker::default(), job);
         assert_eq!(built.map.settings().sunlight, 0.5);
         // Its equator is frozen, unlike that of any planet in full sunlight.
@@ -528,7 +681,7 @@ mod tests {
                 ..MapSettings::default()
             };
             asked.regenerate = true;
-            let job = Job::next(&mut asked, shown, (View::Biomes, false)).unwrap();
+            let job = Job::next(&mut asked, shown, Look::new(View::Biomes, false)).unwrap();
             run(&mut worker, job)
         };
         let calm = generated(&map(), MapShape::Planet, 0.);
@@ -545,7 +698,7 @@ mod tests {
         let flat = generated(&strong.map, MapShape::Flat, 1.);
         assert!(whole(&flat).winds.is_empty(), "arrows on a flat map");
         for in_relief in [false, true] {
-            let mesh = MapMesh::new(&flat.map, View::Biomes, in_relief);
+            let mesh = MapMesh::new(&flat.map, Look::new(View::Biomes, in_relief));
             assert!(mesh.winds.is_empty(), "arrows on a flat map");
         }
 
@@ -558,8 +711,8 @@ mod tests {
                 wind,
                 ..*shown.settings()
             };
-            assert!(Job::next(&mut asked, shown, (View::Biomes, false)).is_none());
-            let mesh = MapMesh::new(shown, View::Plates, false);
+            assert!(Job::next(&mut asked, shown, Look::new(View::Biomes, false)).is_none());
+            let mesh = MapMesh::new(shown, Look::new(View::Plates, false));
             assert_eq!(mesh.winds.is_empty(), wind == 1., "arrows of the settings");
         }
     }
@@ -567,7 +720,7 @@ mod tests {
     #[test]
     fn the_interface_asks_for_one_job_at_a_time() {
         let map = map();
-        let drawn = (View::Biomes, false);
+        let drawn = Look::default();
         // Nothing to do while the map on display is the one asked for.
         let mut asked = state(View::Biomes, false);
         assert!(Job::next(&mut asked, &map, drawn).is_none());
@@ -579,15 +732,15 @@ mod tests {
         let job = Job::next(&mut asked, &map, drawn).unwrap();
         assert!(!asked.regenerate, "the same generation would run twice");
         assert_eq!(job.settings, Some(asked.settings));
-        assert_eq!((job.view, job.in_relief), (View::Elevation, true));
+        assert_eq!(job.look, Look::new(View::Elevation, true));
         assert!(Arc::ptr_eq(&job.map, &map));
         // Once it is shown, nothing is left to do.
-        assert!(Job::next(&mut asked, &map, (View::Elevation, true)).is_none());
+        assert!(Job::next(&mut asked, &map, Look::new(View::Elevation, true)).is_none());
 
         // A generation in the view on display still builds everything.
         let mut asked = state(View::Biomes, false);
         asked.regenerate = true;
-        assert!(!Job::next(&mut asked, &map, drawn).unwrap().colors_only);
+        assert!(Job::next(&mut asked, &map, drawn).unwrap().part == Part::Whole);
     }
 
     #[test]
@@ -599,8 +752,7 @@ mod tests {
                 ground: vec![],
                 layers: vec![],
             }),
-            view,
-            in_relief,
+            look: Look::new(view, in_relief),
         };
         let asked = state(View::Biomes, false);
         assert!(built(View::Biomes, false).is_wanted(&asked, &map));
@@ -608,6 +760,11 @@ mod tests {
         assert!(!built(View::Biomes, true).is_wanted(&asked, &map));
         assert!(!built(View::Plates, false).is_wanted(&asked, &map));
         // What is on display then stays the one asked for: no other job follows.
-        assert!(Job::next(&mut state(View::Biomes, false), &map, (View::Biomes, false)).is_none());
+        assert!(Job::next(
+            &mut state(View::Biomes, false),
+            &map,
+            Look::new(View::Biomes, false)
+        )
+        .is_none());
     }
 }

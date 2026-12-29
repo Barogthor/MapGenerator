@@ -1,8 +1,9 @@
-//! Biome pass: spreads moisture from the fresh water, then gives every region a biome.
+//! Biome pass: spreads moisture from the fresh water, then gives every region a biome over the
+//! year, whose ice and snow follow the seasons.
 
 use std::collections::VecDeque;
 
-use crate::climate::FREEZING;
+use crate::climate::{Season, FREEZING};
 use crate::color::RGB;
 use crate::graph::{MapGraph, Region};
 use crate::map::{MapSettings, MapShape};
@@ -236,11 +237,11 @@ fn raw_moisture(graph: &MapGraph, cell_side: f32) -> Vec<f32> {
     moisture
 }
 
-/// Sets the `biome` of every region of a `MapGraph` whose elevation, water and moisture are
-/// assigned, from its `MapSettings`. On a planet, whose temperature is assigned too, the zone
-/// of the land comes from it instead of the elevation, the frozen land is never of rock but
-/// of snow on the mountains, however dry, and the cold water is ice. Ghost land, which is
-/// never drawn, is left as it is.
+/// Sets the `biome` over the year and the `mountain` of every region of a `MapGraph` whose
+/// elevation, water and moisture are assigned, from its `MapSettings`. On a planet, whose
+/// temperature is assigned too, the zone of the land comes from it instead of the elevation,
+/// the frozen land is never of rock but of snow on the mountains, however dry, and the cold
+/// water is ice. Ghost land, which is never drawn, is left as it is.
 pub fn assign_biomes(graph: &mut MapGraph, settings: &MapSettings) {
     let on_planet = settings.shape == MapShape::Planet;
     let land = graph.regions.iter().filter(|region| region.is_land());
@@ -253,38 +254,74 @@ pub fn assign_biomes(graph: &mut MapGraph, settings: &MapSettings) {
     };
     for (region, mountain) in graph.regions.iter_mut().zip(mountains) {
         let frozen = on_planet && region.temperature < FREEZING;
-        if region.water && frozen {
-            region.biome = Biome::Ice;
-        } else if region.ocean {
-            region.biome = Biome::Ocean;
-        } else if region.water {
-            region.biome = Biome::Lake;
+        if region.water {
+            region.biome = water_biome(region, frozen);
         } else if region.in_map {
+            region.mountain = mountain;
             // Zone of the land by elevation rank, equal elevations staying together.
             let lower = elevations.partition_point(|&e| e < region.elevation);
             let rank = lower as f32 / elevations.len() as f32;
             let height = ELEVATION_ZONES.iter().filter(|&&z| rank >= z).count();
-            // Sixth of the moisture range: the ranks have already spread the land over it.
-            let mut wetness = ((6. * region.moisture) as usize).min(5);
-            if frozen {
-                // The mountains keep their snow. Elsewhere, tundra on the driest ones: their
-                // rock would look like that of the volcanoes.
-                wetness = wetness.max(if mountain { 3 } else { 2 });
-            }
             let zone = if on_planet {
                 let zones = TEMPERATURE_ZONES.iter();
                 zones.filter(|&&z| region.temperature < z).count()
             } else {
                 height
             };
-            region.biome = if region.coast && height == 0 && !frozen {
+            region.biome = if frozen && is_snowy(region) {
+                Biome::Snow
+            } else if frozen {
+                Biome::Tundra
+            } else if region.coast && height == 0 {
                 Biome::Beach
             } else {
-                LAND_BIOMES[zone][wetness]
+                LAND_BIOMES[zone][wetness(region)]
             };
         }
     }
     cover_volcanoes(graph);
+}
+
+/// Returns the `Biome` of a `Region` of water: ice when it is `frozen: bool`.
+fn water_biome(region: &Region, frozen: bool) -> Biome {
+    match (frozen, region.ocean) {
+        (true, _) => Biome::Ice,
+        (false, true) => Biome::Ocean,
+        (false, false) => Biome::Lake,
+    }
+}
+
+/// Sixth of the moisture range a `Region` is in, as a `usize` from 0 to 5: the ranks have
+/// already spread the land over it.
+fn wetness(region: &Region) -> usize {
+    ((6. * region.moisture) as usize).min(5)
+}
+
+/// Tells whether a `Region` of the land of a planet is under the snow when it freezes, as a
+/// `bool`: the mountains, however dry, and the wettest half of the rest. The others are of
+/// tundra: their rock would look like that of the volcanoes.
+fn is_snowy(region: &Region) -> bool {
+    region.mountain || wetness(region) >= 3
+}
+
+impl Region {
+    /// Returns the `Biome` at a `Season`: that of the year, but for what freezes or thaws in
+    /// between. The water turns to ice and back, the snow covers the land it would cover over a
+    /// frozen year and leaves tundra. The vegetation, the rock and the lava stay.
+    pub fn biome_at(&self, season: Season) -> Biome {
+        let frozen = self.temperature_at(season) < FREEZING;
+        // Always the case over the year, and on a flat map.
+        if frozen == (self.temperature < FREEZING) {
+            return self.biome;
+        }
+        match self.biome {
+            Biome::Scorched | Biome::Lava => self.biome,
+            _ if self.water => water_biome(self, frozen),
+            _ if frozen && is_snowy(self) => Biome::Snow,
+            Biome::Snow => Biome::Tundra,
+            biome => biome,
+        }
+    }
 }
 
 /// Tells which regions lie on a mountain: where the land within `MOUNTAIN_REACH` spans more
@@ -353,8 +390,9 @@ mod tests {
     use super::Biome::*;
     use super::*;
     use crate::climate::tests::{height, latitude, under, PLANETS};
+    use crate::currents::assign_currents;
     use crate::graph::Corner;
-    use crate::map::{new_map, MapSettings, ReshapingFn};
+    use crate::map::{new_map, region_color, MapSettings, ReshapingFn};
     use crate::Boundary;
     use nalgebra_glm::{vec3, Vec2};
 
@@ -421,6 +459,7 @@ mod tests {
         let mut graph = MapGraph {
             plates: vec![],
             volcanoes: vec![],
+            currents: vec![],
             regions: vec![
                 region(true, false, false),
                 region(true, true, true),
@@ -726,6 +765,7 @@ mod tests {
         let mut graph = MapGraph {
             plates: vec![],
             volcanoes: vec![],
+            currents: vec![],
             regions,
             corners: vec![],
         };
@@ -1419,16 +1459,20 @@ mod tests {
         // Lying on its side, the planet whose poles are frozen by default thaws them.
         for (settings, graph) in planets_under(0.5, 90.) {
             let seed = settings.seed;
-            let polar = |graph: &MapGraph| {
+            let polar = |graph: &MapGraph, from: f32| {
                 let polar = graph.regions.iter();
-                let polar = polar.filter(|r| r.ocean && latitude(r) > 75.);
+                let polar = polar.filter(|r| r.ocean && latitude(r) > from);
                 let biomes: Vec<_> = polar.map(|r| r.biome).collect();
                 assert!(!biomes.is_empty(), "seed {seed}: no polar ocean");
                 biomes
             };
-            assert!(polar(&graph).iter().all(|&b| b == Ocean), "seed {seed}");
+            assert!(
+                polar(&graph, 75.).iter().all(|&b| b == Ocean),
+                "seed {seed}"
+            );
             let default = &PLANETS[seed as usize - 1].1;
-            assert!(polar(default).iter().all(|&b| b == Ice), "seed {seed}");
+            // The currents may thaw a little of the ice down from 80°.
+            assert!(polar(default, 80.).iter().all(|&b| b == Ice), "seed {seed}");
         }
         // Then a colder one: a belt all around the equator, open towards both poles.
         for (settings, graph) in planets_under(0.2, 90.) {
@@ -1551,37 +1595,74 @@ mod tests {
         assert!(thawed > 10_000 && warmed > 10_000, "{thawed}, {warmed}");
     }
 
+    /// Latitudes of the ocean of a planet, the frozen one then the open one.
+    fn ocean_latitudes(graph: &MapGraph) -> [Vec<f32>; 2] {
+        let ocean = graph.regions.iter().filter(|r| r.ocean);
+        let (ice, open): (Vec<_>, Vec<_>) = ocean.partition(|r| r.biome == Ice);
+        [ice, open].map(|cells| cells.into_iter().map(latitude).collect())
+    }
+
     #[test]
     fn the_sunlight_moves_the_ice() {
-        /// Latitudes of the ocean of a planet, the frozen one then the open one.
-        fn ocean(graph: &MapGraph) -> [Vec<f32>; 2] {
-            let ocean = graph.regions.iter().filter(|r| r.ocean);
-            let (ice, open): (Vec<_>, Vec<_>) = ocean.partition(|r| r.biome == Ice);
-            [ice, open].map(|cells| cells.into_iter().map(latitude).collect())
-        }
         for (sunlight, all_frozen) in [(0.5, true), (1.5, false)] {
             for (settings, graph) in planets_in_the_sun(sunlight, 23.) {
-                let [ice, open] = ocean(&graph).map(|cells| cells.len());
+                let [ice, open] = ocean_latitudes(&graph).map(|cells| cells.len());
                 let case = format!("seed {}, {sunlight}: {ice}, {open}", settings.seed);
                 assert!(ice + open > 1000, "{case}");
                 assert_eq!(if all_frozen { open } else { ice }, 0, "{case}");
             }
         }
-        // In between, the ice comes down from the poles to about the same latitude everywhere.
-        for (sunlight, edge) in [(0.8, 48. ..=54.), (1., 62. ..=68.)] {
+        // In between, the ice comes down from the poles, to a latitude the currents move: the
+        // first ice, then the last open water.
+        for (sunlight, ice_edge, open_edge) in
+            [(0.8, 42. ..=50., 54. ..=59.), (1., 61. ..=67., 70. ..=78.)]
+        {
             let (mut lowest_ice, mut highest_open) = (90_f32, 0_f32);
             for (settings, graph) in planets_in_the_sun(sunlight, 23.) {
-                let [ice, open] = ocean(&graph);
+                let [ice, open] = ocean_latitudes(&graph);
                 let ice = ice.into_iter().fold(90., f32::min);
                 let open = open.into_iter().fold(0., f32::max);
                 let case = format!("seed {}, {sunlight}: {ice}, {open}", settings.seed);
-                assert!(edge.contains(&ice) && edge.contains(&open), "{case}");
+                assert!(ice_edge.contains(&ice), "{case}");
+                assert!(open_edge.contains(&open), "{case}");
                 lowest_ice = lowest_ice.min(ice);
                 highest_open = highest_open.max(open);
             }
             println!(
                 "AC-23: at {sunlight}, ice from {lowest_ice:.1}°, water to {highest_open:.1}°"
             );
+        }
+    }
+
+    #[test]
+    fn the_ice_no_longer_follows_a_parallel() {
+        // Without any local wind, then with those of the app.
+        for local_wind_count in [0, 6] {
+            let (mut gaps, mut least) = (vec![], 1_f32);
+            for (settings, graph) in PLANETS.iter() {
+                let case = format!("seed {}, {local_wind_count} local winds", settings.seed);
+                let settings = MapSettings {
+                    local_wind_count,
+                    ..*settings
+                };
+                let mut graph = graph.clone();
+                assign_currents(&mut graph, &settings);
+                let graph = under(&graph, settings);
+                let [ice, open] = ocean_latitudes(&graph);
+                let lowest_ice = ice.iter().copied().fold(90., f32::min);
+                let highest_open = open.iter().copied().fold(0., f32::max);
+                gaps.push(highest_open - lowest_ice);
+                let polar = |latitudes: &[f32]| latitudes.iter().filter(|&&l| l > 80.).count();
+                let (frozen, thawed) = (polar(&ice), polar(&open));
+                let share = frozen as f32 / (frozen + thawed) as f32;
+                assert!(share >= 0.9, "{case}: {frozen} frozen, {thawed} open");
+                least = least.min(share);
+                assert!(lowest_ice > 40., "{case}: ice at {lowest_ice}°");
+            }
+            let mean = gaps.iter().sum::<f32>() / gaps.len() as f32;
+            println!("AC-9: {local_wind_count} local winds: {mean:.1}° on average, {gaps:.1?}");
+            println!("AC-9: at least {least:.3} of the polar ocean is frozen");
+            assert!(mean >= 5., "{local_wind_count} local winds: {mean}°");
         }
     }
 
@@ -1754,7 +1835,15 @@ mod tests {
         let climate = |graph: &MapGraph| {
             let regions = graph.regions.iter();
             let regions = regions.map(|r| (r.temperature, r.moisture, r.biome));
-            (regions.collect::<Vec<_>>(), moistures(graph))
+            // The currents count for something in these temperatures.
+            let moved = |r: &&Region| r.latitude_shift.abs() > 0.05;
+            let moved = graph.regions.iter().filter(moved).count();
+            assert!(
+                moved > 100,
+                "{moved} regions warmed or cooled by the currents"
+            );
+            let currents = graph.currents.clone();
+            (regions.collect::<Vec<_>>(), moistures(graph), currents)
         };
         let mut seen = vec![];
         for seed in [1, 2, 3, 12345] {
@@ -1762,6 +1851,7 @@ mod tests {
             let settings = MapSettings {
                 river_count: 0,
                 seed,
+                local_wind_count: 6,
                 ..windy_planet(1, 1.)
             };
             let [first, again] = std::thread::scope(|scope| {
@@ -1830,6 +1920,310 @@ mod tests {
             assert!(fresh.is_sorted(), "seed {seed}: ranked by their ids");
             assert!(fresh[0] < fresh[fresh.len() - 1], "seed {seed}");
             assert_spread_evenly(&graph, &format!("seed {seed}"));
+        }
+    }
+
+    /// Both solstices, with the sign of the latitudes whose winter it is.
+    const SOLSTICES: [(Season, f32); 2] =
+        [(Season::NorthernSummer, -1.), (Season::NorthernWinter, 1.)];
+
+    /// Tells whether a region is in the hemisphere of a sign.
+    fn in_hemisphere(region: &Region, sign: f32) -> bool {
+        region.site.z * sign > 0.
+    }
+
+    /// The planets of the app with some local winds, whose currents move the ice.
+    fn planets_with_local_winds(local_wind_count: usize) -> Vec<MapGraph> {
+        let planets = PLANETS.iter().map(|(settings, graph)| {
+            let settings = MapSettings {
+                local_wind_count,
+                ..*settings
+            };
+            let mut graph = graph.clone();
+            assign_currents(&mut graph, &settings);
+            under(&graph, settings)
+        });
+        planets.collect()
+    }
+
+    #[test]
+    fn the_sea_ice_follows_the_seasons() {
+        // Ice where the water is frozen at that time, and nowhere else.
+        let (mut frozen_lakes, mut thawed_lakes, mut open, mut closed) = (0, 0, 0, 0);
+        for (temperature, tilt) in [(0.5, 23.), (0.5, 60.), (0.2, 90.), (0.3, 23.)] {
+            for (settings, graph) in planets_under(temperature, tilt) {
+                let case = format!("seed {}, {temperature}, {tilt}°", settings.seed);
+                for region in graph.regions.iter().filter(|r| r.water) {
+                    assert_eq!(region.biome_at(Season::Year), region.biome, "{case}");
+                    for (season, _) in SOLSTICES {
+                        let frozen = region.temperature_at(season) < FREEZING;
+                        let liquid = if region.ocean { Ocean } else { Lake };
+                        let expected = if frozen { Ice } else { liquid };
+                        let biome = region.biome_at(season);
+                        assert_eq!(biome, expected, "{case}, {season:?}: {region:?}");
+                        let thawed = region.biome == Ice && !frozen;
+                        let froze = region.biome != Ice && frozen;
+                        if region.ocean {
+                            open += usize::from(thawed);
+                            closed += usize::from(froze);
+                        } else {
+                            thawed_lakes += usize::from(thawed);
+                            frozen_lakes += usize::from(froze);
+                        }
+                    }
+                }
+            }
+        }
+        println!("AC-8: ocean, {closed} cells freeze and {open} thaw");
+        println!("AC-8: lakes, {frozen_lakes} cells freeze and {thawed_lakes} thaw");
+        assert!(closed > 1000 && open > 1000, "{closed}, {open}");
+        assert!(
+            frozen_lakes > 20 && thawed_lakes > 20,
+            "{frozen_lakes}, {thawed_lakes}"
+        );
+
+        // The first ice from the equator, in each hemisphere of each planet, with the currents
+        // that the local winds push or not. No ice counts as an edge at the pole.
+        for local_wind_count in [0, 6] {
+            let (mut winters, mut years, mut summers) = (vec![], vec![], vec![]);
+            // Cells of the ocean beyond 80°, and those still frozen in summer.
+            let (mut polar, mut kept, mut bare) = (0, 0, 0);
+            for graph in planets_with_local_winds(local_wind_count) {
+                for (i, (winter, sign)) in SOLSTICES.into_iter().enumerate() {
+                    let (summer, _) = SOLSTICES[1 - i];
+                    let ocean = graph.regions.iter().filter(|r| r.ocean);
+                    let ocean: Vec<_> = ocean.filter(|r| in_hemisphere(r, sign)).collect();
+                    let ice = |season, from: f32| {
+                        let ice = ocean.iter().filter(|r| r.biome_at(season) == Ice);
+                        let latitudes = ice.map(|r| latitude(r)).filter(|&l| l > from);
+                        latitudes.collect::<Vec<_>>()
+                    };
+                    let [cold, mean, warm] = [winter, Season::Year, summer]
+                        .map(|season| ice(season, 0.).into_iter().fold(90., f32::min));
+                    assert!(cold <= mean && mean <= warm, "{cold}, {mean}, {warm}");
+                    // Where the ocean has ice over the year, the winter brings more of it.
+                    let [more, usual] = [winter, Season::Year].map(|season| ice(season, 0.).len());
+                    assert!(more > usual || usual == 0, "{more} cells of ice, {usual}");
+                    winters.push(cold);
+                    years.push(mean);
+                    summers.push(warm);
+                    let cells = ocean.iter().filter(|r| latitude(r) > 80.).count();
+                    assert_eq!(ice(winter, 80.).len(), cells, "a pole thaws in winter");
+                    polar += cells;
+                    kept += ice(summer, 80.).len();
+                    bare += usize::from(cells > 0 && ice(summer, 0.).is_empty());
+                }
+            }
+            let mean = |edges: &[f32]| edges.iter().sum::<f32>() / edges.len() as f32;
+            let [winter, year, summer] = [winters, years, summers].map(|edges| mean(&edges));
+            let share = kept as f32 / polar as f32;
+            println!("AC-8: {local_wind_count} local winds, mean first ice in winter {winter:.1}");
+            println!("AC-8: over the year {year:.1}, in summer {summer:.1}");
+            println!("AC-8: {share:.3} of the polar ocean frozen in summer, {bare} poles bare");
+            assert!(
+                winter < year - 4. && summer > year + 4.,
+                "{winter}, {year}, {summer}"
+            );
+            assert!(share > 0.9 && bare == 0, "{share}, {bare} poles bare");
+        }
+    }
+
+    #[test]
+    fn the_winter_covers_the_land_with_snow() {
+        let (mut wet, mut dry_mountains, mut dry_plains, mut thawed) = (0, 0, 0, 0);
+        let mut rocks = 0;
+        for (temperature, tilt) in [(0.5, 23.), (0.5, 60.), (0.3, 23.)] {
+            for (settings, graph) in planets_under(temperature, tilt) {
+                let case = format!("seed {}, {temperature}, {tilt}°", settings.seed);
+                let volcanic = volcanic_cells(&graph);
+                // The same land, all frozen over the year: where its snow would lie.
+                let mut iced = graph.clone();
+                for region in &mut iced.regions {
+                    region.temperature = 0.;
+                }
+                assign_biomes(&mut iced, &settings);
+                for (id, region) in graph.regions.iter().enumerate() {
+                    if region.water {
+                        continue;
+                    }
+                    for (season, _) in SOLSTICES {
+                        let biome = region.biome_at(season);
+                        let freezes = region.temperature_at(season) < FREEZING;
+                        let changes = freezes != (region.temperature < FREEZING);
+                        let case = format!("{case}, {season:?}: {region:?}");
+                        if volcanic[id] {
+                            assert!([Scorched, Lava].contains(&region.biome), "{case}");
+                            assert_eq!(biome, region.biome, "{case}");
+                            rocks += usize::from(changes);
+                        } else if !changes {
+                            assert_eq!(biome, region.biome, "{case}");
+                        } else if !freezes {
+                            assert_eq!(biome, Tundra, "{case}");
+                            thawed += usize::from(region.biome == Snow);
+                        } else if design_column(region) < 3 {
+                            assert_eq!(biome, Snow, "{case}");
+                            wet += 1;
+                        } else {
+                            // The rule of the year, then that of its mountains worked out apart.
+                            let snowy = iced.regions[id].biome == Snow;
+                            let expected = if snowy { Snow } else { region.biome };
+                            assert_eq!(biome, expected, "{case}");
+                            if relief_within(&graph, id, 1.2) > 0.2 {
+                                assert_eq!(biome, Snow, "{case}");
+                                dry_mountains += 1;
+                            } else if relief_within(&graph, id, 4.) < 0.2 {
+                                assert_eq!(biome, region.biome, "{case}");
+                                dry_plains += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("AC-9: {wet} wet cells, {dry_mountains} dry ones of mountain under the snow");
+        println!("AC-9: {dry_plains} of dry plains without any, {thawed} thawed, {rocks} of rock");
+        for count in [wet, dry_mountains, dry_plains, thawed] {
+            assert!(count > 100, "{count} cells of a kind");
+        }
+        assert!(rocks > 20, "{rocks} cells of rock");
+    }
+
+    #[test]
+    fn a_season_changes_a_biome_across_the_freezing_point_only() {
+        const COLD: f32 = FREEZING - 0.01;
+        let green = |mountain, moisture| Region {
+            mountain,
+            ..land(0.6, moisture, false)
+        };
+        let [ocean, lake] = [true, false].map(|ocean| region(true, true, ocean));
+        let [plain, wet, mountain] = [green(false, 0.4999), green(false, 0.5), green(true, 0.)];
+        let volcano = green(true, 1.);
+        // Its biome over a year without frost, then at a season with some.
+        for (region, warm, cold) in [
+            (&ocean, Ocean, Ice),
+            (&lake, Lake, Ice),
+            (&plain, Grassland, Grassland),
+            (&plain, Beach, Beach),
+            (&wet, Beach, Snow),
+            (&wet, TropicalRainForest, Snow),
+            (&mountain, SubtropicalDesert, Snow),
+            (&volcano, Scorched, Scorched),
+            (&volcano, Lava, Lava),
+        ] {
+            let region = Region {
+                temperature: FREEZING,
+                seasonal_gap: 0.01,
+                biome: warm,
+                ..region.clone()
+            };
+            let actual = Season::ALL.map(|season| region.biome_at(season));
+            assert_eq!(actual, [warm, warm, cold], "{region:?}");
+            // In the south, at the other solstice.
+            let south = Region {
+                seasonal_gap: -0.01,
+                ..region
+            };
+            let actual = Season::ALL.map(|season| south.biome_at(season));
+            assert_eq!(actual, [warm, cold, warm], "{south:?}");
+        }
+        // Its biome over a frozen year, then at a season without frost.
+        for (region, cold, warm) in [
+            (&ocean, Ice, Ocean),
+            (&lake, Ice, Lake),
+            (&wet, Snow, Tundra),
+            (&mountain, Snow, Tundra),
+            (&plain, Tundra, Tundra),
+            (&volcano, Scorched, Scorched),
+            (&volcano, Lava, Lava),
+        ] {
+            let region = Region {
+                temperature: COLD,
+                seasonal_gap: 0.02,
+                biome: cold,
+                ..region.clone()
+            };
+            let actual = Season::ALL.map(|season| region.biome_at(season));
+            assert_eq!(actual, [cold, warm, cold], "{region:?}");
+        }
+        // Water right on the freezing point is open, at a season as over the year.
+        let exact = Region {
+            temperature: FREEZING,
+            biome: Ocean,
+            ..ocean
+        };
+        assert_eq!(Season::ALL.map(|s| exact.biome_at(s)), [Ocean; 3]);
+    }
+
+    #[test]
+    fn a_strong_tilt_brings_snowy_winters() {
+        // Without any local wind, then with those of the app, whose currents move the cold.
+        for local_wind_count in [0, 6] {
+            // Land under the snow, then all of it, of the hemispheres in winter and in summer.
+            let (mut winter, mut year, mut summer) = ([0; 2], [0; 2], [0; 2]);
+            for (settings, graph) in PLANETS.iter() {
+                let settings = MapSettings {
+                    temperature: 0.5,
+                    tilt: 60.,
+                    local_wind_count,
+                    ..*settings
+                };
+                let mut graph = graph.clone();
+                assign_currents(&mut graph, &settings);
+                let graph = under(&graph, settings);
+                for region in land_regions(&graph) {
+                    for (season, sign) in SOLSTICES {
+                        let of_season = match in_hemisphere(region, sign) {
+                            true => &mut winter,
+                            false => &mut summer,
+                        };
+                        of_season[0] += usize::from(region.biome_at(season) == Snow);
+                        of_season[1] += 1;
+                    }
+                    year[0] += usize::from(region.biome == Snow);
+                    year[1] += 1;
+                }
+            }
+            let [winter, year, summer] =
+                [winter, year, summer].map(|[snowy, all]| snowy as f32 / all as f32);
+            println!(
+                "AC-10, {local_wind_count} local winds: snow on {winter:.4} in winter, \
+                 {year:.4} over the year, {summer:.4} in summer"
+            );
+            assert!(winter >= 0.1, "{winter} of the land in winter");
+            assert!(summer <= 0.01, "{summer} of the land in summer");
+        }
+    }
+
+    #[test]
+    fn a_season_leaves_the_vegetation_alone() {
+        let (mut mild, mut icy) = (0, 0);
+        for (temperature, tilt) in [(0.5, 23.), (0.5, 60.), (0.3, 90.)] {
+            for (settings, graph) in planets_under(temperature, tilt) {
+                let case = format!("seed {}, {temperature}, {tilt}°", settings.seed);
+                for region in &graph.regions {
+                    let frozen = region.temperature < FREEZING;
+                    for season in Season::ALL {
+                        if frozen != (region.temperature_at(season) < FREEZING) {
+                            continue;
+                        }
+                        let case = format!("{case}, {season:?}: {region:?}");
+                        assert_eq!(region.biome_at(season), region.biome, "{case}");
+                        let color = region_color(region, season, settings.sea_level);
+                        assert_eq!(<[f32; 3]>::from(color), region.color, "{case}");
+                        mild += usize::from(!frozen && region.is_land());
+                        icy += usize::from(frozen);
+                    }
+                }
+            }
+        }
+        println!("AC-11: {mild} lands never frozen, {icy} cells always frozen");
+        assert!(mild > 10_000 && icy > 10_000, "{mild}, {icy}");
+
+        // Always at 0 degrees of its own, a flat map has neither frost nor season.
+        for region in &graph(seeded(1)).regions {
+            for season in Season::ALL {
+                assert_eq!(region.biome_at(season), region.biome, "{region:?}");
+            }
         }
     }
 }

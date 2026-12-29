@@ -101,9 +101,22 @@ const WESTERLIES: Range<f32> = 0.5..0.866_025_4;
 /// rain by about 0.2 %.
 const PASSES: usize = 15;
 
-/// The same with local winds: the air they make circle over the ice, where it neither gains
-/// nor loses anything, takes long to mix with that around.
-const LOCAL_PASSES: usize = 150;
+/// Change of the air in a pass under which it has settled, with local winds. Some of it hardly
+/// ever leaves the ice it circles over: still far from its limit, it already barely changes,
+/// by less than 1e-10 a pass on some planets.
+const SETTLED: f64 = 1e-12;
+
+/// Most steps towards the settled air, each about as long as two passes: 30 are enough on most
+/// planets of size 64, 130 on the slowest, and 180 at size 512.
+const MAX_STEPS: usize = 500;
+
+/// Share of the lengths of two vectors under which their product counts as null, where the
+/// method of the settled air divides by it, and starts again: about a planet in a hundred
+/// goes under it at size 64.
+const BREAKDOWN: f64 = 1e-14;
+
+/// Change of the air in a pass over which the method of the settled air has failed.
+const UNSETTLED: f64 = 1e-9;
 
 /// Distance from its center at which a local wind has died out, in degrees around the planet.
 const LOCAL_REACH: f32 = 40.;
@@ -181,23 +194,20 @@ impl PlanetWinds {
             None => band,
         }
     }
+}
 
-    /// Passes of the air around the planet before its rain settles.
-    fn passes(&self) -> usize {
-        match self.local.is_empty() {
-            true => PASSES,
-            false => LOCAL_PASSES,
-        }
-    }
+/// The east in a direction `up: Vec3` from the center of a planet, as a unit `Vec3`. The very
+/// poles have none: any direction leads away from them.
+pub(crate) fn east(up: Vec3) -> Vec3 {
+    let east = vec3(-up.y, up.x, 0.).try_normalize(0.);
+    east.unwrap_or_else(Vec3::y)
 }
 
 /// Wind of the bands of latitude in a direction `up: Vec3` from the center of the planet,
 /// as a unit vector tangent to the sphere: as much along the parallel as along the meridian,
 /// to the east and the pole between 30° and 60°, to the west and the equator elsewhere.
 fn band_wind(up: Vec3) -> Vec3 {
-    // The very poles have no east: any direction leads away from them.
-    let east = vec3(-up.y, up.x, 0.).try_normalize(0.);
-    let east = east.unwrap_or_else(Vec3::y);
+    let east = east(up);
     // On the equator, neither pole is closer.
     let hemisphere = if up.z == 0. { 0. } else { up.z.signum() };
     let wind = (east + hemisphere * up.cross(&east)).normalize();
@@ -224,43 +234,151 @@ struct Crossing {
 /// water and temperature are assigned, at the rates of `rainfall`: null on the water. The
 /// frozen water leaves the air as it is.
 pub(crate) fn planet_rainfall(graph: &MapGraph, sea_level: f32, winds: &PlanetWinds) -> Vec<f32> {
-    rain_after(graph, sea_level, winds, winds.passes())
+    let around = crossings(graph, sea_level, winds);
+    let air = first_air(graph);
+    let air = if winds.local.is_empty() {
+        air_after(&around, air, PASSES)
+    } else {
+        settled_air(&around, &air)
+    };
+    rain_from(graph, &around, &air)
 }
 
-/// Rain of a planet once the air went around it for a number of `passes: usize`. The wind
-/// has neither a start nor an end there: each pass begins with the air of the previous one.
-fn rain_after(graph: &MapGraph, sea_level: f32, winds: &PlanetWinds, passes: usize) -> Vec<f32> {
-    let regions = &graph.regions;
+/// Air of a planet before its first pass, close to where the passes lead: it circles over the
+/// water where the winds part, at 30°, and takes long to fill up. Without open water, no
+/// moisture at all.
+fn first_air(graph: &MapGraph) -> Vec<f32> {
     let open_water = |r: &Region| r.water && r.temperature >= FREEZING;
-    let (crossings, links) = crossings(graph, sea_level, winds);
-    // Close to where the passes lead: the air circles over the water where the winds part, at
-    // 30°, and takes long to fill up. Without open water, no moisture at all.
-    let start = |r: &Region| if open_water(r) { 1. } else { 0. };
-    let mut air: Vec<f32> = regions.iter().map(start).collect();
-    let air_in = |air: &[f32], crossing: &Crossing| -> f32 {
-        let upwind = links[crossing.upwind.clone()].iter();
-        upwind.map(|&(n, weight)| weight * air[n]).sum()
-    };
+    let regions = graph.regions.iter();
+    regions
+        .map(|r| if open_water(r) { 1. } else { 0. })
+        .collect()
+}
+
+/// Air coming over a region from its upwind neighbors.
+fn air_in(links: &[(usize, f32)], air: &[f32], crossing: &Crossing) -> f32 {
+    let upwind = links[crossing.upwind.clone()].iter();
+    upwind.map(|&(n, weight)| weight * air[n]).sum()
+}
+
+/// Air of a planet once it went around for a number of `passes: usize`. The wind has neither
+/// a start nor an end there: each pass begins with the air of the previous one.
+fn air_after((crossings, links): &Crossings, mut air: Vec<f32>, passes: usize) -> Vec<f32> {
     for _ in 0..passes {
-        for crossing in &crossings {
-            air[crossing.region] = crossing.gained + crossing.kept * air_in(&air, crossing);
+        for crossing in crossings {
+            air[crossing.region] = crossing.gained + crossing.kept * air_in(links, &air, crossing);
         }
     }
+    air
+}
+
+/// Air of a planet that one more pass leaves as it is, from the `air: &[f32]` of the first
+/// one: where endless passes would lead, more than 20,000 of them over some ice. A pass being
+/// linear, this air is the solution of a linear system, found by the method of the stabilized
+/// biconjugate gradients (BiCGSTAB), which starts again from the air it reached whenever it
+/// breaks down, or nearly. The ice that no other air reaches keeps its own. Should a pass
+/// still change the air it found, the air is that of the usual passes.
+fn settled_air(around: &Crossings, first: &[f32]) -> Vec<f32> {
+    let (crossings, links) = around;
+    // The shares of the upwind neighbors add up to 1 again in double precision: over the ice,
+    // the error of the single one would count as a leak.
+    let mut links: Vec<_> = links.iter().map(|&(n, w)| (n, f64::from(w))).collect();
+    for crossing in crossings {
+        let upwind = &mut links[crossing.upwind.clone()];
+        let sum: f64 = upwind.iter().map(|(_, weight)| weight).sum();
+        for (_, weight) in upwind {
+            *weight /= sum;
+        }
+    }
+    // What a pass adds to some air, the water giving its moisture or not: left in `change`.
+    let pass = |air: &[f64], evaporation: f64, change: &mut [f64]| {
+        change.clone_from_slice(air);
+        for crossing in crossings {
+            let upwind = links[crossing.upwind.clone()].iter();
+            let air_in: f64 = upwind.map(|&(n, weight)| weight * change[n]).sum();
+            change[crossing.region] =
+                evaporation * f64::from(crossing.gained) + f64::from(crossing.kept) * air_in;
+        }
+        for (change, air) in change.iter_mut().zip(air) {
+            *change -= air;
+        }
+    };
+    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+
+    // Whether the method cannot divide by the product of two vectors.
+    let null = |product: f64, a: &[f64], b: &[f64]| {
+        !product.is_normal() || product.abs() < BREAKDOWN * (dot(a, a) * dot(b, b)).sqrt()
+    };
+
+    let mut air: Vec<_> = first.iter().map(|&air| f64::from(air)).collect();
+    // What a pass would still change; the other names are those of the method.
+    let mut left = vec![0.; air.len()];
+    pass(&air, 1., &mut left);
+    let (mut along, mut across) = (vec![0.; air.len()], vec![0.; air.len()]);
+    let mut shadow = left.clone();
+    let mut direction = left.clone();
+    let mut rho = dot(&shadow, &left);
+    for _ in 0..MAX_STEPS {
+        if left.iter().all(|left| left.abs() < SETTLED) {
+            break;
+        }
+        pass(&direction, 0., &mut along);
+        let pivot = dot(&shadow, &along);
+        if null(rho, &shadow, &left) || null(pivot, &shadow, &along) {
+            // The method broke down: it starts again from the air it reached.
+            shadow.clone_from(&left);
+            direction.clone_from(&left);
+            rho = dot(&left, &left);
+            if !rho.is_normal() {
+                break;
+            }
+            continue;
+        }
+        let alpha = -rho / pivot;
+        for (left, along) in left.iter_mut().zip(&along) {
+            *left += alpha * along;
+        }
+        pass(&left, 0., &mut across);
+        let omega = -dot(&across, &left) / dot(&across, &across).max(f64::MIN_POSITIVE);
+        for (i, air) in air.iter_mut().enumerate() {
+            *air += alpha * direction[i] + omega * left[i];
+            left[i] += omega * across[i];
+        }
+        let next = dot(&shadow, &left);
+        let beta = next / rho * alpha / omega;
+        rho = next;
+        for (i, direction) in direction.iter_mut().enumerate() {
+            *direction = left[i] + beta * (*direction + omega * along[i]);
+        }
+    }
+    // What a pass really changes, which the method only follows: a number that is not one
+    // counts as a change.
+    pass(&air, 1., &mut left);
+    if !left.iter().all(|left| left.abs() < UNSETTLED) {
+        return air_after(around, first.to_vec(), PASSES);
+    }
+    // Over the ice that the air hardly leaves, it may end up slightly out of its bounds.
+    air.iter().map(|&air| air.clamp(0., 1.) as f32).collect()
+}
+
+/// Rain that the `air: &[f32]` of a planet leaves on its land.
+fn rain_from(graph: &MapGraph, (crossings, links): &Crossings, air: &[f32]) -> Vec<f32> {
+    let regions = &graph.regions;
     let mut rain = vec![0.; regions.len()];
     for crossing in crossings.iter().filter(|c| regions[c.region].is_land()) {
-        rain[crossing.region] = air_in(&air, crossing) * (1. - crossing.kept) / crossing.distance;
+        rain[crossing.region] =
+            air_in(links, air, crossing) * (1. - crossing.kept) / crossing.distance;
     }
     rain
 }
 
+/// Crossings of all the regions of a planet in the order of a pass, with the links to their
+/// upwind neighbors: their ids and their weights, whose sum is 1.
+type Crossings = (Vec<Crossing>, Vec<(usize, f32)>);
+
 /// Crossings of all the regions of a planet, upwind first as far as the loops of the air and
-/// the local winds allow, with the links to their upwind neighbors: their ids and
-/// their weights, whose sum is 1.
-fn crossings(
-    graph: &MapGraph,
-    sea_level: f32,
-    winds: &PlanetWinds,
-) -> (Vec<Crossing>, Vec<(usize, f32)>) {
+/// the local winds allow.
+fn crossings(graph: &MapGraph, sea_level: f32, winds: &PlanetWinds) -> Crossings {
     let regions = &graph.regions;
     let height = |r: usize| regions[r].elevation.max(sea_level);
     // On the map of Mercator, where the wind of a whole band blows along one diagonal: only
@@ -936,8 +1054,13 @@ mod tests {
                     for (count, mut other) in [(6, windy), (7, more)] {
                         let case = format!("seed {seed}, {count} winds");
                         assert_ne!(moistures(&other), moistures(bands), "{case}");
-                        // The moisture, the biomes and their colors: nothing else.
+                        assert_ne!(other.currents, bands.currents, "{case}");
+                        // The currents and their warmth, the moisture, the biomes and their
+                        // colors: nothing else.
+                        other.currents = bands.currents.clone();
                         for (region, band) in other.regions.iter_mut().zip(&bands.regions) {
+                            region.latitude_shift = band.latitude_shift;
+                            region.temperature = band.temperature;
                             region.moisture = band.moisture;
                             region.biome = band.biome;
                             region.color = band.color;
@@ -945,7 +1068,7 @@ mod tests {
                         for (corner, band) in other.corners.iter_mut().zip(&bands.corners) {
                             corner.moisture = band.moisture;
                         }
-                        assert!(other == *bands, "{case}: more than the moisture");
+                        assert!(other == *bands, "{case}: more than the climate");
                     }
                     // Without any wind, no local one either.
                     let calm = MapSettings {
@@ -1001,20 +1124,223 @@ mod tests {
                 scope.spawn(move || {
                     for count in [6, 12] {
                         let winds = PlanetWinds::new(&with_local_winds(*settings, count));
-                        let rain = planet_rainfall(graph, SEA, &winds);
-                        let after = |passes| gap(&rain, &rain_after(graph, SEA, &winds, passes));
-                        assert_eq!(after(LOCAL_PASSES), 0., "another number of passes");
-                        let (next, limit) = (after(LOCAL_PASSES + 1), after(1500));
+                        let around = crossings(graph, SEA, &winds);
+                        let air = settled_air(&around, &first_air(graph));
+                        // From an empty air, the passes only rise towards the limit, and from
+                        // a full one they only fall: on every region, it lies between both.
+                        let bounds = [0., 1.]
+                            .map(|air| air_after(&around, vec![air; graph.regions.len()], 1500));
                         let case =
                             format!("{}, seed {}, {count} winds", settings.size, settings.seed);
-                        println!("AC-11: {case}: {next:.4} a pass, {limit:.4} to the limit");
-                        // A mean over the planet, on these seeds: on 200 other planets of
-                        // size 64, 2 cases of 400 went over it (6.1 % at most), and the
-                        // rain of some polar lands is still far from its limit.
-                        assert!(next < 0.005 && limit < 0.05, "{case}: {next}, {limit}");
+                        let mut narrow = 0;
+                        for (r, air) in air.iter().enumerate() {
+                            let (low, high) = (bounds[0][r], bounds[1][r]);
+                            assert!(
+                                (low - 0.01..=high + 0.01).contains(air),
+                                "{case}, region {r}: {air}, not from {low} to {high}"
+                            );
+                            narrow += usize::from(high - low < 0.01);
+                        }
+                        // Only some ice holds its air longer than that.
+                        let share = narrow as f32 / air.len() as f32;
+                        println!("AC-11: {case}: settled within 0.01 over {share:.3}");
+                        assert!(share > 0.7, "{case}: {share}");
                     }
                 });
             }
         });
+    }
+
+    /// Rain of a planet after a number of passes, whatever its winds.
+    fn rain_after(graph: &MapGraph, sea: f32, winds: &PlanetWinds, passes: usize) -> Vec<f32> {
+        let around = crossings(graph, sea, winds);
+        let air = air_after(&around, first_air(graph), passes);
+        rain_from(graph, &around, &air)
+    }
+
+    /// Lands of a planet whose rain is more than a tenth away from a `limit: &[f32]`, by band
+    /// of 30° of latitude from the equator. Under a thousandth of the rain of full air, a gap
+    /// counts against that thousandth.
+    fn unsettled(graph: &MapGraph, rain: &[f32], limit: &[f32]) -> [usize; 3] {
+        let mut lands = [0; 3];
+        for (region, (rain, limit)) in graph.regions.iter().zip(rain.iter().zip(limit)) {
+            if region.is_land() && (rain - limit).abs() > 0.1 * limit.max(1e-3 * RAIN) {
+                let latitude = sin_latitude(region).abs().asin().to_degrees();
+                lands[((latitude / 30.) as usize).min(2)] += 1;
+            }
+        }
+        lands
+    }
+
+    #[test]
+    fn the_rain_settles_on_every_land() {
+        // Planets where the air takes long to mix over the ice, but where enough passes
+        // still lead to its limit.
+        std::thread::scope(|scope| {
+            for (size, seed) in [(64, 3), (128, 41)] {
+                scope.spawn(move || {
+                    let settings = MapSettings {
+                        size,
+                        ..settings(seed)
+                    };
+                    let graph = generate(settings);
+                    let winds = PlanetWinds::new(&with_local_winds(settings, 6));
+                    let rain = planet_rainfall(&graph, SEA, &winds);
+                    let limit = rain_after(&graph, SEA, &winds, 6000);
+                    let lands = unsettled(&graph, &rain, &limit);
+                    assert_eq!(lands, [0; 3], "size {size}, seed {seed}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn the_rain_settles_where_no_passes_would() {
+        // Over the ice of these planets, 20,000 passes are not enough: the rain is the same
+        // whether the air of the first one is empty or full. Those of size 64 need the air
+        // to settle within 1e-11 a pass.
+        std::thread::scope(|scope| {
+            for (size, seed) in [(128, 7), (64, 11), (64, 15), (64, 21)] {
+                scope.spawn(move || {
+                    let settings = MapSettings {
+                        size,
+                        ..settings(seed)
+                    };
+                    let graph = generate(settings);
+                    let winds = PlanetWinds::new(&with_local_winds(settings, 6));
+                    let around = crossings(&graph, SEA, &winds);
+                    let rain = planet_rainfall(&graph, SEA, &winds);
+                    for air in [0., 1.] {
+                        let settled = settled_air(&around, &vec![air; graph.regions.len()]);
+                        let other = rain_from(&graph, &around, &settled);
+                        let lands = unsettled(&graph, &rain, &other);
+                        assert_eq!(lands, [0; 3], "size {size}, seed {seed}, from {air}");
+                    }
+                    let passes = rain_after(&graph, SEA, &winds, 6000);
+                    let far = unsettled(&graph, &passes, &rain).iter().sum::<usize>();
+                    println!("size {size}, seed {seed}: {far} lands far after 6000 passes");
+                    assert!(far > 30, "size {size}, seed {seed}: {far} lands, too easy");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn the_air_settles_when_the_method_breaks_down() {
+        // Small loops of ice, water and land drawn at random: on some of them the method
+        // divides zero by zero after a step, and starts again.
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(7);
+        for case in 0..50_000 {
+            let count = rng.random_range(2..8_usize);
+            let (mut crossings, mut links) = (vec![], vec![]);
+            let mut first = vec![0.; count];
+            for (region, first) in first.iter_mut().enumerate() {
+                let start = links.len();
+                for _ in 0..rng.random_range(1..=3.min(count - 1)) {
+                    let upwind = (region + rng.random_range(1..count)) % count;
+                    links.push((upwind, rng.random_range(0.05_f32..1.)));
+                }
+                let sum: f32 = links[start..].iter().map(|(_, weight)| weight).sum();
+                links[start..].iter_mut().for_each(|link| link.1 /= sum);
+                let (kept, gained) = match rng.random_range(0..3) {
+                    0 => (1., 0.),
+                    1 => {
+                        *first = 1.;
+                        let kept = rng.random_range(0.3_f32..0.9);
+                        (kept, 1. - kept)
+                    }
+                    _ => (rng.random_range(0.3_f32..0.9), 0.),
+                };
+                crossings.push(Crossing {
+                    region,
+                    upwind: start..links.len(),
+                    distance: 1.,
+                    kept,
+                    gained,
+                });
+            }
+            let around = (crossings, links);
+            let air = settled_air(&around, &first);
+            // Finite air proves nothing: it has settled once a pass more leaves it as it is.
+            let next = air_after(&around, air.clone(), 1);
+            let change = next.iter().zip(&air).map(|(next, air)| (next - air).abs());
+            let change = change.fold(0., f32::max);
+            assert!(change < 1e-4, "case {case}: {air:?} changes by {change}");
+        }
+    }
+
+    #[test]
+    fn the_air_settles_near_a_breakdown() {
+        // A loop where the method divides by nearly nothing at its 25th step, without breaking
+        // down: the air went up to 2e17 there, and came back wrong.
+        let crossing = |region, kept, gained, upwind| Crossing {
+            region,
+            upwind,
+            distance: 1.,
+            kept,
+            gained,
+        };
+        let crossings = vec![
+            crossing(0, 1., 0., 0..1),
+            crossing(1, 0.549_819_8, 0., 1..3),
+            crossing(2, 0.856_179_2, 0., 3..5),
+            crossing(3, 1., 0., 5..6),
+            crossing(4, 1., 0., 6..7),
+            crossing(5, 0.604_527_35, 0.395_472_65, 7..9),
+        ];
+        let links = vec![
+            (1, 1.),
+            (2, 0.682_749_87),
+            (0, 0.317_250_13),
+            (5, 0.408_843_5),
+            (5, 0.591_156_54),
+            (5, 1.),
+            (0, 1.),
+            (2, 0.470_001_58),
+            (2, 0.529_998_4),
+        ];
+        let around = (crossings, links);
+        let first = [0., 0., 0., 0., 0., 1.];
+        let air = settled_air(&around, &first);
+        let passes = air_after(&around, first.to_vec(), 200_000);
+        for (air, passes) in air.iter().zip(&passes) {
+            // The usual passes alone, where the method would give way, are 3e-5 away.
+            assert!((air - passes).abs() < 1e-6, "{air:?}, not {passes:?}");
+        }
+    }
+
+    #[test]
+    fn the_air_settles_in_a_trap() {
+        // A loop of ice that a little of the air of the sea reaches, and that loses as little
+        // over a land: half full in the end, after hundreds of thousands of passes. Then a closed loop.
+        let leak = 1e-5;
+        let crossing = |region, upwind, kept, gained| Crossing {
+            region,
+            upwind,
+            distance: 1.,
+            kept,
+            gained,
+        };
+        let crossings = vec![
+            crossing(0, 0..1, 0., 1.),
+            crossing(1, 1..3, 1., 0.),
+            crossing(2, 3..4, 1. - leak, 0.),
+            crossing(3, 4..5, 1., 0.),
+            crossing(4, 5..6, 1., 0.),
+            crossing(5, 6..7, 1., 0.),
+        ];
+        let links = vec![(0, 1.), (0, leak), (3, 1. - leak), (1, 1.), (2, 1.)];
+        let links = [links, vec![(5, 1.), (4, 1.)]].concat();
+        let around = (crossings, links);
+        let first = [1., 0., 0., 0., 0., 0.];
+        let slow = air_after(&around, first.to_vec(), 1500);
+        assert!(slow[1] < 0.05, "{slow:?}");
+        let air = settled_air(&around, &first);
+        assert_eq!(air[0], 1.);
+        for (region, &air) in air.iter().enumerate().take(4).skip(1) {
+            assert!((air - 0.5).abs() < 0.02, "region {region}: {air}");
+        }
+        assert_eq!(air[4..], [0., 0.]);
     }
 }

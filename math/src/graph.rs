@@ -7,6 +7,8 @@ use spade::Triangulation;
 
 use crate::biomes::Biome;
 use crate::boundaries::PlateBoundary;
+use crate::climate::Season;
+use crate::currents::Current;
 use crate::delaunay::{
     DirectedEdgeType, FaceType, NormalTriangulation, UndirectedEdgeType, VertexType,
 };
@@ -48,12 +50,25 @@ pub struct Region {
     pub ocean: bool,
     /// `true` for land next to the ocean.
     pub coast: bool,
-    /// From the coldest to the warmest, in `climate::TEMPERATURE_SCALE` on a planet, see
-    /// `climate::FREEZING`. Always 0, under that scale, on a flat map, which has no climate.
+    /// What the currents of a planet carry there: added to the square of the sine of its
+    /// latitude, it gives that of the latitude its warmth comes from, closer to the pole when
+    /// positive. Next to nothing far from the ocean, and always 0 on a flat map.
+    pub latitude_shift: f32,
+    /// Over the year, from the coldest to the warmest, in `climate::TEMPERATURE_SCALE` on a
+    /// planet, see `climate::FREEZING`. Always 0, under that scale, on a flat map, which has no
+    /// climate.
     pub temperature: f32,
+    /// What the summer of the north adds to the temperature, and its winter takes away:
+    /// negative in the south. Always 0 on a flat map.
+    pub seasonal_gap: f32,
     /// Mean moisture of the corners.
     pub moisture: f32,
+    /// `true` for the land of a planet lying on a mountain, whose snow needs no moisture: a
+    /// steep relief around it, not a high plateau. Always `false` on a flat map.
+    pub mountain: bool,
+    /// That of the year, see `Region::biome_at` for the seasons.
     pub biome: Biome,
+    /// That of its biome over the year, see `map::region_color`.
     pub color: [f32; 3],
 }
 
@@ -62,6 +77,16 @@ impl Region {
     /// under water.
     pub fn is_land(&self) -> bool {
         self.in_map && !self.water
+    }
+
+    /// Returns the temperature at a `Season`, as a `f32`: at `Season::Year`, exactly
+    /// `Region::temperature`. That of a hot summer may leave `climate::TEMPERATURE_SCALE`.
+    pub fn temperature_at(&self, season: Season) -> f32 {
+        match season {
+            Season::Year => self.temperature,
+            Season::NorthernSummer => self.temperature + self.seasonal_gap,
+            Season::NorthernWinter => self.temperature - self.seasonal_gap,
+        }
     }
 }
 
@@ -104,6 +129,9 @@ pub struct MapGraph {
     /// Those along the boundaries of the plates, then the chains of the hotspots, even under
     /// the sea.
     pub volcanoes: Vec<Volcano>,
+    /// Those of the ocean of a planet, over a grid of cells of its own, the same at every size
+    /// of the map. None on a flat map, nor without any ocean.
+    pub currents: Vec<Current>,
 }
 
 impl MapGraph {
@@ -150,6 +178,7 @@ impl MapGraph {
             corners: corners.collect(),
             plates: vec![],
             volcanoes: vec![],
+            currents: vec![],
         }
     }
 
@@ -217,6 +246,7 @@ impl MapGraph {
             corners,
             plates: vec![],
             volcanoes: vec![],
+            currents: vec![],
         }
     }
 

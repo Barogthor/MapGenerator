@@ -22,7 +22,7 @@ use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::tick::{
     TickSystem, TICK_DRAW_ID, TICK_FRAME_ID, TICK_RENDER_EGUI_ID, TICK_RENDER_ID,
 };
-use MapGenerator::view::View;
+use MapGenerator::view::Look;
 use MapGenerator::{
     draw_params, outlines_fit, relief_ground_params, relief_layer_params, show_compass,
     show_window, InterfaceFocus, State, UniformStorage,
@@ -42,7 +42,8 @@ fn main() {
     let state = State::default();
     let boundary = Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.);
     let map = Arc::new(new_map(boundary, state.settings));
-    let mesh = MapMesh::new(&map, state.view, state.in_relief);
+    let look = state.look(map.settings().shape);
+    let mesh = MapMesh::new(&map, look);
     let camera_speed = 50.0f32;
     let mut tick_system = TickSystem::default();
     tick_system.register_listener(TICK_FRAME_ID);
@@ -80,7 +81,7 @@ fn main() {
         orbit: OrbitCamera::default(),
         planet: PlanetCamera::default(),
         turning: None,
-        drawn: (state.view, state.in_relief),
+        drawn: look,
         ui_state: state,
         frame_diagnostic: tick_system,
         bindings: binding,
@@ -112,8 +113,8 @@ struct AppContext {
     /// While the button turning the 3D view is held: whether it was pressed over the map.
     turning: Option<bool>,
     ui_state: State,
-    /// View and display (`State::in_relief`) the vertices were built for.
-    drawn: (View, bool),
+    /// What the vertices on display were built for.
+    drawn: Look,
     frame_diagnostic: TickSystem,
     bindings: Binding,
     /// The map on display, shared with the worker while it draws it again.
@@ -153,7 +154,7 @@ impl App {
             self.context.orbit.follow(map, free, screen);
             self.context.planet.follow(free, screen);
             // The map still shows the previous display until the worker has drawn the next one.
-            let heading = match self.context.drawn.1 {
+            let heading = match self.context.drawn.in_relief {
                 true => self.context.orbit.heading(),
                 false => 0.,
             };
@@ -168,7 +169,7 @@ impl App {
         };
         frame.clear_color_and_depth(bgc, 1.);
         // The vertices are those of the previous display until the worker has built the next ones.
-        let in_relief = self.context.drawn.1 || self.context.on_globe();
+        let in_relief = self.context.drawn.in_relief || self.context.on_globe();
         let (vp, model) = if self.context.on_globe() {
             (self.context.planet.view_projection(), Transform::new())
         } else if in_relief {
@@ -241,10 +242,11 @@ impl App {
         match &built.drawing {
             Drawing::Whole(mesh) => context.pipelines.upload(&self.display, mesh),
             Drawing::Colors(colors) => context.pipelines.upload_colors(&self.display, colors),
+            Drawing::Ground(ground) => context.pipelines.upload_ground(&self.display, ground),
         }
         context.map = built.map;
-        context.ui_state.shown = context.map.settings().shape;
-        context.drawn = (built.view, built.in_relief);
+        context.ui_state.show(&context.map);
+        context.drawn = built.look;
         self.window.request_redraw();
     }
 
@@ -285,7 +287,7 @@ impl App {
         }
         // Smaller than a few pixels, the cells would disappear under their outlines.
         let height = frame.get_dimensions().1 as f32;
-        let pixels_per_unit = match (context.on_globe(), context.drawn.1) {
+        let pixels_per_unit = match (context.on_globe(), context.drawn.in_relief) {
             (true, _) => context.planet.pixels_per_unit(height),
             (false, true) => context.orbit.pixels_per_unit(height),
             (false, false) => context.camera.pixels_per_unit(height),
