@@ -165,6 +165,7 @@ pub fn biome_label(biome: Biome) -> &'static str {
         Biome::Ocean => "Ocean",
         Biome::Lake => "Lake, river",
         Biome::Ice => "Ice",
+        Biome::Oasis => "Oasis",
         Biome::Beach => "Beach",
         Biome::Snow => "Snow",
         Biome::Tundra => "Tundra",

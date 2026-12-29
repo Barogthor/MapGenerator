@@ -711,12 +711,14 @@ mod tests {
     /// The expected planets were generated when the currents of the ocean started to carry
     /// warmth: only their temperatures, and what comes from them, differ from those of commit
     /// `f6e07d3`.
+    /// Updated since, when the vegetation started to follow the climate around and the rivers:
+    /// only the moisture, the biomes and the colors of the regions had changed.
     #[test]
     fn the_planets_keep_their_climate() {
         for (seed, expected) in [
-            (1, 0x25c5_f7ec_5035_000d),
-            (42, 0xd031_b6de_465a_23e7),
-            (12345, 0x060b_faa0_024d_7116),
+            (1, 0xa015_8b63_7f7b_dad5),
+            (42, 0x15c8_5a28_fcef_0059),
+            (12345, 0x5da2_8876_093b_7c20),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let graph = new_map(boundary, windy(seed, MapShape::Planet)).graph;
@@ -751,9 +753,9 @@ mod tests {
     #[test]
     fn the_planets_keep_their_local_winds() {
         for (seed, expected) in [
-            (1, 0x365b_e610_0bde_cb42),
-            (42, 0x7e25_a7f6_d41b_3840),
-            (12345, 0x89b0_52e7_ea60_06c6),
+            (1, 0xb32d_74db_b6c4_f3a3),
+            (42, 0x850b_bd9c_2860_d65e),
+            (12345, 0x49bd_c6ec_ee27_0f05),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let settings = MapSettings {

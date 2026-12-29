@@ -33,15 +33,18 @@ pub enum Biome {
     Lava,
     /// Ocean or lake under the freezing point, on a planet.
     Ice,
+    /// Land of a planet along a river or a lake, where there would be a desert without it.
+    Oasis,
 }
 
 impl Biome {
     /// Every biome: the water, then the land from low to high, the ice next to the snow, and
     /// what the volcanoes leave.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Ocean,
         Self::Lake,
         Self::Beach,
+        Self::Oasis,
         Self::SubtropicalDesert,
         Self::TropicalSeasonalForest,
         Self::TropicalRainForest,
@@ -58,6 +61,18 @@ impl Biome {
         Self::Scorched,
         Self::Lava,
     ];
+
+    /// Returns the biomes a map of a `MapShape` may have, in the order of `ALL`: an iterator of
+    /// `Biome`. A flat map has neither ice nor oasis, and the frozen land of a planet is never
+    /// of bare rock.
+    pub fn on(shape: MapShape) -> impl Iterator<Item = Self> {
+        let elsewhere: &[Self] = match shape {
+            MapShape::Flat => &[Self::Ice, Self::Oasis],
+            MapShape::Planet => &[Self::Bare],
+        };
+        let biomes = Self::ALL.into_iter();
+        biomes.filter(|biome| !elsewhere.contains(biome))
+    }
 
     /// Returns the `RGB` color of the biome. That of the ocean is its
     /// lightest shade, at the sea level.
@@ -81,6 +96,7 @@ impl Biome {
             Self::TropicalSeasonalForest => RGB::new(75, 145, 60),
             Self::SubtropicalDesert => RGB::new(215, 180, 125),
             Self::Lava => RGB::new(232, 72, 18),
+            Self::Oasis => RGB::new(35, 175, 95),
         }
     }
 }
@@ -144,11 +160,35 @@ const MOUNTAIN_REACH: f32 = 2.;
 /// Difference of elevation of the land within that distance, from which it is a mountain.
 const MOUNTAIN_RELIEF: f32 = 0.2;
 
+/// Distance over which the climate of a planet is smoothed to choose its vegetation, as well as
+/// the slope of its coasts to choose its beaches.
+const CLIMATE_REACH: f32 = 1.5;
+
+/// Lowest `wetness` of the banks of the rivers and of the lakes of a planet: forests, or shrubs
+/// in the cold.
+const BANK_WETNESS: usize = 3;
+
+/// Width of the banks on each side of the water, a cell at least: the small cells of a large map
+/// would leave a hairline.
+const BANK_WIDTH: f32 = 0.5;
+
+/// Lowest `wetness` around the banks, over `NEAR_BANK_WIDTH`: no desert, but in the cold.
+const NEAR_BANK_WETNESS: usize = 1;
+
+/// Distance from the banks over which the fresh water still wets the land, whatever the rain.
+const NEAR_BANK_WIDTH: f32 = 0.75;
+
+/// Smoothed slope up to which a coast of a planet has a beach, in elevation per map unit.
+const BEACH_SLOPE: f32 = 0.15;
+
 /// Sets the `moisture` of every corner and region of a `MapGraph` whose water
 /// and rivers are assigned, and the temperature too on a planet, from its `MapSettings`.
 /// With rain, or with fresh water and a wind below 1, the corners of the land are spread
 /// evenly over `[0, 1]`: as much dry land as wet land. Otherwise it is all dry, like a planet
 /// whose water is all frozen under a wind of 1, whatever its lakes and rivers.
+///
+/// On a planet, the moisture of the regions of the land is then smoothed over `CLIMATE_REACH`,
+/// and spread evenly again.
 pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
     let mut moisture = raw_moisture(graph, settings.cell_side());
     let mut land: Vec<_> = (0..moisture.len())
@@ -188,8 +228,88 @@ pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
         let corners = region.corners.iter().map(|&c| moisture[c]);
         region.moisture = corners.sum::<f32>() / region.corners.len().max(1) as f32;
     }
+    if settings.shape == MapShape::Planet {
+        smooth_moisture(graph, settings.cell_side());
+    }
     for (corner, moisture) in graph.corners.iter_mut().zip(moisture) {
         corner.moisture = moisture;
+    }
+}
+
+/// Smooths the moisture of the regions of the land of a planet, then spreads it evenly over
+/// `[0, 1]` again, unless there is none: the means bring it all closer to the middle.
+fn smooth_moisture(graph: &mut MapGraph, cell_side: f32) {
+    let land = Land::new(graph, cell_side);
+    let moisture = land.smoothed(graph, |region| region.moisture);
+    if moisture.iter().all(|&m| m == 0.) {
+        return;
+    }
+    let mut order: Vec<_> = (0..moisture.len()).collect();
+    order.sort_by(|&a, &b| moisture[a].total_cmp(&moisture[b]));
+    let last = order.len().saturating_sub(1).max(1) as f32;
+    for (rank, place) in order.into_iter().enumerate() {
+        graph.regions[land.ids[place]].moisture = rank as f32 / last;
+    }
+}
+
+/// The land of a planet, side by side in memory to go over it many times: the regions of a large
+/// map are too far apart.
+struct Land {
+    /// Ids of its regions.
+    ids: Vec<usize>,
+    /// For each of them, where its neighbors end in `neighbors`.
+    ends: Vec<usize>,
+    /// Places in `ids` of the neighbors of each region, one region after the other.
+    neighbors: Vec<u32>,
+    /// Number of means that reach about `CLIMATE_REACH`: they spread as a random walk does, as
+    /// far as the square root of their number.
+    passes: usize,
+}
+
+impl Land {
+    fn new(graph: &MapGraph, cell_side: f32) -> Self {
+        let mut places = vec![None; graph.regions.len()];
+        let mut ids = vec![];
+        for (id, _) in graph
+            .regions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.is_land())
+        {
+            places[id] = Some(ids.len() as u32);
+            ids.push(id);
+        }
+        let (mut ends, mut neighbors) = (vec![], vec![]);
+        for &id in &ids {
+            let around = graph.regions[id].neighbors.iter();
+            neighbors.extend(around.filter_map(|&other| places[other]));
+            ends.push(neighbors.len());
+        }
+        let passes = (CLIMATE_REACH / cell_side).powi(2).round() as usize;
+        Self {
+            ids,
+            ends,
+            neighbors,
+            passes,
+        }
+    }
+
+    /// Smooths a `value` of the regions, in the order of `ids`: the mean of those around each
+    /// one, over about `CLIMATE_REACH` and through the land only.
+    fn smoothed(&self, graph: &MapGraph, value: impl Fn(&Region) -> f32) -> Vec<f32> {
+        let regions = self.ids.iter().map(|&id| &graph.regions[id]);
+        let mut values: Vec<_> = regions.map(value).collect();
+        for _ in 0..self.passes {
+            let mut start = 0;
+            let means = self.ends.iter().zip(&values).map(|(&end, own)| {
+                let around = &self.neighbors[start..end];
+                start = end;
+                let sum = around.iter().fold(*own, |sum, &i| sum + values[i as usize]);
+                sum / (around.len() + 1) as f32
+            });
+            values = means.collect();
+        }
+        values
     }
 }
 
@@ -239,47 +359,124 @@ fn raw_moisture(graph: &MapGraph, cell_side: f32) -> Vec<f32> {
 
 /// Sets the `biome` over the year and the `mountain` of every region of a `MapGraph` whose
 /// elevation, water and moisture are assigned, from its `MapSettings`. On a planet, whose
-/// temperature is assigned too, the zone of the land comes from it instead of the elevation,
-/// the frozen land is never of rock but of snow on the mountains, however dry, and the cold
-/// water is ice. Ghost land, which is never drawn, is left as it is.
+/// temperature is assigned too, the zone of the land comes from it instead of the elevation, see
+/// `planet_biomes`, and the cold water is ice. Ghost land, which is never drawn, is left as it is.
 pub fn assign_biomes(graph: &mut MapGraph, settings: &MapSettings) {
-    let on_planet = settings.shape == MapShape::Planet;
     let land = graph.regions.iter().filter(|region| region.is_land());
     let mut elevations: Vec<_> = land.map(|region| region.elevation).collect();
     elevations.sort_by(f32::total_cmp);
-    let mountains = if on_planet {
-        mountains(graph, settings.cell_side())
-    } else {
-        vec![false; graph.regions.len()]
+    // Zone of the land by elevation rank, equal elevations staying together.
+    let height = |region: &Region| {
+        let lower = elevations.partition_point(|&e| e < region.elevation);
+        let rank = lower as f32 / elevations.len() as f32;
+        ELEVATION_ZONES.iter().filter(|&&z| rank >= z).count()
     };
-    for (region, mountain) in graph.regions.iter_mut().zip(mountains) {
-        let frozen = on_planet && region.temperature < FREEZING;
-        if region.water {
-            region.biome = water_biome(region, frozen);
-        } else if region.in_map {
-            region.mountain = mountain;
-            // Zone of the land by elevation rank, equal elevations staying together.
-            let lower = elevations.partition_point(|&e| e < region.elevation);
-            let rank = lower as f32 / elevations.len() as f32;
-            let height = ELEVATION_ZONES.iter().filter(|&&z| rank >= z).count();
-            let zone = if on_planet {
-                let zones = TEMPERATURE_ZONES.iter();
-                zones.filter(|&&z| region.temperature < z).count()
-            } else {
-                height
-            };
-            region.biome = if frozen && is_snowy(region) {
-                Biome::Snow
-            } else if frozen {
-                Biome::Tundra
-            } else if region.coast && height == 0 {
-                Biome::Beach
-            } else {
-                LAND_BIOMES[zone][wetness(region)]
-            };
+    match settings.shape {
+        MapShape::Flat => {
+            for region in graph.regions.iter_mut().filter(|r| r.is_land()) {
+                region.biome = match height(region) {
+                    0 if region.coast => Biome::Beach,
+                    zone => LAND_BIOMES[zone][wetness(region)],
+                };
+            }
+        }
+        MapShape::Planet => {
+            let mountains = mountains(graph, settings.cell_side());
+            for (region, mountain) in graph.regions.iter_mut().zip(mountains) {
+                region.mountain = mountain && region.is_land();
+            }
+            let low_coast = |region: &Region| region.coast && height(region) == 0;
+            for (id, biome) in planet_biomes(graph, low_coast, settings.cell_side()) {
+                graph.regions[id].biome = biome;
+            }
         }
     }
+    for region in graph.regions.iter_mut().filter(|r| r.water) {
+        let frozen = settings.shape == MapShape::Planet && region.temperature < FREEZING;
+        region.biome = water_biome(region, frozen);
+    }
     cover_volcanoes(graph);
+}
+
+/// Biome of every region of the land of a planet, with its id. Under `FREEZING`, it is never of
+/// rock but of snow on the mountains, however dry, and of snow or tundra elsewhere. The
+/// vegetation of the rest follows the climate around it rather than its own: it would be strewn
+/// with small patches.
+fn planet_biomes(
+    graph: &MapGraph,
+    low_coast: impl Fn(&Region) -> bool,
+    cell_side: f32,
+) -> Vec<(usize, Biome)> {
+    let land = Land::new(graph, cell_side);
+    let temperatures = land.smoothed(graph, |region| region.temperature);
+    let slopes = land.smoothed(graph, |region| slope(graph, region) / cell_side);
+    let least = least_wetness(graph, cell_side);
+    let climates = temperatures.into_iter().zip(slopes);
+    let biome = |(&id, (temperature, slope)): (&usize, (f32, f32))| {
+        let region = &graph.regions[id];
+        if region.temperature < FREEZING {
+            let snowy = is_snowy(region);
+            return (id, if snowy { Biome::Snow } else { Biome::Tundra });
+        }
+        // Open land among a frozen one is still in the coldest zone with some vegetation.
+        let zones = TEMPERATURE_ZONES[..2].iter();
+        let zone = zones.filter(|&&z| temperature < z).count();
+        let temperate = zone < 2;
+        let bank = least[id] == BANK_WETNESS;
+        if bank && temperate && wetness(region) == 0 {
+            return (id, Biome::Oasis);
+        }
+        let biome = LAND_BIOMES[zone][wetness(region).max(least[id])];
+        let rainforest = [Biome::TropicalRainForest, Biome::TemperateRainForest].contains(&biome);
+        let inland = |&other: &usize| graph.regions[other].is_land() && !graph.regions[other].coast;
+        let beach = low_coast(region)
+            && temperate
+            && !bank
+            && !rainforest
+            && slope <= BEACH_SLOPE
+            && region.neighbors.iter().any(inland);
+        (id, if beach { Biome::Beach } else { biome })
+    };
+    land.ids.iter().zip(climates).map(biome).collect()
+}
+
+/// Largest difference of elevation between a `Region` of the land and those next to it.
+fn slope(graph: &MapGraph, region: &Region) -> f32 {
+    let around = region.neighbors.iter().map(|&id| &graph.regions[id]);
+    let steps = around.filter(|other| other.is_land());
+    let steps = steps.map(|other| (other.elevation - region.elevation).abs());
+    steps.fold(0., f32::max)
+}
+
+/// Lowest `wetness` of every region of the land of a planet, whatever the rain: `BANK_WETNESS`
+/// on the banks, then `NEAR_BANK_WETNESS` around them. A bank touches a river or a lake, or lies
+/// within `BANK_WIDTH` of it, and is not frozen.
+fn least_wetness(graph: &MapGraph, cell_side: f32) -> Vec<usize> {
+    let thawed_land = |region: &Region| region.is_land() && region.temperature >= FREEZING;
+    let on_water = |region: &Region| {
+        let river = |&c: &usize| graph.corners[c].river_flow > 0;
+        let lake = |&id: &usize| graph.regions[id].water && !graph.regions[id].ocean;
+        region.corners.iter().any(river) || region.neighbors.iter().any(lake)
+    };
+    let cells = |width: f32| (width / cell_side).round() as usize;
+    let regions = graph.regions.iter().enumerate();
+    let shores = regions.filter(|(_, region)| thawed_land(region) && on_water(region));
+    let mut ring: Vec<_> = shores.map(|(id, _)| id).collect();
+    let mut least = vec![0; graph.regions.len()];
+    let banks = vec![BANK_WETNESS; cells(BANK_WIDTH).max(1)];
+    let around = vec![NEAR_BANK_WETNESS; cells(NEAR_BANK_WIDTH)];
+    // One more cell away from the water at each step.
+    for wetness in banks.into_iter().chain(around) {
+        ring.retain(|&id| least[id] == 0);
+        let mut next = vec![];
+        for id in ring {
+            least[id] = wetness;
+            let neighbors = graph.regions[id].neighbors.iter().copied();
+            next.extend(neighbors.filter(|&other| thawed_land(&graph.regions[other])));
+        }
+        ring = next;
+    }
+    least
 }
 
 /// Returns the `Biome` of a `Region` of water: ice when it is `frozen: bool`.
@@ -896,13 +1093,13 @@ mod tests {
             let gaps = a.iter().zip(&b).map(|(a, b)| (a - b).abs());
             gaps.sum::<f32>()
         };
-        let mut palette: Vec<Biome> = vec![Beach, Lake];
+        let mut palette: Vec<Biome> = vec![Beach, Lake, Oasis];
         for biome in DESIGN.concat() {
             if !palette.contains(&biome) {
                 palette.push(biome);
             }
         }
-        assert_eq!(palette.len(), 15);
+        assert_eq!(palette.len(), 16);
         for (i, a) in palette.iter().enumerate() {
             for b in &palette[..i] {
                 let gap = gap(a.color().into(), b.color().into());
@@ -1147,10 +1344,75 @@ mod tests {
         }
     }
 
+    /// Means of the values of the regions with the land around, as many times as it takes to
+    /// reach 1.5 units: worked out from the graph itself, apart from `Land`.
+    fn means_around(graph: &MapGraph, size: u32, mut values: Vec<f32>) -> Vec<f32> {
+        for _ in 0..(1.5 * size as f32 / 64.).powi(2).round() as usize {
+            let mean = |(id, region): (usize, &Region)| {
+                let mut around = region.neighbors.clone();
+                around.retain(|&other| graph.regions[other].is_land());
+                around.push(id);
+                let sum: f32 = around.iter().map(|&other| values[other]).sum();
+                sum / around.len() as f32
+            };
+            values = graph.regions.iter().enumerate().map(mean).collect();
+        }
+        values
+    }
+
+    /// Whether a region is land without frost, over the year.
+    fn is_thawed_land(region: &Region) -> bool {
+        region.is_land() && region.temperature >= FREEZING
+    }
+
+    /// Whether a region touches a river or a lake.
+    fn is_by_fresh_water(graph: &MapGraph, region: &Region) -> bool {
+        let mut corners = region.corners.iter();
+        corners.any(|&c| graph.corners[c].river_flow > 0 || touches(graph, c, is_lake))
+    }
+
+    /// Steps from the thawed land by the fresh water to the rest of it, up to a number of them.
+    fn steps_from_water(graph: &MapGraph, most: usize) -> Vec<Option<usize>> {
+        let shore = |r: &Region| is_thawed_land(r) && is_by_fresh_water(graph, r);
+        let shores = graph.regions.iter().map(|r| shore(r).then_some(0));
+        let mut steps: Vec<Option<usize>> = shores.collect();
+        for step in 1..=most {
+            let next = |(id, region): (usize, &Region)| {
+                let mut around = region.neighbors.iter();
+                let near = around.any(|&other| steps[other].is_some());
+                steps[id].or((near && is_thawed_land(region)).then_some(step))
+            };
+            steps = graph.regions.iter().enumerate().map(next).collect();
+        }
+        steps
+    }
+
+    /// Cells of the banks across, then those around where there is no desert, on each side of
+    /// the water: half a unit, a cell at least, then three quarters of a unit.
+    fn bank_cells(size: u32) -> [usize; 2] {
+        match size {
+            64 => [1, 1],
+            128 => [1, 2],
+            192 => [2, 2],
+            _ => panic!("not worked out for the size {size}"),
+        }
+    }
+
     /// Checks the biome of every land of a planet, and counts those of each row of `DESIGN`.
-    fn check_land_of_a_planet(graph: &MapGraph, case: &str) -> [usize; 4] {
+    fn check_land_of_a_planet(settings: &MapSettings, graph: &MapGraph, case: &str) -> [usize; 4] {
         let land = land_regions(graph);
         let volcanic = volcanic_cells(graph);
+        let temperatures = graph.regions.iter().map(|r| r.temperature).collect();
+        let temperatures = means_around(graph, settings.size, temperatures);
+        let slopes = graph.regions.iter().map(|region| {
+            let around = region.neighbors.iter().map(|&id| &graph.regions[id]);
+            let around = around.filter(|other| other.is_land() && region.is_land());
+            let steps = around.map(|other| (other.elevation - region.elevation).abs());
+            steps.fold(0., f32::max) * settings.size as f32 / 64.
+        });
+        let slopes = means_around(graph, settings.size, slopes.collect());
+        let [width, around] = bank_cells(settings.size);
+        let steps = steps_from_water(graph, width + around - 1);
         let mut rows = [0; 4];
         for (id, (region, volcanic)) in graph.regions.iter().zip(volcanic).enumerate() {
             if region.water {
@@ -1163,18 +1425,42 @@ mod tests {
                 );
                 continue;
             }
-            let row = design_row(region.temperature);
-            rows[row] += 1;
-            if row == 0 && planet_design(row, design_column(region)) == Tundra {
-                check_dry_frozen_land(graph, id, case);
+            if region.temperature < FREEZING {
+                rows[0] += 1;
+                if planet_design(0, design_column(region)) == Tundra {
+                    check_dry_frozen_land(graph, id, case);
+                } else {
+                    assert_eq!(region.biome, Snow, "{case}: {region:?}");
+                }
                 continue;
             }
-            let lower = land.iter().filter(|r| r.elevation < region.elevation);
-            let low = (lower.count() as f32 / land.len() as f32) < 0.49;
-            let expected = if region.coast && low && row != 0 {
+            // Open, it is never in the row of the frost, however cold the land around.
+            let row = design_row(temperatures[id]).max(1);
+            rows[row] += 1;
+            let bank = steps[id].is_some_and(|steps| steps < width);
+            let column = match steps[id] {
+                Some(_) if bank => design_column(region).min(2),
+                Some(_) => design_column(region).min(4),
+                None => design_column(region),
+            };
+            let green = planet_design(row, column);
+            let beach = || {
+                let lower = land.iter().filter(|r| r.elevation < region.elevation);
+                let mut around = region.neighbors.iter().map(|&other| &graph.regions[other]);
+                region.coast
+                    && !bank
+                    && row >= 2
+                    && ![TropicalRainForest, TemperateRainForest].contains(&green)
+                    && slopes[id] <= 0.15
+                    && around.any(|other| other.is_land() && !other.coast)
+                    && (lower.count() as f32 / land.len() as f32) < 0.49
+            };
+            let expected = if bank && row >= 2 && design_column(region) == 5 {
+                Oasis
+            } else if beach() {
                 Beach
             } else {
-                planet_design(row, design_column(region))
+                green
             };
             assert_eq!(region.biome, expected, "{case}: {region:?}");
         }
@@ -1186,7 +1472,7 @@ mod tests {
         let (mut snowy_shores, mut frozen_shores) = (0, 0);
         for (settings, graph) in PLANETS.iter() {
             let case = format!("seed {}", settings.seed);
-            let rows = check_land_of_a_planet(graph, &case);
+            let rows = check_land_of_a_planet(settings, graph, &case);
             assert!(rows.iter().all(|&count| count > 20), "{case}: {rows:?}");
             // The wind off the ice leaves these shores dry, of tundra: the snow needs none.
             let low = graph.regions.iter().filter(|r| height(r) < 0.02);
@@ -1194,8 +1480,9 @@ mod tests {
                 region.temperature < FREEZING && [Snow, Tundra].contains(&region.biome)
             };
             frozen_shores += usize::from(low.filter(frozen).count() > 0);
-            let calm = self::graph(windy_planet(settings.seed, 0.));
-            check_land_of_a_planet(&calm, &format!("{case}, no wind"));
+            let without_wind = windy_planet(settings.seed, 0.);
+            let calm = self::graph(without_wind);
+            check_land_of_a_planet(&without_wind, &calm, &format!("{case}, no wind"));
             let snow = |region: &&Region| region.biome == Snow;
             let low = calm.regions.iter().filter(|r| height(r) < 0.02);
             snowy_shores += usize::from(low.filter(snow).count() > 0);
@@ -1208,16 +1495,24 @@ mod tests {
         for (temperature, tilt) in [(0., 23.), (1., 23.), (0.5, 0.), (0.2, 90.), (0.5, 90.)] {
             for (settings, graph) in planets_under(temperature, tilt) {
                 let case = format!("seed {}, {temperature}, {tilt}°", settings.seed);
-                check_land_of_a_planet(&graph, &case);
+                check_land_of_a_planet(&settings, &graph, &case);
             }
         }
         // Whatever raises the planet.
         for seed in [1, 2, 3] {
-            let noise = graph(MapSettings {
+            let settings = MapSettings {
                 shape: MapShape::Planet,
                 ..seeded(seed)
-            });
-            check_land_of_a_planet(&noise, &format!("noise, seed {seed}"));
+            };
+            check_land_of_a_planet(&settings, &graph(settings), &format!("noise, seed {seed}"));
+        }
+        // The same distances in smaller cells.
+        for (size, seed) in [(128, 2), (192, 2)] {
+            let settings = MapSettings {
+                size,
+                ..windy_planet(seed, 0.7)
+            };
+            check_land_of_a_planet(&settings, &graph(settings), &format!("size {size}"));
         }
     }
 
@@ -1327,30 +1622,22 @@ mod tests {
             below(FREEZING),
             0.,
         ];
-        // The elevations go against the temperatures: they no longer count, but on the beach.
-        let lands = |coast| {
-            let lands = temperatures
-                .iter()
-                .enumerate()
-                .map(|(i, &temperature)| Region {
-                    temperature,
-                    ..land(1. - i as f32 / 8., 1., coast)
-                });
-            let mut graph = MapGraph {
-                regions: lands.collect(),
-                ..MapGraph::default()
-            };
-            assign_biomes(&mut graph, &PLANETS[0].0);
-            graph.regions.iter().map(|r| r.biome).collect::<Vec<_>>()
+        // The elevations go against the temperatures: they do not count.
+        let lands = temperatures
+            .iter()
+            .enumerate()
+            .map(|(i, &temperature)| Region {
+                temperature,
+                ..land(1. - i as f32 / 8., 1., false)
+            });
+        let mut graph = MapGraph {
+            regions: lands.collect(),
+            ..MapGraph::default()
         };
+        assign_biomes(&mut graph, &PLANETS[0].0);
+        let biomes: Vec<_> = graph.regions.iter().map(|r| r.biome).collect();
         let [hot, mild, cold, frozen] = [TropicalRainForest, TemperateRainForest, Taiga, Snow];
-        let inland = [hot, hot, mild, mild, cold, cold, frozen, frozen];
-        assert_eq!(lands(false), inland);
-        // The low coasts are beaches, unless they are frozen.
-        assert_eq!(
-            lands(true),
-            [hot, hot, mild, mild, Beach, Beach, frozen, frozen]
-        );
+        assert_eq!(biomes, [hot, hot, mild, mild, cold, cold, frozen, frozen]);
     }
 
     #[test]
@@ -1497,15 +1784,17 @@ mod tests {
     /// Rows of `DESIGN` a land may come from, from the coldest to the warmest: some biomes are
     /// in two of them. None for the rock and the lava of a volcano.
     fn possible_rows(region: &Region) -> Option<(usize, usize)> {
-        if region.biome == Beach {
-            return Some((1, 3));
+        if [Beach, Oasis].contains(&region.biome) {
+            return Some((2, 3));
         }
         // On a mountain, it is not in the column of its moisture.
         if region.biome == Snow {
             return Some((0, 0));
         }
-        let column = design_column(region);
-        let mut rows = (0..4).filter(|&row| planet_design(row, column) == region.biome);
+        // Its own column, or the driest one of a bank or around it.
+        let columns = [5, 4, 2].map(|driest| design_column(region).min(driest));
+        let from = |row| columns.map(|column| planet_design(row, column));
+        let mut rows = (0..4).filter(|&row| from(row).contains(&region.biome));
         let first = rows.next()?;
         Some((first, rows.last().unwrap_or(first)))
     }
@@ -1578,12 +1867,16 @@ mod tests {
                         let zones = [cold, warm].map(|r| design_row(r.temperature));
                         assert!(zones[1] >= zones[0], "{case}: {cold:?}, {warm:?}");
                         warmed += usize::from(zones[1] > zones[0]);
-                        // The biomes tell these zones, but those of the volcanoes.
+                        // The biomes tell the frost of the cell itself, but those of the
+                        // volcanoes; above it, they follow the climate around, as warm at least.
                         for (region, zone) in [(cold, zones[0]), (warm, zones[1])] {
-                            if let Some((coldest, warmest)) = possible_rows(region) {
-                                let told = (coldest..=warmest).contains(&zone);
-                                assert!(told, "{case}: {region:?}");
+                            if let Some((coldest, _)) = possible_rows(region) {
+                                assert_eq!(coldest == 0, zone == 0, "{case}: {region:?}");
                             }
+                        }
+                        let rows = [cold, warm].map(possible_rows);
+                        if let [Some((coldest, _)), Some((_, warmest))] = rows {
+                            assert!(warmest >= coldest, "{case}: {cold:?}, {warm:?}");
                         }
                     }
                 }
@@ -2124,7 +2417,9 @@ mod tests {
             (&lake, Lake, Ice),
             (&plain, Grassland, Grassland),
             (&plain, Beach, Beach),
+            (&plain, Oasis, Oasis),
             (&wet, Beach, Snow),
+            (&mountain, Oasis, Snow),
             (&wet, TropicalRainForest, Snow),
             (&mountain, SubtropicalDesert, Snow),
             (&volcano, Scorched, Scorched),
@@ -2244,6 +2539,286 @@ mod tests {
         for region in &graph(seeded(1)).regions {
             for date in [0., 0.3, 0.7] {
                 assert_eq!(biome_at(region, date), region.biome, "{region:?}");
+            }
+        }
+    }
+
+    /// Planets of the app at a size, one thread for each: the largest are slow to generate.
+    fn planets_of_size(size: u32, seeds: std::ops::RangeInclusive<u64>) -> Vec<MapGraph> {
+        std::thread::scope(|scope| {
+            let settings = seeds.map(|seed| MapSettings {
+                size,
+                local_wind_count: 6,
+                ..windy_planet(seed, 0.7)
+            });
+            let planets = settings.map(|settings| scope.spawn(move || graph(settings)));
+            let planets: Vec<_> = planets.collect();
+            planets.into_iter().map(|p| p.join().unwrap()).collect()
+        })
+    }
+
+    #[test]
+    fn the_climate_is_smoothed_over_the_land_only() {
+        // Two cells of land, one of ocean, then a single one: 2.25 passes at size 64.
+        let regions = [vec![1], vec![0, 2], vec![1, 3], vec![2]];
+        let values = [1., 0., 7., 5.];
+        let regions = regions.into_iter().zip(values).enumerate();
+        let regions = regions.map(|(id, (neighbors, moisture))| Region {
+            neighbors,
+            ..Region {
+                water: id == 2,
+                ocean: id == 2,
+                ..land(0.5, moisture, false)
+            }
+        });
+        let mut graph = MapGraph {
+            regions: regions.collect(),
+            ..MapGraph::default()
+        };
+        let smooth = Land::new(&graph, 1.);
+        assert_eq!(smooth.ids, [0, 1, 3]);
+        assert_eq!(smooth.passes, 2);
+        assert_eq!(smooth.smoothed(&graph, |r| r.moisture), [0.5, 0.5, 5.]);
+        // The ranks of the land, in the order of the ids when it is as wet.
+        smooth_moisture(&mut graph, 1.);
+        let moistures: Vec<_> = graph.regions.iter().map(|r| r.moisture).collect();
+        assert_eq!(moistures, [0., 0.5, 7., 1.]);
+    }
+
+    #[test]
+    fn the_climate_is_smoothed_as_far_at_every_size() {
+        // A planet without any water: what a single cell gives to the others spreads around it.
+        for size in [64, 128, 192] {
+            let settings = MapSettings {
+                size,
+                sea_level: 0.,
+                ..windy_planet(1, 0.)
+            };
+            let graph = graph(settings);
+            let land = Land::new(&graph, settings.cell_side());
+            let mut squares = vec![];
+            for &from in land.ids.iter().step_by(land.ids.len() / 50) {
+                let site = graph.regions[from].site;
+                let given = land.smoothed(&graph, |r| f32::from(r.site == site));
+                let total: f32 = given.iter().sum();
+                let given = land.ids.iter().zip(&given);
+                let given = given
+                    .map(|(&id, given)| given * (graph.regions[id].site - site).norm_squared());
+                squares.push(given.sum::<f32>() / total);
+            }
+            let reach = (squares.iter().sum::<f32>() / squares.len() as f32).sqrt();
+            println!("size {size}: {reach:.2} units from {} cells", squares.len());
+            // The two whole passes of size 64 fall a little short.
+            assert!((1.25..1.6).contains(&reach), "size {size}: {reach} units");
+        }
+    }
+
+    #[test]
+    fn the_moisture_of_the_land_of_a_planet_is_spread_evenly() {
+        for (settings, graph) in PLANETS.iter() {
+            let mut moistures: Vec<_> = land_regions(graph).iter().map(|r| r.moisture).collect();
+            moistures.sort_by(f32::total_cmp);
+            let last = (moistures.len() - 1) as f32;
+            let expected: Vec<_> = (0..moistures.len())
+                .map(|rank| rank as f32 / last)
+                .collect();
+            assert_close(&moistures, &expected, &format!("seed {}", settings.seed));
+        }
+    }
+
+    /// Number of regions of each patch of land of a single biome, the beaches left aside.
+    fn patches(graph: &MapGraph) -> Vec<usize> {
+        let mut left: Vec<_> = graph
+            .regions
+            .iter()
+            .map(|r| r.is_land() && r.biome != Beach)
+            .collect();
+        let mut patches = vec![];
+        for id in 0..left.len() {
+            let mut stack = vec![id];
+            let mut cells = 0;
+            while let Some(id) = stack.pop() {
+                if !std::mem::take(&mut left[id]) {
+                    continue;
+                }
+                cells += 1;
+                let region = &graph.regions[id];
+                let around = region.neighbors.iter().copied();
+                stack.extend(around.filter(|&n| graph.regions[n].biome == region.biome));
+            }
+            if cells > 0 {
+                patches.push(cells);
+            }
+        }
+        patches
+    }
+
+    #[test]
+    fn a_planet_has_few_small_patches() {
+        // Before the climate was smoothed, 257 patches on average, and 8.6 % of the land in
+        // those under 2 square units: 8 cells at this size.
+        let (mut count, mut small, mut land) = (0, 0, 0);
+        let planets = planets_of_size(128, 1..=8);
+        for graph in &planets {
+            let patches = patches(graph);
+            count += patches.len();
+            small += patches.iter().filter(|&&cells| cells < 8).sum::<usize>();
+            land += land_regions(graph).len();
+        }
+        let count = count as f32 / planets.len() as f32;
+        let small = small as f32 / land as f32;
+        println!("{count} patches, {small:.3} of the land in small ones");
+        assert!(count < 200., "{count} patches");
+        assert!(small < 0.065, "{small} of the land in small patches");
+    }
+
+    #[test]
+    fn the_banks_are_green_whatever_the_wind() {
+        const HOT: [Biome; 3] = [TropicalSeasonalForest, TropicalRainForest, Oasis];
+        const MILD: [Biome; 3] = [TemperateDeciduousForest, TemperateRainForest, Oasis];
+        const COLD: [Biome; 2] = [Shrubland, Taiga];
+        let green = [&HOT[..], &MILD, &COLD].concat();
+        let cases = [(64, 0.), (64, 0.7), (64, 1.), (128, 0.7), (192, 1.)];
+        for (size, wind) in cases {
+            let (mut banks, mut oases, mut planets) = (0, 0, 0);
+            for seed in 1..=8 {
+                let settings = MapSettings {
+                    size,
+                    ..windy_planet(seed, wind)
+                };
+                let graph = graph(settings);
+                let case = format!("size {size}, wind {wind}, seed {seed}");
+                let volcanic = volcanic_cells(&graph);
+                let [width, _] = bank_cells(size);
+                let steps = steps_from_water(&graph, width - 1);
+                let before = oases;
+                for (id, region) in graph.regions.iter().enumerate() {
+                    if steps[id].is_none() || volcanic[id] {
+                        assert_ne!(region.biome, Oasis, "{case}: {region:?}");
+                        continue;
+                    }
+                    banks += 1;
+                    assert!(green.contains(&region.biome), "{case}: {region:?}");
+                    // Neither the snow nor the forests: only where the land is the driest.
+                    let oasis = region.biome == Oasis;
+                    assert!(!oasis || region.moisture < 1. / 6., "{case}: {region:?}");
+                    oases += usize::from(oasis);
+                }
+                planets += usize::from(oases > before);
+            }
+            println!("size {size}, wind {wind}: {oases} oases of {banks} banks, {planets} planets");
+            assert!(banks > 500, "size {size}, wind {wind}: {banks} banks");
+            // Without rain, nothing is wetter than the banks: none would be a desert.
+            assert_eq!(wind == 0., oases == 0, "size {size}, wind {wind}: {oases}");
+        }
+    }
+
+    #[test]
+    fn the_beaches_are_chosen() {
+        /// A coast next to some inland, as low, flat and mild as a beach needs.
+        const COAST: usize = 0;
+        const INLAND: usize = 1;
+        let settings = PLANETS[0].0;
+        let biome = |change: &dyn Fn(&mut MapGraph)| {
+            let green = |coast, neighbors| Region {
+                temperature: 0.72,
+                neighbors,
+                ..land(0.5, 0.4, coast)
+            };
+            let high = Region {
+                temperature: 0.72,
+                ..land(0.9, 0.4, false)
+            };
+            let mut graph = MapGraph {
+                regions: vec![
+                    green(true, vec![1]),
+                    green(false, vec![0]),
+                    high.clone(),
+                    high,
+                ],
+                corners: vec![Corner::default()],
+                ..MapGraph::default()
+            };
+            change(&mut graph);
+            assign_biomes(&mut graph, &settings);
+            graph.regions[COAST].biome
+        };
+        let warm = |temperature: f32| {
+            move |graph: &mut MapGraph| {
+                for region in &mut graph.regions {
+                    region.temperature = temperature;
+                }
+            }
+        };
+        assert_eq!(biome(&|_| ()), Beach);
+        assert_eq!(biome(&warm(0.8)), Beach);
+        // Too cold, then frozen.
+        assert_eq!(biome(&warm(0.69)), Shrubland);
+        assert_eq!(biome(&warm(FREEZING - 0.01)), Tundra);
+        // Not on the coast, then an islet without any inland.
+        assert_eq!(biome(&|g| g.regions[COAST].coast = false), Grassland);
+        assert_eq!(biome(&|g| g.regions[INLAND].coast = true), Grassland);
+        // By a rainforest, but not by any other forest.
+        let wet = |moisture| move |g: &mut MapGraph| g.regions[COAST].moisture = moisture;
+        assert_eq!(biome(&wet(1.)), TemperateRainForest);
+        assert_eq!(biome(&wet(0.6)), Beach);
+        // By a river.
+        let river = |g: &mut MapGraph| {
+            g.regions[COAST].corners = vec![0];
+            g.corners[0].river_flow = 1;
+        };
+        assert_eq!(biome(&river), TemperateDeciduousForest);
+        // Steep, on both sides of the limit, then a high coast.
+        let rise = |rise: f32| move |g: &mut MapGraph| g.regions[INLAND].elevation = 0.5 + rise;
+        assert_eq!(biome(&rise(0.149)), Beach);
+        assert_eq!(biome(&rise(0.151)), Grassland);
+        let raised = |g: &mut MapGraph| {
+            g.regions[COAST].elevation = 0.95;
+            g.regions[INLAND].elevation = 0.95;
+        };
+        assert_eq!(biome(&raised), Grassland);
+    }
+
+    #[test]
+    fn the_beaches_keep_their_share_of_the_coasts() {
+        for size in [64, 128, 192] {
+            let (mut beaches, mut coasts, mut land) = (0, 0, 0);
+            for graph in planets_of_size(size, 1..=8) {
+                let regions = land_regions(&graph);
+                land += regions.len();
+                coasts += regions.iter().filter(|r| r.coast).count();
+                beaches += regions.iter().filter(|r| r.biome == Beach).count();
+            }
+            let of_coasts = beaches as f32 / coasts as f32;
+            let of_land = beaches as f32 / land as f32;
+            println!("size {size}: {of_coasts:.3} of the coasts, {of_land:.3} of the land");
+            // All the low coasts had one before: 78 % of them, and 16.8 % of the land at 128.
+            assert!(
+                (0.25..0.32).contains(&of_coasts),
+                "size {size}: {of_coasts}"
+            );
+            if size == 128 {
+                assert!((0.06..0.08).contains(&of_land), "{of_land} of the land");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shape_has_its_biomes() {
+        assert_eq!(Biome::on(MapShape::Flat).count(), 17);
+        assert_eq!(Biome::on(MapShape::Planet).count(), 18);
+        let mut maps: Vec<_> = SEEDS
+            .map(|seed| (MapShape::Flat, graph(seeded(seed))))
+            .collect();
+        maps.extend(
+            PLANETS
+                .iter()
+                .map(|(_, graph)| (MapShape::Planet, graph.clone())),
+        );
+        for (shape, graph) in maps {
+            let offered: Vec<_> = Biome::on(shape).collect();
+            for region in graph.regions.iter().filter(|r| r.in_map) {
+                assert!(offered.contains(&region.biome), "{shape:?}: {region:?}");
             }
         }
     }
