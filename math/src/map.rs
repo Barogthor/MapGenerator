@@ -716,9 +716,9 @@ mod tests {
     #[test]
     fn the_planets_keep_their_climate() {
         for (seed, expected) in [
-            (1, 0xa015_8b63_7f7b_dad5),
-            (42, 0x15c8_5a28_fcef_0059),
-            (12345, 0x5da2_8876_093b_7c20),
+            (1, 0x9064_bf3a_23bb_4a75),
+            (42, 0x6393_923c_c1fb_8513),
+            (12345, 0xb5da_7692_5ace_81dc),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let graph = new_map(boundary, windy(seed, MapShape::Planet)).graph;
@@ -778,9 +778,9 @@ mod tests {
     #[test]
     fn the_planets_keep_their_local_winds() {
         for (seed, expected) in [
-            (1, 0xb32d_74db_b6c4_f3a3),
-            (42, 0x850b_bd9c_2860_d65e),
-            (12345, 0x49bd_c6ec_ee27_0f05),
+            (1, 0x7ebd_53c1_44f3_6a45),
+            (42, 0x1f8c_3304_2c0f_7a14),
+            (12345, 0x6285_2e34_8a31_13d9),
         ] {
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let settings = MapSettings {

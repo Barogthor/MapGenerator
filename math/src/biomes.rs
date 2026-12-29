@@ -1410,7 +1410,8 @@ mod tests {
         let volcanic = volcanic_cells(graph);
         let temperatures = graph.regions.iter().map(|r| r.temperature).collect();
         let temperatures = means_around(graph, settings.size, Region::is_land, temperatures);
-        // How much the land rises within one unit of the coast, smoothed along it.
+        // How much the land rises within one unit of the coast, that beyond a narrow water
+        // included, smoothed along it.
         let rises = graph.regions.iter().enumerate().map(|(id, region)| {
             if !region.coast {
                 return 0.;
@@ -1418,15 +1419,13 @@ mod tests {
             let mut near = vec![id];
             for _ in 0..settings.size / 64 {
                 let around = near.iter().flat_map(|&id| &graph.regions[id].neighbors);
-                let around: Vec<_> = around
-                    .copied()
-                    .filter(|&id| graph.regions[id].is_land())
-                    .collect();
+                let around: Vec<_> = around.copied().collect();
                 near.extend(around);
                 near.sort_unstable();
                 near.dedup();
             }
-            let elevations = near.iter().map(|&id| graph.regions[id].elevation);
+            let near = near.iter().map(|&id| &graph.regions[id]);
+            let elevations = near.filter(|r| r.is_land()).map(|r| r.elevation);
             elevations.clone().fold(f32::MIN, f32::max) - elevations.fold(f32::MAX, f32::min)
         });
         let rises = means_around(graph, settings.size, |r| r.coast, rises.collect());
