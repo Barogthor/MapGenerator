@@ -622,7 +622,7 @@ fn show_biome_legend(ui: &mut Ui, shown: MapShape) {
     ui.separator();
     ui.label("Biomes");
     // Down the first column, then down the second one: a single one leaves the window.
-    let biomes: Vec<_> = Biome::on(shown).collect();
+    let biomes: Vec<_> = Biome::offered(shown).collect();
     let rows = biomes.len().div_ceil(2);
     Grid::new("biomes").num_columns(2).show(ui, |ui| {
         for row in 0..rows {
@@ -971,7 +971,7 @@ mod tests {
                         ..State::default()
                     })
                 });
-            let offered: Vec<_> = Biome::on(shown).collect();
+            let offered: Vec<_> = Biome::offered(shown).collect();
             for biome in Biome::ALL {
                 let label = biome_label(biome);
                 for other in [&plates, &elevation] {
@@ -1670,7 +1670,7 @@ mod tests {
                         assert!(height(&shapes, "Freezing point").is_some(), "{case}");
                     }
                     if offered && view == View::Biomes {
-                        for biome in Biome::on(shown) {
+                        for biome in Biome::offered(shown) {
                             let row = height(&shapes, biome_label(biome));
                             assert!(row.is_some(), "{case}: no legend for {biome:?}");
                         }
@@ -1825,7 +1825,7 @@ mod tests {
                     assert!((gap - step).abs() < 4., "{case}: {rows:?}");
                 }
                 let mut last: Vec<_> = match view.on(shown) {
-                    View::Biomes => Biome::on(shown).map(biome_label).collect(),
+                    View::Biomes => Biome::offered(shown).map(biome_label).collect(),
                     View::Plates => [true, false].map(volcano_label).to_vec(),
                     View::Temperature => vec!["Freezing point"],
                     View::Elevation => vec![],
