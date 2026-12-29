@@ -110,6 +110,13 @@ const SETTLED: f64 = 1e-12;
 /// planets of size 64, 130 on the slowest, and 180 at size 512.
 const MAX_STEPS: usize = 500;
 
+/// Share of the lengths of two vectors under which their product counts as null, where the
+/// method of the settled air divides by it: it reaches 5e-12 on the planets.
+const BREAKDOWN: f64 = 1e-14;
+
+/// Change of the air in a pass over which the method of the settled air has failed.
+const UNSETTLED: f64 = 1e-9;
+
 /// Distance from its center at which a local wind has died out, in degrees around the planet.
 const LOCAL_REACH: f32 = 40.;
 
@@ -268,9 +275,9 @@ fn air_after((crossings, links): &Crossings, mut air: Vec<f32>, passes: usize) -
 /// one: where endless passes would lead, more than 20,000 of them over some ice. A pass being
 /// linear, this air is the solution of a linear system, found by the method of the stabilized
 /// biconjugate gradients (BiCGSTAB), which starts again from the air it reached whenever it
-/// breaks down. The ice that no other air reaches keeps its own. Should the method fail, the
-/// air is that of the usual passes.
-fn settled_air(around: &Crossings, air: &[f32]) -> Vec<f32> {
+/// breaks down, or nearly. The ice that no other air reaches keeps its own. Should a pass
+/// still change the air it found, the air is that of the usual passes.
+fn settled_air(around: &Crossings, first: &[f32]) -> Vec<f32> {
     let (crossings, links) = around;
     // The shares of the upwind neighbors add up to 1 again in double precision: over the ice,
     // the error of the single one would count as a leak.
@@ -297,12 +304,16 @@ fn settled_air(around: &Crossings, air: &[f32]) -> Vec<f32> {
     };
     let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
 
-    let first = air;
+    // Whether the method cannot divide by the product of two vectors.
+    let null = |product: f64, a: &[f64], b: &[f64]| {
+        !product.is_normal() || product.abs() < BREAKDOWN * (dot(a, a) * dot(b, b)).sqrt()
+    };
+
     let mut air: Vec<_> = first.iter().map(|&air| f64::from(air)).collect();
     // What a pass would still change; the other names are those of the method.
     let mut left = vec![0.; air.len()];
     pass(&air, 1., &mut left);
-    let (mut along, mut across) = (left.clone(), left.clone());
+    let (mut along, mut across) = (vec![0.; air.len()], vec![0.; air.len()]);
     let mut shadow = left.clone();
     let mut direction = left.clone();
     let mut rho = dot(&shadow, &left);
@@ -312,7 +323,7 @@ fn settled_air(around: &Crossings, air: &[f32]) -> Vec<f32> {
         }
         pass(&direction, 0., &mut along);
         let pivot = dot(&shadow, &along);
-        if !rho.is_normal() || !pivot.is_normal() {
+        if null(rho, &shadow, &left) || null(pivot, &shadow, &along) {
             // The method broke down: it starts again from the air it reached.
             shadow.clone_from(&left);
             direction.clone_from(&left);
@@ -339,7 +350,10 @@ fn settled_air(around: &Crossings, air: &[f32]) -> Vec<f32> {
             *direction = left[i] + beta * (*direction + omega * along[i]);
         }
     }
-    if air.iter().any(|air| !air.is_finite()) {
+    // What a pass really changes, which the method only follows: a number that is not one
+    // counts as a change.
+    pass(&air, 1., &mut left);
+    if !left.iter().all(|left| left.abs() < UNSETTLED) {
         return air_after(around, first.to_vec(), PASSES);
     }
     // Over the ice that the air hardly leaves, it may end up slightly out of its bounds.
@@ -1247,10 +1261,50 @@ mod tests {
             }
             let around = (crossings, links);
             let air = settled_air(&around, &first);
-            assert!(
-                air.iter().all(|air| air.is_finite()),
-                "case {case}: {air:?}"
-            );
+            // Finite air proves nothing: it has settled once a pass more leaves it as it is.
+            let next = air_after(&around, air.clone(), 1);
+            let change = next.iter().zip(&air).map(|(next, air)| (next - air).abs());
+            let change = change.fold(0., f32::max);
+            assert!(change < 1e-4, "case {case}: {air:?} changes by {change}");
+        }
+    }
+
+    #[test]
+    fn the_air_settles_near_a_breakdown() {
+        // A loop where the method divides by nearly nothing at its 25th step, without breaking
+        // down: the air went up to 2e17 there, and came back wrong.
+        let crossing = |region, kept, gained, upwind| Crossing {
+            region,
+            upwind,
+            distance: 1.,
+            kept,
+            gained,
+        };
+        let crossings = vec![
+            crossing(0, 1., 0., 0..1),
+            crossing(1, 0.549_819_8, 0., 1..3),
+            crossing(2, 0.856_179_2, 0., 3..5),
+            crossing(3, 1., 0., 5..6),
+            crossing(4, 1., 0., 6..7),
+            crossing(5, 0.604_527_35, 0.395_472_65, 7..9),
+        ];
+        let links = vec![
+            (1, 1.),
+            (2, 0.682_749_87),
+            (0, 0.317_250_13),
+            (5, 0.408_843_5),
+            (5, 0.591_156_54),
+            (5, 1.),
+            (0, 1.),
+            (2, 0.470_001_58),
+            (2, 0.529_998_4),
+        ];
+        let around = (crossings, links);
+        let first = [0., 0., 0., 0., 0., 1.];
+        let air = settled_air(&around, &first);
+        let passes = air_after(&around, first.to_vec(), 200_000);
+        for (air, passes) in air.iter().zip(&passes) {
+            assert!((air - passes).abs() < 1e-3, "{air:?}, not {passes:?}");
         }
     }
 

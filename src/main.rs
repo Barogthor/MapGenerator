@@ -245,8 +245,7 @@ impl App {
             Drawing::Ground(ground) => context.pipelines.upload_ground(&self.display, ground),
         }
         context.map = built.map;
-        context.ui_state.shown = context.map.settings().shape;
-        context.ui_state.currents = !context.map.graph().currents.is_empty();
+        context.ui_state.show(&context.map);
         context.drawn = built.look;
         self.window.request_redraw();
     }

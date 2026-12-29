@@ -719,8 +719,7 @@ mod tests {
     }
 
     /// The expected planets have 6 local winds, as in the app. They were generated with those
-    /// of `the_planets_keep_their_climate`, and changed for the same reason, then once the air
-    /// of the local winds settled within 1e-12 a pass instead of 1e-7.
+    /// of `the_planets_keep_their_climate`, and changed for the same reason.
     #[test]
     fn the_planets_keep_their_local_winds() {
         for (seed, expected) in [

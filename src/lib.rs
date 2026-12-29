@@ -11,7 +11,7 @@ use math::boundaries::BoundaryKind;
 use math::climate::{Season, FREEZING, SUNLIGHTS, TEMPERATURES, TEMPERATURE_SCALE, TILTS};
 use math::color::PresetColors;
 use math::erosion::EROSIONS;
-use math::map::{DistanceFn, MapSettings, MapShape, ReliefSource, ReshapingFn, MAP_SIZES};
+use math::map::{DistanceFn, Map, MapSettings, MapShape, ReliefSource, ReshapingFn, MAP_SIZES};
 use math::plates::{CONTINENT_SHARES, PLATE_COUNTS};
 use math::tectonics::{EPOCHS, ITERATIONS};
 use math::volcanoes::{HOTSPOT_COUNTS, VOLCANO_SHARES};
@@ -185,6 +185,12 @@ impl Default for State {
 }
 
 impl State {
+    /// Takes note of the `Map` put on display: its shape, and whether it has currents.
+    pub fn show(&mut self, map: &Map) {
+        self.shown = map.settings().shape;
+        self.currents = !map.graph().currents.is_empty();
+    }
+
     /// Returns the `Look` asked for a map of a given `MapShape`: a view it does not offer is
     /// the default one, and a season that changes nothing is the year.
     pub fn look(&self, shape: MapShape) -> Look {
@@ -1743,6 +1749,26 @@ mod tests {
         let ratio = (mark.x - left) / width;
         assert!((ratio - 0.490_91).abs() < 0.005, "the mark is at {ratio}");
         assert!(mark.x > left && mark.x < left + width);
+    }
+
+    #[test]
+    fn the_state_notes_the_map_on_display() {
+        use math::glm::Vec2;
+        let shown = |shape, sea_level| {
+            let boundary = math::Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let settings = MapSettings {
+                shape,
+                sea_level,
+                ..MapSettings::default()
+            };
+            let mut state = State::default();
+            state.show(&math::map::new_map(boundary, settings));
+            (state.shown, state.currents)
+        };
+        // Currents on a planet with an ocean alone.
+        assert_eq!(shown(MapShape::Planet, 0.5), (MapShape::Planet, true));
+        assert_eq!(shown(MapShape::Planet, 0.), (MapShape::Planet, false));
+        assert_eq!(shown(MapShape::Flat, 0.5), (MapShape::Flat, false));
     }
 
     #[test]

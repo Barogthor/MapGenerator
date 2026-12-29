@@ -58,9 +58,9 @@ fn facet(points: [Vec3; 3], color: [f32; 3]) -> Facet {
 /// outlines lie exactly on the ground, along the same irregular edges, with the arrows of its
 /// winds, none on a planet generated without wind.
 pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
-    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
+    let (globe, ground) = globe_of(map, look);
     MapMesh {
-        ground: globe.ground(|region| look.view.color(region, look.season, map.settings())),
+        ground,
         layers: globe.layers(look.view, map.cell_side()),
         sites: globe.sites(),
         outlines: globe.outlines(),
@@ -73,8 +73,7 @@ pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
 
 /// Builds what a `Look` changes in the `globe_mesh` of a planet, as a `MapColors`.
 pub fn globe_colors(map: &Map, look: Look) -> MapColors {
-    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
-    let ground = globe.ground(|region| look.view.color(region, look.season, map.settings()));
+    let (globe, ground) = globe_of(map, look);
     MapColors {
         ground: ground.vertices,
         layers: globe.layers(look.view, map.cell_side()),
@@ -84,9 +83,15 @@ pub fn globe_colors(map: &Map, look: Look) -> MapColors {
 /// Builds what a season alone changes in the `globe_mesh` of a planet: the vertices of its
 /// ground, as a `Vec<VertexColor>`. What lies on it stays.
 pub fn globe_ground(map: &Map, look: Look) -> Vec<VertexColor> {
+    globe_of(map, look).1.vertices
+}
+
+/// Raises the planet of a `Map` as a `Globe`, with its ground in the colors of a `Look`, as an
+/// `IndexedMesh`.
+fn globe_of(map: &Map, look: Look) -> (Globe<'_>, IndexedMesh) {
     let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
     let ground = globe.ground(|region| look.view.color(region, look.season, map.settings()));
-    ground.vertices
+    (globe, ground)
 }
 
 /// Draws the wind of a planet: `WIND_ARROWS` arrows of the same length, as `Facet`s, where each
@@ -1309,7 +1314,7 @@ pub(crate) mod tests {
             let regions = &map.graph().regions;
             for season in Season::ALL {
                 // Neither the ground, the rivers nor the marks of the volcanoes move.
-                for view in [View::Biomes, View::Plates] {
+                for view in [View::Biomes, View::Plates, View::Temperature] {
                     let year = MapMesh::new(&map, Look::new(view, false));
                     let look = Look {
                         season,

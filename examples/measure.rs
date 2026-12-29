@@ -25,7 +25,7 @@ use math::currents::assign_currents;
 use math::glm::Vec2;
 use math::map::{new_map, Map, MapSettings, MapShape};
 use math::Boundary;
-use MapGenerator::background::{Drawing, Job, Worker};
+use MapGenerator::background::{Drawing, Job, Part, Worker};
 use MapGenerator::mesh::{MapColors, MapMesh};
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::view::{Look, View};
@@ -304,8 +304,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
             map: map.clone(),
             settings: Some(settings),
             look: Look::default(),
-            colors_only: false,
-            ground_only: false,
+            part: Part::Whole,
         };
         let start = Instant::now();
         worker.start(job, || ());

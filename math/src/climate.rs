@@ -734,7 +734,8 @@ pub(crate) mod tests {
                     (middle - year).abs() < 1e-5,
                     "seed {seed}: {middle}, {year}"
                 );
-                // Nothing at the equator, but something away from it, even at sea.
+                // Nothing at the equator, but something away from it, even at sea: 0.011 there
+                // under this tilt, too close to 0.01 for the rounding.
                 let gap = warm - year;
                 assert!(gap > 0.005 * sin_latitude.abs(), "seed {seed}: {gap}");
                 largest = largest.max(gap);

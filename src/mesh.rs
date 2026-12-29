@@ -85,8 +85,8 @@ pub struct MapMesh {
     pub winds: Vec<VertexColor>,
 }
 
-/// What a `View` or a season alone changes in a `MapMesh`: the map and the display stay the
-/// same.
+/// What a `View` alone changes in a `MapMesh`: the map and the display stay the same. The
+/// season of a planet in the same view changes less, see `globe_ground`.
 pub struct MapColors {
     /// Vertices of `MapMesh::ground`, whose indices do not change.
     pub ground: Vec<VertexColor>,
