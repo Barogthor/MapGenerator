@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use crate::climate::{Season, FREEZING};
+use crate::climate::FREEZING;
 use crate::color::RGB;
 use crate::graph::{MapGraph, Region};
 use crate::map::{MapSettings, MapShape};
@@ -305,12 +305,11 @@ fn is_snowy(region: &Region) -> bool {
 }
 
 impl Region {
-    /// Returns the `Biome` at a `Season`: that of the year, but for what freezes or thaws in
-    /// between. The water turns to ice and back, the snow covers the land it would cover over a
-    /// frozen year and leaves tundra. The vegetation, the rock and the lava stay.
-    pub fn biome_at(&self, season: Season) -> Biome {
-        let frozen = self.temperature_at(season) < FREEZING;
-        // Always the case over the year, and on a flat map.
+    /// Returns the `Biome` at a time of the year when the region is `frozen: bool` or not: that
+    /// of the year, but for what freezes or thaws in between. The water turns to ice and back,
+    /// the snow covers the land it would cover over a frozen year and leaves tundra. The
+    /// vegetation, the rock and the lava stay.
+    pub fn biome_when(&self, frozen: bool) -> Biome {
         if frozen == (self.temperature < FREEZING) {
             return self.biome;
         }
@@ -389,7 +388,7 @@ fn cover_volcanoes(graph: &mut MapGraph) {
 mod tests {
     use super::Biome::*;
     use super::*;
-    use crate::climate::tests::{height, latitude, under, PLANETS};
+    use crate::climate::tests::{height, latitude, summer_of, under, PLANETS};
     use crate::currents::assign_currents;
     use crate::graph::Corner;
     use crate::map::{new_map, region_color, MapSettings, ReshapingFn};
@@ -1923,9 +1922,17 @@ mod tests {
         }
     }
 
-    /// Both solstices, with the sign of the latitudes whose winter it is.
-    const SOLSTICES: [(Season, f32); 2] =
-        [(Season::NorthernSummer, -1.), (Season::NorthernWinter, 1.)];
+    /// The warmest and the coldest dates of a region in the north, with the sign of the latitudes
+    /// whose winter it is.
+    fn extremes_of(region: &Region) -> [(f32, f32); 2] {
+        let summer = summer_of(region);
+        [(summer, -1.), (summer - 0.5, 1.)]
+    }
+
+    /// The biome of a region at a date.
+    fn biome_at(region: &Region, date: f32) -> Biome {
+        region.biome_when(region.temperature_at(date) < FREEZING)
+    }
 
     /// Tells whether a region is in the hemisphere of a sign.
     fn in_hemisphere(region: &Region, sign: f32) -> bool {
@@ -1954,13 +1961,12 @@ mod tests {
             for (settings, graph) in planets_under(temperature, tilt) {
                 let case = format!("seed {}, {temperature}, {tilt}°", settings.seed);
                 for region in graph.regions.iter().filter(|r| r.water) {
-                    assert_eq!(region.biome_at(Season::Year), region.biome, "{case}");
-                    for (season, _) in SOLSTICES {
-                        let frozen = region.temperature_at(season) < FREEZING;
+                    for (date, _) in extremes_of(region) {
+                        let frozen = region.temperature_at(date) < FREEZING;
                         let liquid = if region.ocean { Ocean } else { Lake };
                         let expected = if frozen { Ice } else { liquid };
-                        let biome = region.biome_at(season);
-                        assert_eq!(biome, expected, "{case}, {season:?}: {region:?}");
+                        let biome = biome_at(region, date);
+                        assert_eq!(biome, expected, "{case}, {date}: {region:?}");
                         let thawed = region.biome == Ice && !frozen;
                         let froze = region.biome != Ice && frozen;
                         if region.ocean {
@@ -1989,20 +1995,28 @@ mod tests {
             // Cells of the ocean beyond 80°, and those still frozen in summer.
             let (mut polar, mut kept, mut bare) = (0, 0, 0);
             for graph in planets_with_local_winds(local_wind_count) {
-                for (i, (winter, sign)) in SOLSTICES.into_iter().enumerate() {
-                    let (summer, _) = SOLSTICES[1 - i];
+                // The whole ocean is as late: a single date is the warmest of a hemisphere.
+                let ocean = graph.regions.iter().find(|r| r.ocean).unwrap();
+                let extremes = extremes_of(ocean);
+                for (i, (winter, sign)) in extremes.into_iter().enumerate() {
+                    let (summer, _) = extremes[1 - i];
                     let ocean = graph.regions.iter().filter(|r| r.ocean);
                     let ocean: Vec<_> = ocean.filter(|r| in_hemisphere(r, sign)).collect();
-                    let ice = |season, from: f32| {
-                        let ice = ocean.iter().filter(|r| r.biome_at(season) == Ice);
+                    // Over the year without any date.
+                    let ice = |date: Option<f32>, from: f32| {
+                        let ice = ocean.iter().filter(|r| match date {
+                            Some(date) => biome_at(r, date) == Ice,
+                            None => r.biome == Ice,
+                        });
                         let latitudes = ice.map(|r| latitude(r)).filter(|&l| l > from);
                         latitudes.collect::<Vec<_>>()
                     };
-                    let [cold, mean, warm] = [winter, Season::Year, summer]
-                        .map(|season| ice(season, 0.).into_iter().fold(90., f32::min));
+                    let [winter, summer] = [winter, summer].map(Some);
+                    let [cold, mean, warm] = [winter, None, summer]
+                        .map(|date| ice(date, 0.).into_iter().fold(90., f32::min));
                     assert!(cold <= mean && mean <= warm, "{cold}, {mean}, {warm}");
                     // Where the ocean has ice over the year, the winter brings more of it.
-                    let [more, usual] = [winter, Season::Year].map(|season| ice(season, 0.).len());
+                    let [more, usual] = [winter, None].map(|date| ice(date, 0.).len());
                     assert!(more > usual || usual == 0, "{more} cells of ice, {usual}");
                     winters.push(cold);
                     years.push(mean);
@@ -2046,11 +2060,11 @@ mod tests {
                     if region.water {
                         continue;
                     }
-                    for (season, _) in SOLSTICES {
-                        let biome = region.biome_at(season);
-                        let freezes = region.temperature_at(season) < FREEZING;
+                    for (date, _) in extremes_of(region) {
+                        let biome = biome_at(region, date);
+                        let freezes = region.temperature_at(date) < FREEZING;
                         let changes = freezes != (region.temperature < FREEZING);
-                        let case = format!("{case}, {season:?}: {region:?}");
+                        let case = format!("{case}, {date}: {region:?}");
                         if volcanic[id] {
                             assert!([Scorched, Lava].contains(&region.biome), "{case}");
                             assert_eq!(biome, region.biome, "{case}");
@@ -2091,6 +2105,12 @@ mod tests {
     #[test]
     fn a_season_changes_a_biome_across_the_freezing_point_only() {
         const COLD: f32 = FREEZING - 0.01;
+        // Its biome in the mean of the year, then on the warmest and the coldest dates of the north.
+        let over_the_year = |region: &Region| {
+            let dates = extremes_of(region).map(|(date, _)| biome_at(region, date));
+            let mean = region.biome_when(region.temperature < FREEZING);
+            [mean, dates[0], dates[1]]
+        };
         let green = |mountain, moisture| Region {
             mountain,
             ..land(0.6, moisture, false)
@@ -2116,15 +2136,13 @@ mod tests {
                 biome: warm,
                 ..region.clone()
             };
-            let actual = Season::ALL.map(|season| region.biome_at(season));
-            assert_eq!(actual, [warm, warm, cold], "{region:?}");
-            // In the south, at the other solstice.
+            assert_eq!(over_the_year(&region), [warm, warm, cold], "{region:?}");
+            // In the south, at the other end of the year.
             let south = Region {
                 seasonal_gap: -0.01,
                 ..region
             };
-            let actual = Season::ALL.map(|season| south.biome_at(season));
-            assert_eq!(actual, [warm, cold, warm], "{south:?}");
+            assert_eq!(over_the_year(&south), [warm, cold, warm], "{south:?}");
         }
         // Its biome over a frozen year, then at a season without frost.
         for (region, cold, warm) in [
@@ -2142,8 +2160,7 @@ mod tests {
                 biome: cold,
                 ..region.clone()
             };
-            let actual = Season::ALL.map(|season| region.biome_at(season));
-            assert_eq!(actual, [cold, warm, cold], "{region:?}");
+            assert_eq!(over_the_year(&region), [cold, warm, cold], "{region:?}");
         }
         // Water right on the freezing point is open, at a season as over the year.
         let exact = Region {
@@ -2151,11 +2168,14 @@ mod tests {
             biome: Ocean,
             ..ocean
         };
-        assert_eq!(Season::ALL.map(|s| exact.biome_at(s)), [Ocean; 3]);
+        assert_eq!(over_the_year(&exact), [Ocean; 3]);
     }
 
     #[test]
     fn a_strong_tilt_brings_snowy_winters() {
+        /// The same dates everywhere, two months after the solstices, with the sign of the
+        /// latitudes whose winter it is: the snow is judged on what the globe shows at once.
+        const DATES: [(f32, f32); 2] = [(0.5 + 1. / 6., -1.), (1. / 6., 1.)];
         // Without any local wind, then with those of the app, whose currents move the cold.
         for local_wind_count in [0, 6] {
             // Land under the snow, then all of it, of the hemispheres in winter and in summer.
@@ -2171,12 +2191,12 @@ mod tests {
                 assign_currents(&mut graph, &settings);
                 let graph = under(&graph, settings);
                 for region in land_regions(&graph) {
-                    for (season, sign) in SOLSTICES {
+                    for (date, sign) in DATES {
                         let of_season = match in_hemisphere(region, sign) {
                             true => &mut winter,
                             false => &mut summer,
                         };
-                        of_season[0] += usize::from(region.biome_at(season) == Snow);
+                        of_season[0] += usize::from(biome_at(region, date) == Snow);
                         of_season[1] += 1;
                     }
                     year[0] += usize::from(region.biome == Snow);
@@ -2202,13 +2222,14 @@ mod tests {
                 let case = format!("seed {}, {temperature}, {tilt}°", settings.seed);
                 for region in &graph.regions {
                     let frozen = region.temperature < FREEZING;
-                    for season in Season::ALL {
-                        if frozen != (region.temperature_at(season) < FREEZING) {
+                    for date in (0..12).map(|month| month as f32 / 12.) {
+                        if frozen != (region.temperature_at(date) < FREEZING) {
                             continue;
                         }
-                        let case = format!("{case}, {season:?}: {region:?}");
-                        assert_eq!(region.biome_at(season), region.biome, "{case}");
-                        let color = region_color(region, season, settings.sea_level);
+                        let case = format!("{case}, {date}: {region:?}");
+                        let biome = biome_at(region, date);
+                        assert_eq!(biome, region.biome, "{case}");
+                        let color = region_color(region, biome, settings.sea_level);
                         assert_eq!(<[f32; 3]>::from(color), region.color, "{case}");
                         mild += usize::from(!frozen && region.is_land());
                         icy += usize::from(frozen);
@@ -2221,8 +2242,8 @@ mod tests {
 
         // Always at 0 degrees of its own, a flat map has neither frost nor season.
         for region in &graph(seeded(1)).regions {
-            for season in Season::ALL {
-                assert_eq!(region.biome_at(season), region.biome, "{region:?}");
+            for date in [0., 0.3, 0.7] {
+                assert_eq!(biome_at(region, date), region.biome, "{region:?}");
             }
         }
     }

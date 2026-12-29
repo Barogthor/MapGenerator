@@ -242,7 +242,6 @@ impl App {
         match &built.drawing {
             Drawing::Whole(mesh) => context.pipelines.upload(&self.display, mesh),
             Drawing::Colors(colors) => context.pipelines.upload_colors(&self.display, colors),
-            Drawing::Ground(ground) => context.pipelines.upload_ground(&self.display, ground),
         }
         context.map = built.map;
         context.ui_state.show(&context.map);
@@ -264,10 +263,15 @@ impl App {
     /// order, and hidden by the ground before it.
     fn draw_relief(&self, frame: &mut Frame, uniforms: &UniformStorage) {
         let context = &self.context;
-        let ground = &context.pipelines.ground;
-        ground
-            .draw(frame, uniforms, &relief_ground_params())
-            .unwrap();
+        let (ground, seasons) = (&context.pipelines.ground, &context.pipelines.seasons);
+        let (view, params) = (context.drawn.view, relief_ground_params());
+        if view.follows_seasons(context.map.settings().shape) {
+            let seen = (view, context.ui_state.date);
+            seasons.draw(ground, seen, frame, uniforms, &params)
+        } else {
+            ground.draw(frame, uniforms, &params)
+        }
+        .unwrap();
         let params = relief_layer_params();
         self.draw_marks(frame, uniforms, &params);
         let layers = &context.pipelines.layers;
@@ -370,7 +374,7 @@ impl App {
         None
     }
 
-    /// Moves the camera by the time elapsed since the previous frame, then counts
+    /// Moves the camera and the year by the time elapsed since the previous frame, then counts
     /// this one. Runs once per drawn frame, whatever the number of window events.
     fn finish_frame(&mut self) {
         /// Move of the 3D camera for one unit of the 2D one: as fast across the screen.
@@ -379,6 +383,13 @@ impl App {
         const TURN_SPEED: f32 = 0.15;
 
         if let Some(duration) = self.context.frame_diagnostic.duration_since_frame_start() {
+            if self
+                .context
+                .ui_state
+                .play(duration.min(LONGEST_STEP) as f32)
+            {
+                self.window.request_redraw();
+            }
             let step = self
                 .context
                 .input

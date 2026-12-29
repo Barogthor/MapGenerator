@@ -1,9 +1,10 @@
 //! Climate of a planet: the temperature of its cells, from the latitude their warmth comes
 //! from, which the currents of the ocean move, their height above the sea, the sunlight, the
-//! tilt of the axis and the global temperature. Its axis is that of z. The tilt also makes a
-//! summer and a winter, softened by the sea.
+//! tilt of the axis and the global temperature. Its axis is that of z. The tilt also makes the
+//! seasons, softened and delayed by the sea.
 
 use std::collections::VecDeque;
+use std::f32::consts::TAU;
 use std::ops::RangeInclusive;
 
 use crate::graph::{MapGraph, Region};
@@ -52,22 +53,16 @@ const LAND_RESPONSE: f32 = 0.6;
 /// Distance over which the land loses the mildness of the ocean, in map units.
 const SEA_REACH: f32 = 3.;
 
-/// Time of the year a planet is seen at, without generating it again.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Season {
-    /// The mean of the year, the only one the vegetation comes from.
-    #[default]
-    Year,
-    /// The solstice when the north leans towards the star: the summer there, and the winter in
-    /// the south.
-    NorthernSummer,
-    /// The opposite solstice.
-    NorthernWinter,
-}
+/// Half the range of temperatures over which the water freezes, around `FREEZING`: the ice and
+/// the snow of the seasons come and go over it instead of all at once.
+pub const MELTING: f32 = 0.004;
 
-impl Season {
-    /// Every season, in the order of the interface.
-    pub const ALL: [Self; 3] = [Self::Year, Self::NorthernSummer, Self::NorthernWinter];
+/// Returns where the sun is at a `date: f32` of the year, as the cosine and the sine of its
+/// way since the summer solstice of the north, in a `[f32; 2]`. The year goes from 0 to 1, both
+/// the winter solstice of the north, through its summer one at 0.5.
+pub fn sun_of(date: f32) -> [f32; 2] {
+    let (sin, cos) = (TAU * (date - 0.5)).sin_cos();
+    [cos, sin]
 }
 
 /// Insolation over the year, as a `f32` whose mean over the planet is 1, from the sine of
@@ -148,6 +143,8 @@ pub(crate) fn assign_temperature(graph: &mut MapGraph, settings: &MapSettings) {
         let mildness = (LAND_RESPONSE - SEA_RESPONSE) * (-distance / SEA_REACH).exp();
         let response = LAND_RESPONSE - mildness;
         region.seasonal_gap = solstice(sin_latitude(region), settings) * response;
+        // What warms up slowly follows the sun late, by a quarter of a year at most.
+        region.seasonal_lag = response.acos();
     }
 }
 
@@ -197,7 +194,7 @@ pub(crate) mod tests {
         assign_moisture(&mut graph, &settings);
         assign_biomes(&mut graph, &settings);
         for region in &mut graph.regions {
-            region.color = region_color(region, Season::Year, settings.sea_level).into();
+            region.color = region_color(region, region.biome, settings.sea_level).into();
         }
         graph
     }
@@ -713,16 +710,70 @@ pub(crate) mod tests {
         graph
     }
 
+    /// The warmest date of the north in a region, half a year away from its coldest one: later
+    /// than the solstice, by as much as its warmth is late.
+    pub(crate) fn summer_of(region: &Region) -> f32 {
+        0.5 + region.seasonal_lag / TAU
+    }
+
+    #[test]
+    fn the_year_goes_round_from_a_winter_solstice_to_the_next() {
+        for (date, expected) in [
+            (0., [-1., 0.]),
+            (0.25, [0., -1.]),
+            (0.5, [1., 0.]),
+            (0.75, [0., 1.]),
+            (1., [-1., 0.]),
+        ] {
+            for (actual, expected) in sun_of(date).into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-6, "{date}: {actual}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_seasons_come_after_the_sun() {
+        let mut days = (f32::MAX, f32::MIN);
+        for (settings, graph) in PLANETS.iter() {
+            let seed = settings.seed;
+            // Closer to the equator, the seasons are too weak to tell a day from the next.
+            for region in graph.regions.iter().filter(|r| latitude(r) > 10.) {
+                // The warmest and the coldest of 365 days, found one by one.
+                let north = region.site.z.signum();
+                let day = |day: usize| north * region.temperature_at(day as f32 / 365.);
+                let by_warmth = |a: &usize, b: &usize| day(*a).total_cmp(&day(*b));
+                let warmest = (0..365).max_by(by_warmth).unwrap() as f32;
+                let coldest = (0..365).min_by(by_warmth).unwrap() as f32;
+                // The solstices are on the days 0 and 182.5.
+                let late = warmest - 182.5;
+                assert!(
+                    (late - coldest).abs() <= 2.,
+                    "seed {seed}: {late}, {coldest}"
+                );
+                let bounds = if region.ocean { 86. ..=90. } else { 52. ..=90. };
+                assert!(
+                    bounds.contains(&late),
+                    "seed {seed}: {late} days, {region:?}"
+                );
+                days = (days.0.min(late), days.1.max(late));
+            }
+        }
+        println!(
+            "the seasons come {} to {} days after the sun",
+            days.0, days.1
+        );
+        assert!(days.0 < 60. && days.1 > 86., "{days:?}");
+    }
+
     #[test]
     fn the_hemispheres_have_opposite_seasons() {
-        assert_eq!(Season::default(), Season::Year);
         let mut largest = 0f32;
         for (settings, graph) in PLANETS.iter() {
             let seed = settings.seed;
             for region in &graph.regions {
-                let [year, summer, winter] =
-                    Season::ALL.map(|season| region.temperature_at(season));
-                assert_eq!(year.to_bits(), region.temperature.to_bits(), "seed {seed}");
+                let year = region.temperature;
+                let summer = summer_of(region);
+                let [summer, winter] = [summer, summer - 0.5].map(|d| region.temperature_at(d));
                 let sin_latitude = sin_latitude(region);
                 let (warm, cold) = match sin_latitude > 0. {
                     true => (summer, winter),
@@ -739,6 +790,18 @@ pub(crate) mod tests {
                 let gap = warm - year;
                 assert!(gap > 0.005 * sin_latitude.abs(), "seed {seed}: {gap}");
                 largest = largest.max(gap);
+                // The mean of the year is that of its dates, all between both.
+                let dates = (0..24).map(|i| region.temperature_at(i as f32 / 24.));
+                let dates: Vec<_> = dates.collect();
+                assert!((mean(&dates) - year).abs() < 1e-5, "seed {seed}: {year}");
+                for date in dates {
+                    assert!(
+                        cold - 1e-5 < date && date < warm + 1e-5,
+                        "seed {seed}: {date}"
+                    );
+                }
+                let [first, last] = [0., 1.].map(|date| region.temperature_at(date));
+                assert!((first - last).abs() < 1e-5, "seed {seed}: {first}, {last}");
             }
         }
         println!("AC-2: {largest:.3} at most between a summer and its year");
@@ -749,6 +812,7 @@ pub(crate) mod tests {
             ..settings(1)
         });
         assert!(flat.regions.iter().all(|r| r.seasonal_gap == 0.));
+        assert!(flat.regions.iter().all(|r| r.temperature_at(0.7) == 0.));
     }
 
     #[test]
@@ -763,11 +827,11 @@ pub(crate) mod tests {
                 };
                 let regions = warmed(graph, settings).regions;
                 let gaps = regions.iter().map(|region| {
-                    let gap = region.temperature_at(Season::NorthernSummer) - region.temperature;
+                    let gap = region.temperature_at(summer_of(region)) - region.temperature;
                     assert!((gap - region.seasonal_gap).abs() < 1e-6, "{region:?}");
                     if tilt == 0. {
-                        for season in Season::ALL {
-                            assert_eq!(region.temperature_at(season), region.temperature);
+                        for date in [0., 0.2, 0.5, 0.9] {
+                            assert_eq!(region.temperature_at(date), region.temperature);
                         }
                     }
                     region.seasonal_gap.abs()
@@ -887,8 +951,9 @@ pub(crate) mod tests {
                     ..*settings
                 };
                 for region in &warmed(graph, settings).regions {
-                    for season in Season::ALL {
-                        let actual = region.temperature_at(season);
+                    let summer = summer_of(region);
+                    for date in [summer, summer - 0.5] {
+                        let actual = region.temperature_at(date);
                         (lowest, highest) = (lowest.min(actual), highest.max(actual));
                     }
                 }

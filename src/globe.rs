@@ -12,7 +12,7 @@ use math::color::PresetColors;
 use math::currents::Current;
 use math::glm::{Vec2, Vec3};
 use math::graph::{MapGraph, Region};
-use math::map::Map;
+use math::map::{region_color, Map};
 use math::sphere::PLANET_RADIUS;
 use math::wind::PlanetWinds;
 
@@ -22,9 +22,9 @@ use crate::mesh::{
     ARROW_HALF_WIDTH, ARROW_LENGTH, BOUNDARY_WIDTH, MARK_RADIUS, MARK_SIDES, OUTLINED_MARK_RADIUS,
     STRIP_WIDTH,
 };
-use crate::relief::{clip, height_above_sea, lit_from, LIGHT, MAX_HEIGHT};
+use crate::relief::{clip, height_above_sea, light_on, lit_by, LIGHT, MAX_HEIGHT};
 use crate::view::{boundary_color, volcano_color, Look, View};
-use crate::VertexColor;
+use crate::{VertexColor, VertexSeason};
 
 /// Number of arrows of the wind around a planet.
 const WIND_ARROWS: u16 = 400;
@@ -56,11 +56,13 @@ fn facet(points: [Vec3; 3], color: [f32; 3]) -> Facet {
 
 /// Builds what is drawn for a planet with a given `Look`: a `MapMesh` whose layers, sites and
 /// outlines lie exactly on the ground, along the same irregular edges, with the arrows of its
-/// winds, none on a planet generated without wind.
+/// winds, none on a planet generated without wind, and what its ground follows over the year.
 pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
-    let (globe, ground) = globe_of(map, look);
+    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
+    let lights = globe.lights();
     MapMesh {
-        ground,
+        ground: globe.ground(&lights, |region| look.view.color(region, map.settings())),
+        seasons: globe.seasons(&lights, map.settings().sea_level),
         layers: globe.layers(look.view, map.cell_side()),
         sites: globe.sites(),
         outlines: globe.outlines(),
@@ -73,25 +75,14 @@ pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
 
 /// Builds what a `Look` changes in the `globe_mesh` of a planet, as a `MapColors`.
 pub fn globe_colors(map: &Map, look: Look) -> MapColors {
-    let (globe, ground) = globe_of(map, look);
+    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
+    let ground = globe.ground(&globe.lights(), |region| {
+        look.view.color(region, map.settings())
+    });
     MapColors {
         ground: ground.vertices,
         layers: globe.layers(look.view, map.cell_side()),
     }
-}
-
-/// Builds what a season alone changes in the `globe_mesh` of a planet: the vertices of its
-/// ground, as a `Vec<VertexColor>`. What lies on it stays.
-pub fn globe_ground(map: &Map, look: Look) -> Vec<VertexColor> {
-    globe_of(map, look).1.vertices
-}
-
-/// Raises the planet of a `Map` as a `Globe`, with its ground in the colors of a `Look`, as an
-/// `IndexedMesh`.
-fn globe_of(map: &Map, look: Look) -> (Globe<'_>, IndexedMesh) {
-    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
-    let ground = globe.ground(|region| look.view.color(region, look.season, map.settings()));
-    (globe, ground)
 }
 
 /// Draws the wind of a planet: `WIND_ARROWS` arrows of the same length, as `Facet`s, where each
@@ -301,10 +292,9 @@ impl<'a> Globe<'a> {
         &self.points[self.starts[region]..self.starts[region + 1]]
     }
 
-    /// Fills every region like `region_triangles`, in relief and in the light of each
-    /// place: an `IndexedMesh` of triangles turned outwards. The water keeps the color
-    /// given by `color`.
-    fn ground(&self, color: impl Fn(&Region) -> [f32; 3]) -> IndexedMesh {
+    /// Light on every vertex of the `ground`, in their order: a `f32` each, its color being
+    /// multiplied by it. The water is not lit: 1.
+    fn lights(&self) -> Vec<f32> {
         // Slope of the land at each site and corner, from the triangles along straight
         // edges: those along the irregular ones would crease the ground.
         let mut site_slopes = vec![Slope::default(); self.sites.len()];
@@ -324,9 +314,8 @@ impl<'a> Globe<'a> {
             }
         }
 
-        let mut ground = FanMesh::new(self.graph, self.segments);
+        let mut lights = Vec::with_capacity(self.sites.len() + self.points.len());
         for (id, region) in self.graph.regions.iter().enumerate() {
-            let color = color(region);
             let sides = self.outline(id).chunks(self.segments);
             let outline = sides.zip(edge_corners(region)).flat_map(|(points, ends)| {
                 let [from, to] = ends.map(|corner| corner_slopes[corner].direction());
@@ -336,15 +325,42 @@ impl<'a> Globe<'a> {
                 points.iter().copied().zip(once(from).chain(between))
             });
             let points = once((self.sites[id], site_slopes[id])).chain(outline);
-            ground.push(points.map(|(point, slope)| {
-                let color = match region.water {
-                    true => color,
-                    false => lit_from(color, slope.normal_at(point), light_at(point)),
-                };
-                VertexColor::new(point.x, point.y, point.z, color)
+            lights.extend(points.map(|(point, slope)| match region.water {
+                true => 1.,
+                false => light_on(slope.normal_at(point), light_at(point)),
+            }));
+        }
+        lights
+    }
+
+    /// Fills every region like `region_triangles`, in relief and in the light of each
+    /// place, from its `lights`: an `IndexedMesh` of triangles turned outwards.
+    fn ground(&self, lights: &[f32], color: impl Fn(&Region) -> [f32; 3]) -> IndexedMesh {
+        let mut ground = FanMesh::new(self.graph, self.segments);
+        let mut lights = lights.iter();
+        for (id, region) in self.graph.regions.iter().enumerate() {
+            let color = color(region);
+            let points = once(&self.sites[id]).chain(self.outline(id));
+            ground.push(points.zip(lights.by_ref()).map(|(point, &light)| {
+                VertexColor::new(point.x, point.y, point.z, lit_by(color, light))
             }));
         }
         ground.finish()
+    }
+
+    /// What every vertex of the `ground` follows over the year, in their order, from its
+    /// `lights` and the `sea_level: f32` of the map.
+    fn seasons(&self, lights: &[f32], sea_level: f32) -> Vec<VertexSeason> {
+        let mut lights = lights.iter();
+        let mut seasons = Vec::with_capacity(lights.len());
+        for (id, region) in self.graph.regions.iter().enumerate() {
+            let waves = region.seasonal_waves();
+            let [frozen, thawed] = [true, false]
+                .map(|frozen| region_color(region, region.biome_when(frozen), sea_level).into());
+            let vertices = lights.by_ref().take(1 + self.outline(id).len());
+            seasons.extend(vertices.map(|&light| VertexSeason::new(waves, light, frozen, thawed)));
+        }
+        seasons
     }
 
     /// Site of every region, one `VertexColor` each, on its ground.
@@ -759,7 +775,7 @@ pub(crate) mod tests {
 
     use math::biomes::{Biome, FRESH_WATER_COLOR};
     use math::boundaries::BoundaryKind;
-    use math::climate::{Season, FREEZING};
+    use math::climate::FREEZING;
     use math::color::PresetColors;
     use math::currents::Current;
     use math::glm::{Vec2, Vec3};
@@ -1295,14 +1311,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_globe_shows_the_ice_of_the_season() {
-        let raw = |vertices: &[VertexColor]| -> Vec<_> {
-            vertices.iter().map(|v| (v.position, v.color)).collect()
-        };
-        let positions =
-            |vertices: &[VertexColor]| -> Vec<_> { vertices.iter().map(|v| v.position).collect() };
+    fn the_ground_knows_its_seasons() {
+        let bytes = |color: Vec3| <[f32; 3]>::from(color).map(|c| (255. * c).round() as u8);
         let color_of = |biome: Biome| Vec3::from(<[f32; 3]>::from(biome.color()));
-        let (mut frozen, mut thawed, mut snowy, mut bare) = (0, 0, 0, 0);
+        let (mut ice, mut snow, mut tundra, mut slopes) = (0, 0, 0, 0);
         for (seed, tilt) in [(1, 23.), (2, 60.)] {
             let settings = MapSettings {
                 tilt,
@@ -1310,84 +1322,62 @@ pub(crate) mod tests {
             };
             let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
             let map = new_map(boundary, settings);
-            let name = format!("{}, {tilt}°", name(&map));
-            let regions = &map.graph().regions;
-            for season in Season::ALL {
-                // Neither the ground, the rivers nor the marks of the volcanoes move.
-                for view in [View::Biomes, View::Plates, View::Temperature] {
-                    let year = MapMesh::new(&map, Look::new(view, false));
-                    let look = Look {
-                        season,
-                        ..Look::new(view, false)
-                    };
-                    let mesh = MapMesh::new(&map, look);
-                    let case = format!("{name}, {view:?}, {season:?}");
-                    assert!(mesh.ground.indices == year.ground.indices, "{case}");
-                    let [ground, before] =
-                        [&mesh, &year].map(|mesh| positions(&mesh.ground.vertices));
-                    assert!(ground == before, "{case}: another ground");
-                    assert!(!year.layers.is_empty(), "{case}: no layer");
-                    assert!(raw(&mesh.layers) == raw(&year.layers), "{case}: layers");
-                    assert!(raw(&mesh.sites) == raw(&year.sites), "{case}: sites");
-                    assert!(raw(&mesh.winds) == raw(&year.winds), "{case}: winds");
-                    let outlines = [&mesh, &year].map(|mesh| raw(&mesh.outlines.vertices));
-                    assert!(outlines[0] == outlines[1], "{case}: outlines");
-                    // The colors sent alone are those of the whole globe.
-                    let colors = MapColors::new(&map, look);
-                    assert!(raw(&colors.ground) == raw(&mesh.ground.vertices), "{case}");
-                    assert!(raw(&colors.layers) == raw(&mesh.layers), "{case}");
-                }
-
-                let look = |season| Look {
-                    season,
-                    ..Look::new(View::Biomes, false)
-                };
-                let [year, mesh] = [Season::Year, season].map(|s| MapMesh::new(&map, look(s)));
-                let cells = fans(&map, &year.ground)
-                    .into_iter()
-                    .zip(fans(&map, &mesh.ground));
-                for (region, (before, fan)) in regions.iter().zip(cells) {
-                    let case = format!("{name}, {season:?}: {region:?}");
-                    let is_cold = region.temperature_at(season) < FREEZING;
-                    let was_cold = region.temperature < FREEZING;
-                    if is_cold == was_cold {
-                        assert!(raw(&fan) == raw(&before), "{case}");
-                        continue;
-                    }
-                    let expected = match (region.water, is_cold) {
-                        (true, true) => color_of(Biome::Ice),
-                        // The deeper the darker, as over the year.
-                        (true, false) if region.ocean => {
-                            let depth = region.elevation / settings.sea_level;
-                            color_of(Biome::Ocean) * depth.clamp(0., 1.)
-                        }
-                        (true, false) => color_of(Biome::Lake),
-                        (false, _) => color_of(region.biome_at(season)),
-                    };
-                    // The light on the land is the same: it multiplies the color.
-                    for (vertex, before) in fan.iter().zip(&before) {
-                        for channel in 0..3 {
-                            let light = match region.water {
-                                true => 1.,
-                                false => before.color[channel] / region.color[channel],
-                            };
-                            let lit = (expected[channel] * light).min(1.);
-                            let cut = before.color[channel] == 1.;
-                            let gap = (vertex.color[channel] - lit).abs();
-                            assert!(cut || gap < 1e-3, "{case}: {:?}", vertex.color);
-                        }
-                    }
-                    let is = |biome| usize::from(region.biome_at(season) == biome);
-                    frozen += is(Biome::Ice);
-                    snowy += is(Biome::Snow);
-                    thawed += is(Biome::Ocean) + is(Biome::Lake);
-                    bare += is(Biome::Tundra);
-                }
+            let mesh = MapMesh::new(&map, Look::new(View::Biomes, false));
+            assert_eq!(mesh.seasons.len(), mesh.ground.vertices.len());
+            // The same in every view: only the colors of another one are sent.
+            for view in [View::Plates, View::Temperature] {
+                let other = MapMesh::new(&map, Look::new(view, false));
+                assert!(other.seasons == mesh.seasons, "{view:?}");
             }
+            let mut start = 0;
+            for region in &map.graph().regions {
+                let case = format!("{}, {tilt}°: {region:?}", name(&map));
+                let end = start + 1 + 4 * region.corners.len();
+                let frozen_now = region.temperature < FREEZING;
+                let [cold, warm] = [true, false].map(|frozen| region.biome_when(frozen));
+                // The deeper the darker, as over the year.
+                let depth = (region.elevation / settings.sea_level).clamp(0., 1.);
+                let color = |biome| match biome {
+                    Biome::Ocean => color_of(biome) * depth,
+                    _ => color_of(biome),
+                };
+                let vertices = mesh.seasons[start..end].iter();
+                for (season, vertex) in vertices.zip(&mesh.ground.vertices[start..end]) {
+                    assert_eq!(season.waves, region.seasonal_waves(), "{case}");
+                    assert_eq!(season.frozen[..3], bytes(color(cold)), "{case}");
+                    assert_eq!(season.thawed[..3], bytes(color(warm)), "{case}");
+                    assert!(!region.water || season.light == 1., "{case}: lit water");
+                    slopes += usize::from((season.light - 1.).abs() > 0.05);
+                    // In the light, the color of the year is that of the ground.
+                    let year = if frozen_now {
+                        season.frozen
+                    } else {
+                        season.thawed
+                    };
+                    for channel in 0..3 {
+                        let lit = (year[channel] as f32 / 255. * season.light).min(1.);
+                        let gap = (vertex.color[channel] - lit).abs();
+                        assert!(gap < 3e-3, "{case}: {:?}, not {lit}", vertex.color);
+                    }
+                }
+                ice += usize::from(cold == Biome::Ice && warm == Biome::Ocean);
+                snow += usize::from(cold == Biome::Snow);
+                tundra += usize::from(cold == Biome::Snow && warm == Biome::Tundra);
+                start = end;
+            }
+            assert_eq!(start, mesh.seasons.len());
         }
-        println!("AC-12: {frozen} cells frozen, {thawed} thawed, {snowy} snowy, {bare} bare");
-        for count in [frozen, thawed, snowy, bare] {
+        println!("{ice} oceans, {snow} snowy lands, {tundra} of tundra, {slopes} slopes");
+        for count in [ice, snow, tundra, slopes] {
             assert!(count > 20, "{count} cells of a kind");
+        }
+
+        // A flat map has none.
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        let flat = new_map(boundary, MapSettings::default());
+        for in_relief in [false, true] {
+            let mesh = MapMesh::new(&flat, Look::new(View::Biomes, in_relief));
+            assert!(mesh.seasons.is_empty());
         }
     }
 
@@ -1433,7 +1423,7 @@ pub(crate) mod tests {
         );
 
         let globe = Globe::new(EdgeLines::new(map).on(&graph), map.settings().sea_level);
-        let ground = Surface::new(&globe.ground(|_| [0.5; 3]).unrolled());
+        let ground = Surface::new(&globe.ground(&globe.lights(), |_| [0.5; 3]).unrolled());
         let layers = globe.layers(View::Plates, map.cell_side());
         let counts = assert_marks(&graph, &layers, &ground, "volcanoes all around");
         assert_eq!(counts, [3, 3]);
@@ -1741,7 +1731,7 @@ pub(crate) mod tests {
                     );
                     let cells = graph.regions.iter().zip(fans(map, &other.ground));
                     for (region, fan) in cells.filter(|(region, _)| region.water) {
-                        let color = view.color(region, Season::Year, map.settings());
+                        let color = view.color(region, map.settings());
                         assert!(fan.iter().all(|v| v.color == color), "{name}: lit water");
                     }
                 }
@@ -2381,7 +2371,8 @@ pub(crate) mod tests {
                 corner.elevation = elevation(corner.pos);
             }
             let edges = EdgeLines::new(map).on(&graph);
-            Globe::new(edges, 0.5).ground(|_| COLOR).vertices
+            let globe = Globe::new(edges, 0.5);
+            globe.ground(&globe.lights(), |_| COLOR).vertices
         };
 
         // A plateau all around the planet keeps its color, both poles included.
@@ -2455,10 +2446,7 @@ pub(crate) mod tests {
             let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
             let cells = map.graph().regions.iter().zip(fans(map, &mesh.ground));
             for (region, fan) in cells.filter(|(region, _)| !region.water) {
-                let unlit: f32 = View::Biomes
-                    .color(region, Season::Year, map.settings())
-                    .iter()
-                    .sum();
+                let unlit: f32 = View::Biomes.color(region, map.settings()).iter().sum();
                 for vertex in fan {
                     let place = position(&vertex);
                     let axis = place.iamax();

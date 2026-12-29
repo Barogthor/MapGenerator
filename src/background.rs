@@ -7,10 +7,9 @@ use std::thread;
 
 use math::map::{Map, MapSettings, MapShape};
 
-use crate::globe::globe_ground;
 use crate::mesh::{MapColors, MapMesh};
 use crate::view::Look;
-use crate::{State, VertexColor};
+use crate::State;
 
 /// What the worker is doing, shown to the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,7 +17,7 @@ pub enum Work {
     /// Nothing.
     #[default]
     Idle,
-    /// Building the vertices of the map for another view, season or display.
+    /// Building the vertices of the map for another view or display.
     Drawing,
     /// Generating another map, then building its vertices.
     Generating,
@@ -43,8 +42,6 @@ pub enum Part {
     Whole,
     /// The colors of another view, and what lies on the ground.
     Colors,
-    /// The colors of the ground alone: another season of a planet in the same view.
-    Ground,
 }
 
 impl Job {
@@ -58,16 +55,12 @@ impl Job {
         let look = state.look(settings.as_ref().unwrap_or(shown.settings()).shape);
         let planet = shown.settings().shape == MapShape::Planet;
         let same_display = planet || look.in_relief == drawn.in_relief;
-        if settings.is_none()
-            && (look.view, look.season) == (drawn.view, drawn.season)
-            && same_display
-        {
+        if settings.is_none() && look.view == drawn.view && same_display {
             return None;
         }
         state.regenerate = false;
         let part = match settings.is_none() && same_display {
             false => Part::Whole,
-            true if planet && look.view == drawn.view => Part::Ground,
             true => Part::Colors,
         };
         Some(Self {
@@ -85,8 +78,6 @@ pub enum Drawing {
     Whole(MapMesh),
     /// What changes in the vertices already drawn, see `Part::Colors`.
     Colors(MapColors),
-    /// The vertices of the ground alone, see `Part::Ground`.
-    Ground(Vec<VertexColor>),
 }
 
 /// What the worker gives back: the map of a `Job`, generated or not, and its vertices.
@@ -175,7 +166,6 @@ fn build(job: Job) -> Built {
     let drawing = match part {
         Part::Whole => Drawing::Whole(MapMesh::new(&map, look)),
         Part::Colors => Drawing::Colors(MapColors::new(&map, look)),
-        Part::Ground => Drawing::Ground(globe_ground(&map, look)),
     };
     Built { map, drawing, look }
 }
@@ -184,7 +174,6 @@ fn build(job: Job) -> Built {
 mod tests {
     use super::*;
     use crate::view::View;
-    use math::climate::Season;
     use math::glm::Vec2;
     use math::map::new_map;
     use math::Boundary;
@@ -215,7 +204,7 @@ mod tests {
     fn whole(built: &Built) -> &MapMesh {
         match &built.drawing {
             Drawing::Whole(mesh) => mesh,
-            Drawing::Colors(_) | Drawing::Ground(_) => panic!("only a part was built"),
+            Drawing::Colors(_) => panic!("only a part was built"),
         }
     }
 
@@ -514,142 +503,26 @@ mod tests {
     }
 
     #[test]
-    fn another_season_only_changes_the_colors() {
-        const SOLSTICES: [Season; 2] = [Season::NorthernSummer, Season::NorthernWinter];
-        let raw = |vertices: &[crate::VertexColor]| -> Vec<_> {
-            vertices.iter().map(|v| (v.position, v.color)).collect()
-        };
-        let mut worker = Worker::default();
-        let flat = map();
-        let settings = MapSettings {
-            shape: MapShape::Planet,
-            ..MapSettings::default()
-        };
-        let planet = Arc::new(flat.regenerate(settings));
-        let seen = |view, season| State {
-            season,
-            settings,
-            shown: MapShape::Planet,
-            ..state(view, false)
-        };
-        let year = Look::new(View::Temperature, false);
-        let whole_year = MapMesh::new(&planet, year);
-
-        for season in SOLSTICES {
-            // Nothing else than colors, neither a planet nor its vertices.
-            let mut asked = seen(View::Temperature, season);
-            let job = Job::next(&mut asked, &planet, year).expect("the season changes nothing");
-            assert!(
-                job.settings.is_none() && job.part == Part::Ground,
-                "{season:?}"
-            );
-            let look = Look { season, ..year };
-            assert_eq!(job.look, look);
-            let built = run(&mut worker, job);
-            assert!(Arc::ptr_eq(&built.map, &planet) && built.look == look);
-            // Not even what lies on the ground: the rivers and the currents stay.
-            let Drawing::Ground(ground) = &built.drawing else {
-                panic!("more than the ground was built again");
-            };
-            let expected = MapMesh::new(&planet, look);
-            assert_eq!(raw(ground), raw(&expected.ground.vertices));
-            assert_eq!(expected.ground.indices, whole_year.ground.indices);
-            let vertices = ground.iter().zip(&whole_year.ground.vertices);
-            let mut changed = 0;
-            for (new, old) in vertices {
-                assert_eq!(new.position, old.position, "another geometry");
-                changed += usize::from(new.color != old.color);
-            }
-            assert!(changed > ground.len() / 2, "{changed} colors");
-            // The middle of each water has the color of its temperature at that time, as the
-            // light changes nothing there.
-            let mut middle = 0;
-            for region in &planet.graph().regions {
-                let shown = math::glm::Vec3::from(ground[middle].color);
-                middle += 1 + 4 * region.corners.len();
-                if region.water {
-                    let temperature = region.temperature_at(season);
-                    let color = crate::view::temperature_color(temperature);
-                    let gap = (shown - math::glm::Vec3::from(color)).norm();
-                    assert!(gap < 1e-3, "{season:?}: {shown:?}, not {color:?}");
-                }
-            }
-
-            // Once it is shown, nothing is left to do; the user may also have left it.
-            assert!(built.is_wanted(&asked, &planet));
-            assert!(Job::next(&mut asked, &planet, look).is_none());
-            for other in Season::ALL.into_iter().filter(|&other| other != season) {
-                let mut asked = seen(View::Temperature, other);
-                assert!(!built.is_wanted(&asked, &planet), "{season:?}, {other:?}");
-                assert!(Job::next(&mut asked, &planet, look).is_some());
-            }
-
-            // The season waits in the views where it changes nothing.
-            for view in [View::Elevation, View::Plates] {
-                let mut asked = seen(view, season);
-                let drawn = Look::new(view, false);
-                assert!(Job::next(&mut asked, &planet, drawn).is_none(), "{view:?}");
-                let job = Job::next(&mut asked, &planet, look).unwrap();
-                assert!(job.look == drawn && job.part == Part::Colors, "{view:?}");
-                let built = run(&mut worker, job);
-                assert!(built.is_wanted(&seen(view, Season::Year), &planet));
-                asked.view = View::Temperature;
-                let back = Job::next(&mut asked, &planet, drawn).unwrap();
-                assert_eq!(back.look, look, "the season is lost");
-            }
-
-            // The next planet comes at the season asked for, and a flat map has none.
-            let mut asked = seen(View::Temperature, season);
-            asked.settings.seed = 5;
-            asked.regenerate = true;
-            let job = Job::next(&mut asked, &planet, look).unwrap();
-            let built = run(&mut worker, job);
-            assert_eq!(built.look, look);
-            let expected = MapMesh::new(&built.map, look);
-            let ground = &whole(&built).ground.vertices;
-            assert!(raw(ground) == raw(&expected.ground.vertices));
-            let of_year = MapMesh::new(&built.map, year).ground.vertices;
-            assert!(raw(ground) != raw(&of_year), "at another season");
-            assert!(Job::next(&mut asked, &built.map, built.look).is_none());
-            asked.settings.shape = MapShape::Flat;
-            asked.regenerate = true;
-            let job = Job::next(&mut asked, &planet, look).unwrap();
-            assert_eq!(job.look, Look::default());
-        }
-    }
-
-    #[test]
-    fn another_season_only_changes_the_colors_of_the_biomes() {
+    fn another_date_asks_for_nothing() {
         let settings = MapSettings {
             shape: MapShape::Planet,
             ..MapSettings::default()
         };
         let planet = Arc::new(map().regenerate(settings));
-        let year = Look::new(View::Biomes, false);
-        for season in [Season::NorthernSummer, Season::NorthernWinter] {
+        for view in View::ALL {
+            let drawn = Look::new(view, false);
             let mut asked = State {
-                season,
                 settings,
                 shown: MapShape::Planet,
-                ..state(View::Biomes, false)
+                playing: true,
+                ..state(view, false)
             };
-            let job = Job::next(&mut asked, &planet, year).expect("the season changes nothing");
-            assert!(
-                job.settings.is_none() && job.part == Part::Ground,
-                "{season:?}"
-            );
-            let look = Look { season, ..year };
-            assert_eq!(job.look, look);
-            let built = run(&mut Worker::default(), job);
-            assert!(Arc::ptr_eq(&built.map, &planet), "another planet");
-            assert!(matches!(built.drawing, Drawing::Ground(_)), "{season:?}");
-            assert!(built.is_wanted(&asked, &planet));
-            assert!(Job::next(&mut asked, &planet, look).is_none());
-            asked.season = Season::Year;
-            assert!(
-                !built.is_wanted(&asked, &planet),
-                "{season:?} is out of date"
-            );
+            for date in [0., 0.3, 0.8] {
+                asked.date = date;
+                asked.play(1.);
+                let job = Job::next(&mut asked, &planet, drawn);
+                assert!(job.is_none(), "{view:?} is built again on {date}");
+            }
         }
     }
 

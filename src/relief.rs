@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::iter::once;
 
-use math::climate::Season;
 use math::glm::{vec3, Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::Map;
@@ -27,11 +26,12 @@ pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
     let edges = EdgeLines::new(map);
     let relief = Relief::new(edges, map.settings().sea_level);
     MapMesh {
-        ground: relief.ground(|region| view.color(region, Season::Year, map.settings())),
+        ground: relief.ground(|region| view.color(region, map.settings())),
         layers: relief.drape(&view_layers(&edges, map, view)),
         sites: raise(region_sites(map.graph()), relief.site_heights()),
         outlines: relief.outlines(map_outlines(&edges, map)),
         winds: vec![],
+        seasons: vec![],
     }
 }
 
@@ -39,7 +39,7 @@ pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
 pub fn relief_colors(map: &Map, view: View) -> MapColors {
     let edges = EdgeLines::new(map);
     let relief = Relief::new(edges, map.settings().sea_level);
-    let ground = relief.ground(|region| view.color(region, Season::Year, map.settings()));
+    let ground = relief.ground(|region| view.color(region, map.settings()));
     MapColors {
         ground: ground.vertices,
         layers: relief.drape(&view_layers(&edges, map, view)),
@@ -300,22 +300,26 @@ pub(crate) const LIGHT: [f32; 3] = [-0.6, 0.45, 0.65];
 /// Color of the land in the light, brighter on the slopes turned to it: a `[f32; 3]`.
 /// A flat ground keeps its `color: [f32; 3]`.
 fn lit(color: [f32; 3], normal: Vec3) -> [f32; 3] {
-    lit_from(color, normal, Vec3::from(LIGHT))
+    lit_by(color, light_on(normal, Vec3::from(LIGHT)))
 }
 
-/// Color of the land in a light coming from `light: Vec3`, whose height over the ground
-/// is `LIGHT[2]`: see `lit`.
-pub(crate) fn lit_from(color: [f32; 3], normal: Vec3, light: Vec3) -> [f32; 3] {
+/// Color of the ground under a `light: f32` from `light_on`, as a `[f32; 3]`.
+pub(crate) fn lit_by(color: [f32; 3], light: f32) -> [f32; 3] {
+    color.map(|channel| (channel * light).min(1.))
+}
+
+/// Light on the land when it comes from `light: Vec3`, whose height over the ground is
+/// `LIGHT[2]`, as a `f32` its color is multiplied by: 1 on a flat ground.
+pub(crate) fn light_on(normal: Vec3, light: Vec3) -> f32 {
     /// Share of the light coming from everywhere.
     const AMBIENT: f32 = 0.35;
 
     let normal = direction(normal);
     if normal == Vec3::zeros() {
-        return color;
+        return 1.;
     }
     let facing = normal.dot(&light).max(0.) / LIGHT[2];
-    let light = AMBIENT + (1. - AMBIENT) * facing;
-    color.map(|channel| (channel * light).min(1.))
+    AMBIENT + (1. - AMBIENT) * facing
 }
 
 /// Direction of a normal, as a `Vec3` of length 1: null when the normal is.
@@ -571,7 +575,7 @@ mod tests {
             let name = format!("seed {}, size {}", map.settings().seed, map.settings().size);
             let graph = map.graph();
             let segments = EdgeLines::new(map).segments();
-            let color = |region: &Region| View::Biomes.color(region, Season::Year, map.settings());
+            let color = |region: &Region| View::Biomes.color(region, map.settings());
             let straight = Relief::new(EdgeLines::straight(graph), map.settings().sea_level);
             let straight = straight.ground(color).vertices;
             let ground = relief_mesh(map, View::Biomes).ground;

@@ -4,9 +4,9 @@ use std::f32::consts::TAU;
 
 use math::biomes::Biome;
 use math::boundaries::BoundaryKind;
-use math::climate::{Season, FREEZING, TEMPERATURE_SCALE};
+use math::climate::{FREEZING, TEMPERATURE_SCALE};
 use math::graph::Region;
-use math::map::{region_color, MapSettings, MapShape};
+use math::map::{MapSettings, MapShape};
 
 /// What the map shows, chosen by the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,23 +42,21 @@ impl View {
         offered.find(|&view| view == self).unwrap_or_default()
     }
 
-    /// Tells whether the `Season` changes the colors of a map of a given `MapShape` in this
+    /// Tells whether the seasons change the colors of a map of a given `MapShape` in this
     /// view, as a `bool`: a flat map has none.
     pub fn follows_seasons(self, shape: MapShape) -> bool {
         shape == MapShape::Planet && matches!(self, Self::Biomes | Self::Temperature)
     }
 
-    /// Color of a `Region` in this view at a `Season`, as a `[f32; 3]`, with the
-    /// `MapSettings` the map was generated from.
-    pub fn color(self, region: &Region, season: Season, settings: &MapSettings) -> [f32; 3] {
+    /// Color of a `Region` in this view over the year, as a `[f32; 3]`, with the
+    /// `MapSettings` the map was generated from. Where the seasons change it, the shader of
+    /// `SeasonPipeline` works out that of a date.
+    pub fn color(self, region: &Region, settings: &MapSettings) -> [f32; 3] {
         match self {
-            Self::Biomes => match season {
-                Season::Year => region.color,
-                _ => region_color(region, season, settings.sea_level).into(),
-            },
+            Self::Biomes => region.color,
             Self::Elevation => elevation_color(region, settings.sea_level),
             Self::Plates => plate_color(region, settings.plate_count),
-            Self::Temperature => temperature_color(region.temperature_at(season)),
+            Self::Temperature => temperature_color(region.temperature),
         }
     }
 }
@@ -71,19 +69,12 @@ pub struct Look {
     /// Whether a flat map is drawn in relief (3D) or from above (2D). A planet is always a
     /// globe.
     pub in_relief: bool,
-    /// When a planet is seen: `Season::Year` wherever it changes nothing, see
-    /// `View::follows_seasons`.
-    pub season: Season,
 }
 
 impl Look {
-    /// Returns the `Look` of a `View` over the year, in relief when `in_relief: bool`.
+    /// Returns the `Look` of a `View`, in relief when `in_relief: bool`.
     pub fn new(view: View, in_relief: bool) -> Self {
-        Self {
-            view,
-            in_relief,
-            season: Season::Year,
-        }
+        Self { view, in_relief }
     }
 }
 
@@ -129,6 +120,16 @@ pub fn temperature_color(temperature: f32) -> [f32; 3] {
     let next = next.clamp(1, STOPS.len() - 1);
     let [(low, cold), (high, hot)] = [STOPS[next - 1], STOPS[next]];
     mix(cold, hot, (temperature - low) / (high - low))
+}
+
+/// Colors of `TEMPERATURE_SCALE` by steps of 0.01, from its start to its end, as a
+/// `Vec<[f32; 3]>`: between two of them, those of `temperature_color` are in a straight line.
+pub fn temperature_gradient() -> Vec<[f32; 3]> {
+    const STEP: f32 = 0.01;
+    let (start, end) = (*TEMPERATURE_SCALE.start(), *TEMPERATURE_SCALE.end());
+    let steps = ((end - start) / STEP).round() as usize;
+    let colors = (0..=steps).map(|step| temperature_color(start + STEP * step as f32));
+    colors.collect()
 }
 
 /// One hue per plate, evenly spread, light on its continents and dark in its oceans.
@@ -182,13 +183,11 @@ pub fn biome_label(biome: Biome) -> &'static str {
     }
 }
 
-/// Name of a `Season`, in a few words: the `&str` of the interface.
-pub fn season_label(season: Season) -> &'static str {
-    match season {
-        Season::Year => "Year",
-        Season::NorthernSummer => "N. summer",
-        Season::NorthernWinter => "N. winter",
-    }
+/// Name of the season of the north at a `date: f32` of the year, see `math::climate::sun_of`:
+/// the `&str` of the interface.
+pub fn season_label(date: f32) -> &'static str {
+    const LABELS: [&str; 4] = ["N. winter", "N. spring", "N. summer", "N. autumn"];
+    LABELS[(4. * date.clamp(0., 1.)) as usize % LABELS.len()]
 }
 
 /// What a `BoundaryKind` stands for, in a few words: the `&str` of the legend.
@@ -256,10 +255,7 @@ mod tests {
         };
         assert_eq!(View::default(), View::Biomes);
         let settings = MapSettings::default();
-        assert_eq!(
-            View::Biomes.color(&region, Season::Year, &settings),
-            region.color
-        );
+        assert_eq!(View::Biomes.color(&region, &settings), region.color);
     }
 
     #[test]
@@ -274,7 +270,7 @@ mod tests {
                 sea_level,
                 ..MapSettings::default()
             };
-            View::Elevation.color(&region, Season::Year, &settings)
+            View::Elevation.color(&region, &settings)
         };
         let is_sea = |[r, _, b]: [f32; 3]| b > r + 0.1;
         for sea_level in [0.3, 0.5, 0.8] {
@@ -311,7 +307,7 @@ mod tests {
                 elevation,
                 ..Region::default()
             };
-            let color = View::Elevation.color(&region, Season::Year, &MapSettings::default());
+            let color = View::Elevation.color(&region, &MapSettings::default());
             assert_eq!(is_sea(color), water, "{elevation}: {color:?}");
             assert!(color.iter().all(|c| (0.0..=1.0).contains(c)), "{color:?}");
         }
@@ -326,7 +322,7 @@ mod tests {
             let regions = map.graph().regions.iter().filter(|region| region.in_map);
             let mut across = 0;
             for region in regions {
-                let color = View::Elevation.color(region, Season::Year, &settings);
+                let color = View::Elevation.color(region, &settings);
                 assert_eq!(is_sea(color), region.water, "{relief:?}: {region:?}");
                 across += usize::from(region.water != (region.elevation < settings.sea_level));
             }
@@ -378,7 +374,7 @@ mod tests {
             ..Region::default()
         };
         assert_eq!(
-            View::Temperature.color(&region, Season::Year, &MapSettings::default()),
+            View::Temperature.color(&region, &MapSettings::default()),
             temperature_color(0.7)
         );
     }
@@ -417,28 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn the_temperature_view_follows_the_season() {
-        let region = Region {
-            temperature: 0.7,
-            seasonal_gap: 0.1,
-            color: [0.1, 0.2, 0.3],
-            ..Region::default()
-        };
-        let settings = MapSettings::default();
-        for (season, temperature) in [
-            (Season::Year, 0.7),
-            (Season::NorthernSummer, 0.8),
-            (Season::NorthernWinter, 0.6),
-        ] {
-            let color = View::Temperature.color(&region, season, &settings);
-            let gap = distance(color, temperature_color(temperature));
-            assert!(gap < 1e-5, "{season:?}: {color:?}");
-            for view in [View::Elevation, View::Plates] {
-                let [at_season, over_the_year] =
-                    [season, Season::Year].map(|season| view.color(&region, season, &settings));
-                assert_eq!(at_season, over_the_year, "{view:?}, {season:?}");
-            }
-        }
+    fn the_seasons_change_the_views_of_the_climate() {
         for (view, follows) in [
             (View::Biomes, true),
             (View::Elevation, false),
@@ -446,58 +421,39 @@ mod tests {
             (View::Temperature, true),
         ] {
             assert_eq!(view.follows_seasons(MapShape::Planet), follows, "{view:?}");
-        }
-        for view in View::ALL {
             assert!(!view.follows_seasons(MapShape::Flat), "{view:?}");
         }
-
-        // Beyond the scale, the color of its end.
-        for (beyond, end) in [
-            (1.6, *TEMPERATURE_SCALE.end()),
-            (-0.1, *TEMPERATURE_SCALE.start()),
+        // A quarter of the year each, from the winter solstice of the north to the next.
+        for (date, label) in [
+            (0., "N. winter"),
+            (0.24, "N. winter"),
+            (0.26, "N. spring"),
+            (0.5, "N. summer"),
+            (0.76, "N. autumn"),
+            (0.99, "N. autumn"),
+            (1., "N. winter"),
         ] {
-            let region = Region {
-                temperature: (beyond + end) / 2.,
-                seasonal_gap: (beyond - end) / 2.,
-                ..Region::default()
-            };
-            let color = View::Temperature.color(&region, Season::NorthernSummer, &settings);
-            assert_eq!(color, temperature_color(end), "{beyond}");
+            assert_eq!(season_label(date), label, "{date}");
         }
     }
 
     #[test]
-    fn the_biomes_view_follows_the_season() {
-        let settings = MapSettings::default();
-        let colors = |region: Region| {
-            Season::ALL.map(|season| View::Biomes.color(&region, season, &settings))
-        };
-        // An ocean half as deep as it can be, open then frozen over the year.
-        let open = [48., 64., 127.].map(|channel| channel / 255. / 2.);
-        let ice: [f32; 3] = Biome::Ice.color().into();
-        let ocean = |temperature, biome, color| Region {
-            in_map: true,
-            water: true,
-            ocean: true,
-            elevation: settings.sea_level / 2.,
-            temperature,
-            seasonal_gap: 0.1,
-            biome,
-            color,
-            ..Region::default()
-        };
-        let [mild, cold] = [
-            ocean(FREEZING + 0.05, Biome::Ocean, open),
-            ocean(FREEZING - 0.05, Biome::Ice, ice),
-        ];
-        for (region, expected) in [(mild, [open, open, ice]), (cold, [ice, open, ice])] {
-            for (actual, expected) in colors(region).into_iter().zip(expected) {
-                assert!(
-                    distance(actual, expected) < 1e-3,
-                    "{actual:?}, {expected:?}"
-                );
-            }
+    fn the_gradient_has_the_colors_of_the_temperatures() {
+        let gradient = temperature_gradient();
+        let (start, end) = (*TEMPERATURE_SCALE.start(), *TEMPERATURE_SCALE.end());
+        for step in 0..=5000 {
+            // As the graphics card reads it, between its two closest colors.
+            let ratio = step as f32 / 5000.;
+            let place = ratio * (gradient.len() - 1) as f32;
+            let [low, high] = [place.floor(), place.ceil()].map(|i| gradient[i as usize]);
+            let actual = mix(low, high, place.fract());
+            let temperature = start + ratio * (end - start);
+            let gap = distance(actual, temperature_color(temperature));
+            assert!(gap < 1e-3, "{gap} at {temperature}");
         }
+        // Beyond the scale, the color of its end.
+        assert_eq!(temperature_color(1.6), gradient[gradient.len() - 1]);
+        assert_eq!(temperature_color(-0.1), gradient[0]);
     }
 
     #[test]
@@ -514,7 +470,7 @@ mod tests {
                     continental,
                     ..Region::default()
                 };
-                View::Plates.color(&region, Season::Year, &settings)
+                View::Plates.color(&region, &settings)
             };
             for a in 0..count {
                 for b in 0..count {
@@ -558,10 +514,7 @@ mod tests {
                         continental,
                         ..Region::default()
                     };
-                    let gap = distance(
-                        color(a),
-                        View::Plates.color(&region, Season::Year, &settings),
-                    );
+                    let gap = distance(color(a), View::Plates.color(&region, &settings));
                     assert!(gap > 0.25, "{a:?} on plate {plate}, {continental}: {gap}");
                 }
             }
