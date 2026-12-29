@@ -1922,8 +1922,8 @@ mod tests {
         }
     }
 
-    /// The warmest and the coldest dates of a region in the north, with the sign of the latitudes
-    /// whose winter it is.
+    /// The warmest and the coldest dates of a region in the north, on a round orbit, with the
+    /// sign of the latitudes whose winter it is.
     fn extremes_of(region: &Region) -> [(f32, f32); 2] {
         let summer = summer_of(region);
         [(summer, -1.), (summer - 0.5, 1.)]

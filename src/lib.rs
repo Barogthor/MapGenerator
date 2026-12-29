@@ -302,6 +302,8 @@ fn percentage_slider(share: &mut f32, range: RangeInclusive<f32>) -> egui::Slide
 /// orbit: side by side, as the panel has no room left for another row.
 fn show_orbit_widgets(ui: &mut Ui, settings: &mut MapSettings) {
     const DECIMALS: usize = 2;
+    /// The smallest step shown, for the arrow keys not to be rounded back.
+    const STEP: f32 = 0.01;
     // The settings only hold the light: the closest planet gets the most of it.
     let distances = distance_of(*SUNLIGHTS.end())..=distance_of(*SUNLIGHTS.start());
     let sunlight = &mut settings.sunlight;
@@ -316,12 +318,12 @@ fn show_orbit_widgets(ui: &mut Ui, settings: &mut MapSettings) {
     let distance = distance
         .range(distances)
         .prefix("Distance ")
-        .speed(0.005)
+        .speed(STEP)
         .fixed_decimals(DECIMALS);
     let eccentricity = egui::DragValue::new(&mut settings.eccentricity)
         .range(ECCENTRICITIES)
         .prefix("Eccentricity ")
-        .speed(0.002)
+        .speed(STEP)
         .fixed_decimals(DECIMALS);
     ui.horizontal(|ui| {
         ui.add(distance)
@@ -1892,6 +1894,9 @@ mod tests {
                 }
                 if step == 5 {
                     assert_eq!(height(&shapes, shown), None, "{shown} is not edited");
+                }
+                if step == 7 && typed.is_none() {
+                    assert!(height(&shapes, shown).is_some(), "{shown} is not left");
                 }
             }
             state.settings.sunlight
