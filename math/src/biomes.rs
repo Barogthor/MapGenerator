@@ -179,8 +179,13 @@ const NEAR_BANK_WETNESS: usize = 1;
 /// Distance from the banks over which the fresh water still wets the land, whatever the rain.
 const NEAR_BANK_WIDTH: f32 = 0.75;
 
-/// Smoothed slope up to which a coast of a planet has a beach, in elevation per map unit.
-const BEACH_SLOPE: f32 = 0.15;
+/// Distance from a coast over which its rise tells whether it is flat, whatever the size of the
+/// cells.
+const BEACH_REACH: f32 = 1.;
+
+/// Difference of elevation of the land within that distance, up to which a coast of a planet has
+/// a beach.
+const BEACH_RISE: f32 = 0.15;
 
 /// Sets the `moisture` of every corner and region of a `MapGraph` whose water
 /// and rivers are assigned, and the temperature too on a planet, from its `MapSettings`.
@@ -242,7 +247,7 @@ pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
 /// stays dry.
 fn smooth_moisture(graph: &mut MapGraph, cell_side: f32) {
     let land = Cells::new(graph, cell_side, Region::is_land);
-    let moisture = land.smoothed(graph, |region| region.moisture);
+    let moisture = land.smoothed(|id| graph.regions[id].moisture);
     if moisture.iter().all(|&m| m == 0.) {
         return;
     }
@@ -293,11 +298,10 @@ impl Cells {
         }
     }
 
-    /// Smooths a `value` of the regions, in the order of `ids`: the mean of those around each
-    /// one, over about `CLIMATE_REACH` and through these regions only.
-    fn smoothed(&self, graph: &MapGraph, value: impl Fn(&Region) -> f32) -> Vec<f32> {
-        let regions = self.ids.iter().map(|&id| &graph.regions[id]);
-        let mut values: Vec<_> = regions.map(value).collect();
+    /// Smooths a `value` of the regions, read from their id: the mean of those around each one,
+    /// over about `CLIMATE_REACH` and through these regions only, in the order of `ids`.
+    fn smoothed(&self, value: impl Fn(usize) -> f32) -> Vec<f32> {
+        let mut values: Vec<_> = self.ids.iter().map(|&id| value(id)).collect();
         for _ in 0..self.passes {
             let mut start = 0;
             let means = self.ends.iter().zip(&values).map(|(&end, own)| {
@@ -407,7 +411,7 @@ fn planet_biomes(
     cell_side: f32,
 ) -> Vec<(usize, Biome)> {
     let land = Cells::new(graph, cell_side, Region::is_land);
-    let temperatures = land.smoothed(graph, |region| region.temperature);
+    let temperatures = land.smoothed(|id| graph.regions[id].temperature);
     let flat_coasts = flat_coasts(graph, cell_side);
     let least = least_wetness(graph, cell_side);
     let biome = |(&id, temperature): (&usize, f32)| {
@@ -433,22 +437,14 @@ fn planet_biomes(
 }
 
 /// Tells which regions of a planet are on a coast flat enough for a beach, with some land behind
-/// it. The slope is smoothed along the coast: that of each cell alone would leave a dotted line.
+/// it. The rise is smoothed along the coast: that of each cell alone would leave a dotted line.
 fn flat_coasts(graph: &MapGraph, cell_side: f32) -> Vec<bool> {
-    let land_around = |region: &Region| {
-        let around = region.neighbors.clone().into_iter();
-        let around = around.map(|id| &graph.regions[id]);
-        around.filter(|other| other.is_land())
-    };
-    let slope = |region: &Region| {
-        let steps = land_around(region).map(|other| (other.elevation - region.elevation).abs());
-        steps.fold(0., f32::max) / cell_side
-    };
+    let rises = land_spans(graph, cell_side, BEACH_REACH);
     let coast = Cells::new(graph, cell_side, |region| region.coast);
+    let inland = |&id: &usize| graph.regions[id].is_land() && !graph.regions[id].coast;
     let mut flat = vec![false; graph.regions.len()];
-    for (&id, slope) in coast.ids.iter().zip(coast.smoothed(graph, slope)) {
-        let inland = land_around(&graph.regions[id]).any(|other| !other.coast);
-        flat[id] = inland && slope <= BEACH_SLOPE;
+    for (&id, rise) in coast.ids.iter().zip(coast.smoothed(|id| rises[id])) {
+        flat[id] = rise <= BEACH_RISE && graph.regions[id].neighbors.iter().any(inland);
     }
     flat
 }
@@ -530,7 +526,13 @@ impl Region {
 /// Tells which regions lie on a mountain: where the land within `MOUNTAIN_REACH` spans more
 /// than `MOUNTAIN_RELIEF`. A plateau is not one, but on its edges.
 fn mountains(graph: &MapGraph, cell_side: f32) -> Vec<bool> {
-    let steps = (MOUNTAIN_REACH / cell_side).round() as usize;
+    let spans = land_spans(graph, cell_side, MOUNTAIN_REACH).into_iter();
+    spans.map(|span| span > MOUNTAIN_RELIEF).collect()
+}
+
+/// Difference between the highest and the lowest land within a `reach: f32` of each region.
+fn land_spans(graph: &MapGraph, cell_side: f32, reach: f32) -> Vec<f32> {
+    let steps = (reach / cell_side).round() as usize;
     // Lowest and highest land around each region, one more cell away at each step. The water
     // counts for none: the depth of the ocean does not raise its coasts.
     let regions = graph.regions.iter();
@@ -549,10 +551,7 @@ fn mountains(graph: &MapGraph, cell_side: f32) -> Vec<bool> {
             })
             .collect();
     }
-    let spans = spans.into_iter();
-    spans
-        .map(|(low, high)| high - low > MOUNTAIN_RELIEF)
-        .collect()
+    spans.into_iter().map(|(low, high)| high - low).collect()
 }
 
 /// Covers the active volcanoes of a `MapGraph` out of the water with dark rock, around a
@@ -1411,13 +1410,26 @@ mod tests {
         let volcanic = volcanic_cells(graph);
         let temperatures = graph.regions.iter().map(|r| r.temperature).collect();
         let temperatures = means_around(graph, settings.size, Region::is_land, temperatures);
-        let slopes = graph.regions.iter().map(|region| {
-            let around = region.neighbors.iter().map(|&id| &graph.regions[id]);
-            let around = around.filter(|other| other.is_land() && region.is_land());
-            let steps = around.map(|other| (other.elevation - region.elevation).abs());
-            steps.fold(0., f32::max) * settings.size as f32 / 64.
+        // How much the land rises within one unit of the coast, smoothed along it.
+        let rises = graph.regions.iter().enumerate().map(|(id, region)| {
+            if !region.coast {
+                return 0.;
+            }
+            let mut near = vec![id];
+            for _ in 0..settings.size / 64 {
+                let around = near.iter().flat_map(|&id| &graph.regions[id].neighbors);
+                let around: Vec<_> = around
+                    .copied()
+                    .filter(|&id| graph.regions[id].is_land())
+                    .collect();
+                near.extend(around);
+                near.sort_unstable();
+                near.dedup();
+            }
+            let elevations = near.iter().map(|&id| graph.regions[id].elevation);
+            elevations.clone().fold(f32::MIN, f32::max) - elevations.fold(f32::MAX, f32::min)
         });
-        let slopes = means_around(graph, settings.size, |r| r.coast, slopes.collect());
+        let rises = means_around(graph, settings.size, |r| r.coast, rises.collect());
         let [width, around] = bank_cells(settings.size);
         let steps = steps_from_water(graph, width + around - 1);
         let mut rows = [0; 4];
@@ -1458,7 +1470,7 @@ mod tests {
                     && !bank
                     && row >= 2
                     && ![TropicalRainForest, TemperateRainForest].contains(&green)
-                    && slopes[id] <= 0.15
+                    && rises[id] <= 0.15
                     && around.any(|other| other.is_land() && !other.coast)
                     && (lower.count() as f32 / land.len() as f32) < 0.49
             };
@@ -2585,7 +2597,10 @@ mod tests {
         let smooth = Cells::new(&graph, 1., Region::is_land);
         assert_eq!(smooth.ids, [0, 1, 3]);
         assert_eq!(smooth.passes, 2);
-        assert_eq!(smooth.smoothed(&graph, |r| r.moisture), [0.5, 0.5, 5.]);
+        assert_eq!(
+            smooth.smoothed(|id| graph.regions[id].moisture),
+            [0.5, 0.5, 5.]
+        );
         // The ranks of the land, in the order of the ids when it is as wet.
         smooth_moisture(&mut graph, 1.);
         let moistures: Vec<_> = graph.regions.iter().map(|r| r.moisture).collect();
@@ -2606,7 +2621,7 @@ mod tests {
             let mut squares = vec![];
             for &from in land.ids.iter().step_by(land.ids.len() / 50) {
                 let site = graph.regions[from].site;
-                let given = land.smoothed(&graph, |r| f32::from(r.site == site));
+                let given = land.smoothed(|id| f32::from(id == from));
                 let total: f32 = given.iter().sum();
                 let given = land.ids.iter().zip(&given);
                 let given = given
