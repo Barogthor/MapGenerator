@@ -1,7 +1,7 @@
 //! Climate of a planet: the temperature of its cells, from the latitude their warmth comes
 //! from, which the currents of the ocean move, their height above the sea, the sunlight, the
 //! tilt of the axis and the global temperature. Its axis is that of z. The tilt also makes the
-//! seasons, softened and delayed by the sea.
+//! seasons, along with the eccentricity of the orbit, softened and delayed by the sea.
 
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
@@ -18,6 +18,9 @@ pub const TILTS: RangeInclusive<f32> = 0.0..=90.0;
 
 /// Shares of the light of the Sun offered to the user, see `MapSettings::sunlight`.
 pub const SUNLIGHTS: RangeInclusive<f32> = 0.5..=1.5;
+
+/// Eccentricities of the orbit offered to the user, see `MapSettings::eccentricity`.
+pub const ECCENTRICITIES: RangeInclusive<f32> = 0.0..=0.3;
 
 /// Temperatures of the cells of a planet, at any height and with any setting of its climate:
 /// they stay inside it, from 0.12 on the coldest summit to 1.15 on the warmest sea.
@@ -65,6 +68,20 @@ pub fn sun_of(date: f32) -> [f32; 2] {
     [cos, sin]
 }
 
+/// Returns the sunlight, as a `f32` in `SUNLIGHTS`, that a planet gets at a `distance: f32` from
+/// its star, that of the Earth being 1: a farther or closer one gets the end of the range.
+pub fn sunlight_at(distance: f32) -> f32 {
+    distance
+        .powi(-2)
+        .clamp(*SUNLIGHTS.start(), *SUNLIGHTS.end())
+}
+
+/// Returns the distance from its star, as a `f32`, that gives a planet its `sunlight: f32`: the
+/// inverse of `sunlight_at`.
+pub fn distance_of(sunlight: f32) -> f32 {
+    sunlight.sqrt().recip()
+}
+
 /// Insolation over the year, as a `f32` whose mean over the planet is 1, from the sine of
 /// the latitude and the `tilt: f32` of the axis in degrees. This is the usual approximation
 /// to the second order: the poles get more sun than the equator beyond a tilt of 54.7°.
@@ -99,11 +116,16 @@ fn temperature(sin_latitude: f32, height: f32, settings: &MapSettings) -> f32 {
     sea_level - LAPSE * height
 }
 
-/// What the insolation of a solstice adds to the temperature of a place that would follow it
-/// at once, as a `f32`, from the sine of its latitude: the first order of the approximation
-/// whose second one is the `insolation` of the year.
+/// What the summer solstice of the north adds to the temperature of a place that would follow
+/// the sun at once, as a `f32`, from the sine of its latitude. The tilt gives the first order of
+/// the approximation whose second one is the `insolation` of the year. The planet is then the
+/// farthest from its star: the eccentricity takes away its own first order, `2e` of that
+/// insolation everywhere, and gives it back on the winter solstice. The mean of the year stays:
+/// a real one gains less than 5 % of sunlight at an eccentricity of 0.3.
 fn solstice(sin_latitude: f32, settings: &MapSettings) -> f32 {
-    SUN * settings.sunlight * 2. * settings.tilt.to_radians().sin() * sin_latitude
+    let sun = SUN * settings.sunlight * 2.;
+    let tilt = sun * settings.tilt.to_radians().sin() * sin_latitude;
+    tilt - sun * settings.eccentricity * insolation(sin_latitude, settings.tilt)
 }
 
 /// Distance from every region of a planet to the ocean, in map units: a whole
@@ -472,6 +494,50 @@ pub(crate) mod tests {
             tilt: 91.,
             ..settings(1)
         });
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the climate is out of range")]
+    fn the_generation_refuses_an_eccentricity_out_of_range() {
+        generate(MapSettings {
+            eccentricity: 0.31,
+            ..settings(1)
+        });
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the climate is out of range")]
+    fn the_generation_refuses_a_negative_eccentricity() {
+        generate(MapSettings {
+            eccentricity: -0.01,
+            ..settings(1)
+        });
+    }
+
+    #[test]
+    fn the_distance_gives_the_sunlight() {
+        // Worked out by hand: the light fades as the square of the distance.
+        for (distance, sunlight) in [
+            (1., 1.),
+            (1.25, 0.64),
+            (0.816_496_6, 1.5),
+            (std::f32::consts::SQRT_2, 0.5),
+        ] {
+            let actual = sunlight_at(distance);
+            assert!((actual - sunlight).abs() < 1e-6, "{distance}: {actual}");
+            let actual = distance_of(sunlight);
+            assert!((actual - distance).abs() < 1e-6, "{sunlight}: {actual}");
+        }
+        assert_eq!((sunlight_at(1.), distance_of(1.)), (1., 1.));
+        // Every distance offered gives a sunlight the generation takes, ends included.
+        for end in [*SUNLIGHTS.start(), *SUNLIGHTS.end()] {
+            let back = sunlight_at(distance_of(end));
+            assert!(SUNLIGHTS.contains(&back), "{end}: {back}");
+        }
+        // No distance leaves it.
+        assert_eq!((sunlight_at(0.5), sunlight_at(2.)), (1.5, 0.5));
     }
 
     #[test]
@@ -1048,6 +1114,149 @@ pub(crate) mod tests {
             assign_temperature(&mut graph, &MapSettings { size, ..settings });
             let actual = graph.regions[cells].seasonal_gap / -0.168;
             assert!((actual - 0.397_67).abs() < 1e-4, "size {size}: {actual}");
+        }
+    }
+
+    #[test]
+    fn the_eccentricity_only_changes_the_seasons() {
+        assert_eq!(MapSettings::default().eccentricity, 0.);
+        assert_eq!(ECCENTRICITIES, 0.0..=0.3);
+        for (settings, graph) in PLANETS.iter() {
+            let seed = settings.seed;
+            let settings = MapSettings {
+                eccentricity: 0.3,
+                ..*settings
+            };
+            let mut eccentric = under(graph, settings);
+            if seed == 1 {
+                assert!(generate(settings) == eccentric, "more than the climate");
+            }
+            for (region, round) in eccentric.regions.iter_mut().zip(&graph.regions) {
+                assert!(region.seasonal_gap < round.seasonal_gap, "seed {seed}");
+                // The mean of the year is that of its dates.
+                let dates = (0..24).map(|i| region.temperature_at(i as f32 / 24.));
+                let year = mean(&dates.collect::<Vec<_>>());
+                assert!((year - round.temperature).abs() < 1e-5, "seed {seed}");
+                region.seasonal_gap = round.seasonal_gap;
+            }
+            // The temperatures, the moisture, the biomes and the currents of the year stay.
+            assert!(eccentric == *graph, "seed {seed}: more than the seasons");
+        }
+
+        // A flat map has no orbit.
+        let flat = |eccentricity| {
+            generate(MapSettings {
+                shape: MapShape::Flat,
+                eccentricity,
+                ..settings(1)
+            })
+        };
+        assert!(flat(0.) == flat(0.3), "the orbit changed a flat map");
+    }
+
+    #[test]
+    fn an_eccentric_orbit_gives_both_hemispheres_the_same_season() {
+        for (settings, graph) in PLANETS.iter() {
+            let seed = settings.seed;
+            let settings = MapSettings {
+                tilt: 0.,
+                eccentricity: 0.2,
+                ..*settings
+            };
+            for region in &warmed(graph, settings).regions {
+                // The closest to the star on the date 0, the warmest as late as any season.
+                let late = region.seasonal_lag / TAU;
+                let [near, far] = [late, late + 0.5].map(|date| region.temperature_at(date));
+                // 0.28 x 0.4 x 0.375 x 0.05 = 0.0021 at least, on the ocean of the poles.
+                let year = region.temperature;
+                assert!(near > year + 0.002, "seed {seed}: {near}, {region:?}");
+                assert!(far < year - 0.002, "seed {seed}: {far}, {region:?}");
+                for date in (0..24).map(|i| region.temperature_at(i as f32 / 24.)) {
+                    let range = far - 1e-5..near + 1e-5;
+                    assert!(range.contains(&date), "seed {seed}: {date}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_eccentric_orbit_strengthens_the_seasons_of_the_south() {
+        for (settings, graph) in PLANETS.iter() {
+            let seed = settings.seed;
+            assert_eq!(settings.tilt, 23.);
+            // The same planet upside down: each cell at the same latitude of the other side.
+            let mut upside_down = graph.clone();
+            for region in &mut upside_down.regions {
+                region.site.z = -region.site.z;
+            }
+            let gaps = |eccentricity| {
+                let settings = MapSettings {
+                    eccentricity,
+                    ..*settings
+                };
+                let sides = [graph, &upside_down].map(|graph| warmed(graph, settings).regions);
+                let [here, there] = sides;
+                let pairs = here.into_iter().zip(there).map(|(here, there)| {
+                    let (north, south) = match here.site.z > 0. {
+                        true => (here, there),
+                        false => (there, here),
+                    };
+                    (north.seasonal_gap, south.seasonal_gap)
+                });
+                pairs.collect::<Vec<_>>()
+            };
+            for ((north, south), (weaker, stronger)) in gaps(0.).into_iter().zip(gaps(0.1)) {
+                assert_eq!(north, -south, "seed {seed}");
+                // What the south gains, the north loses: more than its own seasons near the
+                // equator, where they turn into those of the south.
+                assert!(stronger < south && weaker < north, "seed {seed}");
+                assert!(stronger.abs() > weaker.abs(), "seed {seed}");
+                let change = (stronger - south) - (weaker - north);
+                assert!(change.abs() < 1e-6, "seed {seed}: {change}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_eccentricity_follows_the_insolation() {
+        let gap = |ocean, [x, z]: [f32; 2], tilt, eccentricity, sunlight| {
+            let mut graph = MapGraph {
+                regions: vec![Region {
+                    site: nalgebra_glm::vec3(x, 0., z),
+                    in_map: true,
+                    water: ocean,
+                    ocean,
+                    // The currents carry the warmth of another latitude, not its sun.
+                    latitude_shift: 0.3,
+                    ..Region::default()
+                }],
+                ..MapGraph::default()
+            };
+            let settings = MapSettings {
+                tilt,
+                eccentricity,
+                sunlight,
+                ..settings(1)
+            };
+            assign_temperature(&mut graph, &settings);
+            graph.regions[0].seasonal_gap
+        };
+        let (equator, north, south) = ([10., 0.], [8., 6.], [8., -6.]);
+        // Worked out by hand: 0.28 x 2 sin(tilt) x sin(latitude), less 0.28 x 2e x insolation,
+        // 0.6 of it inland and 0.05 at sea.
+        for (ocean, place, tilt, eccentricity, sunlight, expected) in [
+            (false, equator, 0., 0.25, 1., -0.110_25),
+            (true, equator, 0., 0.25, 1., -0.009_187_5),
+            (false, equator, 0., 0.25, 0.5, -0.055_125),
+            (false, north, 30., 0., 1., 0.1008),
+            (false, north, 30., 0.1, 1., 0.067_725),
+            (false, south, 30., 0.1, 1., -0.133_875),
+        ] {
+            let actual = gap(ocean, place, tilt, eccentricity, sunlight);
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "{ocean}, {place:?}, {tilt}°, {eccentricity}, {sunlight}: {actual}"
+            );
         }
     }
 

@@ -58,8 +58,9 @@ pub struct Region {
     /// planet, see `climate::FREEZING`. Always 0, under that scale, on a flat map, which has no
     /// climate.
     pub temperature: f32,
-    /// What the seasons add to the temperature at most, in the summer of the north, and take
-    /// away in its winter: negative in the south. Always 0 on a flat map.
+    /// What the seasons add to the temperature in the summer of the north, and take away in its
+    /// winter: negative in the south, and with an eccentric orbit up to some latitude of the
+    /// north. Always 0 on a flat map.
     pub seasonal_gap: f32,
     /// How late the seasons come after the sun, in radians, a whole year being 2π: from about
     /// 54 days far inland to 88 at sea.
