@@ -65,7 +65,8 @@ pub struct Region {
     /// How late the seasons come after the sun, in radians, a whole year being 2π: from about
     /// 54 days far inland to 88 at sea.
     pub seasonal_lag: f32,
-    /// Mean moisture of the corners.
+    /// Mean moisture of the corners. On the land of a planet, its rank once smoothed over the
+    /// land around: from the driest region (0) to the wettest (1).
     pub moisture: f32,
     /// `true` for the land of a planet lying on a mountain, whose snow needs no moisture: a
     /// steep relief around it, not a high plateau. Always `false` on a flat map.

@@ -616,15 +616,17 @@ fn show_boundary_legend(ui: &mut Ui) {
     }
 }
 
-/// Tells what the colors of the cells stand for in the view of the biomes.
-fn show_biome_legend(ui: &mut Ui) {
+/// Tells what the colors of the cells stand for in the view of the biomes, those of the shape on
+/// display only: the panel has no room for one more row.
+fn show_biome_legend(ui: &mut Ui, shown: MapShape) {
     ui.separator();
     ui.label("Biomes");
     // Down the first column, then down the second one: a single one leaves the window.
-    let rows = Biome::ALL.len().div_ceil(2);
+    let biomes: Vec<_> = Biome::offered(shown).collect();
+    let rows = biomes.len().div_ceil(2);
     Grid::new("biomes").num_columns(2).show(ui, |ui| {
         for row in 0..rows {
-            for biome in Biome::ALL.iter().skip(row).step_by(rows) {
+            for biome in biomes.iter().skip(row).step_by(rows) {
                 show_legend_row(ui, biome.color().into(), biome_label(*biome));
             }
             ui.end_row();
@@ -773,7 +775,7 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
                         show_widgets(ui, state);
                     });
                 match state.view {
-                    View::Biomes => show_biome_legend(ui),
+                    View::Biomes => show_biome_legend(ui, state.shown),
                     View::Plates => {
                         show_boundary_legend(ui);
                         show_volcano_legend(ui);
@@ -960,39 +962,38 @@ mod tests {
 
     #[test]
     fn the_biomes_view_has_a_legend() {
-        let [biomes, plates, elevation] = [View::Biomes, View::Plates, View::Elevation].map(shapes);
-        for biome in Biome::ALL {
-            let label = biome_label(biome);
-            let row = height(&biomes, label);
-            let row = row.unwrap_or_else(|| panic!("no legend for {biome:?}"));
-            assert!(
-                (0.0..680.).contains(&row),
-                "{biome:?} at {row}: out of the window"
-            );
-            // Its color, on the same row.
-            let color = swatch_color(biome.color().into());
-            let swatch = biomes.iter().any(|shape| match shape {
-                Shape::Rect(rect) => rect.fill == color && (rect.rect.center().y - row).abs() < 4.,
-                _ => false,
-            });
-            assert!(swatch, "no color for {biome:?}");
-            for other in [&plates, &elevation] {
-                assert_eq!(height(other, label), None);
+        for shown in [MapShape::Flat, MapShape::Planet] {
+            let [biomes, plates, elevation] =
+                [View::Biomes, View::Plates, View::Elevation].map(|view| {
+                    shapes_of(State {
+                        view,
+                        shown,
+                        ..State::default()
+                    })
+                });
+            let offered: Vec<_> = Biome::offered(shown).collect();
+            for biome in Biome::ALL {
+                let label = biome_label(biome);
+                for other in [&plates, &elevation] {
+                    assert_eq!(height(other, label), None);
+                }
+                let row = height(&biomes, label);
+                let case = format!("{shown:?}, {biome:?}");
+                // Those the shape cannot have would only take room.
+                assert_eq!(row.is_some(), offered.contains(&biome), "{case}");
+                let Some(row) = row else { continue };
+                assert!((0.0..680.).contains(&row), "{case} at {row}: out");
+                // Its color, on the same row.
+                let color = swatch_color(biome.color().into());
+                let swatch = biomes.iter().any(|shape| match shape {
+                    Shape::Rect(rect) => {
+                        rect.fill == color && (rect.rect.center().y - row).abs() < 4.
+                    }
+                    _ => false,
+                });
+                assert!(swatch, "no color for {case}");
             }
         }
-    }
-
-    #[test]
-    fn the_ice_shows_on_the_globe_and_in_the_legend() {
-        let shapes = shapes(View::Biomes);
-        let row = height(&shapes, "Ice").expect("no legend for the ice");
-        let color = swatch_color(Biome::Ice.color().into());
-        let swatch = shapes.iter().any(|shape| match shape {
-            Shape::Rect(rect) => rect.fill == color && (rect.rect.center().y - row).abs() < 4.,
-            _ => false,
-        });
-        assert!(swatch, "no color for the ice");
-        assert_eq!(Biome::ALL.len(), 18, "a biome is missing from the legend");
     }
 
     /// Clicks on a text of the real interface, then returns the new `State`.
@@ -1669,7 +1670,7 @@ mod tests {
                         assert!(height(&shapes, "Freezing point").is_some(), "{case}");
                     }
                     if offered && view == View::Biomes {
-                        for biome in Biome::ALL {
+                        for biome in Biome::offered(shown) {
                             let row = height(&shapes, biome_label(biome));
                             assert!(row.is_some(), "{case}: no legend for {biome:?}");
                         }
@@ -1824,7 +1825,7 @@ mod tests {
                     assert!((gap - step).abs() < 4., "{case}: {rows:?}");
                 }
                 let mut last: Vec<_> = match view.on(shown) {
-                    View::Biomes => Biome::ALL.map(biome_label).to_vec(),
+                    View::Biomes => Biome::offered(shown).map(biome_label).collect(),
                     View::Plates => [true, false].map(volcano_label).to_vec(),
                     View::Temperature => vec!["Freezing point"],
                     View::Elevation => vec![],
