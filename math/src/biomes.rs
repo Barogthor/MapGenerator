@@ -146,10 +146,10 @@ const LAND_BIOMES: [[Biome; 6]; 4] = {
 /// thresholds of Amit Patel's mapgen2.
 const ELEVATION_ZONES: [f32; 3] = [0.49, 0.82, 0.94];
 
-/// Temperatures under which the land of a planet leaves each zone but the coldest: at sea
-/// level with the default settings, those of latitudes of about 32°, 47° and 65°. The land
-/// freezes with the water. In decreasing order.
-const TEMPERATURE_ZONES: [f32; 3] = [0.75, 0.7, FREEZING];
+/// Temperatures under which the land of a planet leaves the hot zone, then the temperate one for
+/// the cold one: at sea level with the default settings, those of latitudes of about 32° and 47°.
+/// The frozen zone is that of the land under `FREEZING`, from about 65°.
+const TEMPERATURE_ZONES: [f32; 2] = [0.75, 0.7];
 
 /// Share of the moisture left one map unit away from the fresh water.
 const MOISTURE_DECAY: f32 = 0.9;
@@ -418,10 +418,10 @@ fn planet_biomes(
             let snowy = is_snowy(region);
             return (id, if snowy { Biome::Snow } else { Biome::Tundra });
         }
-        // Open land among a frozen one is still in the coldest zone with some vegetation.
-        let zones = TEMPERATURE_ZONES[..2].iter();
+        // Thawed, it has some vegetation, however cold the land around.
+        let zones = TEMPERATURE_ZONES.iter();
         let zone = zones.filter(|&&z| temperature < z).count();
-        let temperate = zone < 2;
+        let temperate = zone < TEMPERATURE_ZONES.len();
         let bank = least[id] == BANK_WETNESS;
         if bank && temperate && wetness(region) == 0 {
             return (id, Biome::Oasis);
@@ -450,9 +450,8 @@ fn slope(graph: &MapGraph, region: &Region) -> f32 {
 
 /// Lowest `wetness` of every region of the land of a planet, whatever the rain: `BANK_WETNESS`
 /// on the banks, then `NEAR_BANK_WETNESS` around them. A bank touches a river or a lake, or lies
-/// within `BANK_WIDTH` of it, and is not frozen.
+/// within `BANK_WIDTH` of it. The frozen land has no use for it.
 fn least_wetness(graph: &MapGraph, cell_side: f32) -> Vec<usize> {
-    let thawed_land = |region: &Region| region.is_land() && region.temperature >= FREEZING;
     let on_water = |region: &Region| {
         let river = |&c: &usize| graph.corners[c].river_flow > 0;
         let lake = |&id: &usize| graph.regions[id].water && !graph.regions[id].ocean;
@@ -460,21 +459,24 @@ fn least_wetness(graph: &MapGraph, cell_side: f32) -> Vec<usize> {
     };
     let cells = |width: f32| (width / cell_side).round() as usize;
     let regions = graph.regions.iter().enumerate();
-    let shores = regions.filter(|(_, region)| thawed_land(region) && on_water(region));
+    let shores = regions.filter(|(_, region)| region.is_land() && on_water(region));
     let mut ring: Vec<_> = shores.map(|(id, _)| id).collect();
     let mut least = vec![0; graph.regions.len()];
     let banks = vec![BANK_WETNESS; cells(BANK_WIDTH).max(1)];
     let around = vec![NEAR_BANK_WETNESS; cells(NEAR_BANK_WIDTH)];
     // One more cell away from the water at each step.
     for wetness in banks.into_iter().chain(around) {
-        ring.retain(|&id| least[id] == 0);
-        let mut next = vec![];
-        for id in ring {
-            least[id] = wetness;
-            let neighbors = graph.regions[id].neighbors.iter().copied();
-            next.extend(neighbors.filter(|&other| thawed_land(&graph.regions[other])));
-        }
-        ring = next;
+        // Each region once, though several of its neighbors led to it.
+        ring.retain(|&id| {
+            let new = least[id] == 0;
+            if new {
+                least[id] = wetness;
+            }
+            new
+        });
+        let next = ring.iter().flat_map(|&id| &graph.regions[id].neighbors);
+        let next = next.copied().filter(|&id| graph.regions[id].is_land());
+        ring = next.collect();
     }
     least
 }
@@ -1360,27 +1362,22 @@ mod tests {
         values
     }
 
-    /// Whether a region is land without frost, over the year.
-    fn is_thawed_land(region: &Region) -> bool {
-        region.is_land() && region.temperature >= FREEZING
-    }
-
     /// Whether a region touches a river or a lake.
     fn is_by_fresh_water(graph: &MapGraph, region: &Region) -> bool {
         let mut corners = region.corners.iter();
         corners.any(|&c| graph.corners[c].river_flow > 0 || touches(graph, c, is_lake))
     }
 
-    /// Steps from the thawed land by the fresh water to the rest of it, up to a number of them.
+    /// Steps from the land by the fresh water to the rest of it, up to a number of them.
     fn steps_from_water(graph: &MapGraph, most: usize) -> Vec<Option<usize>> {
-        let shore = |r: &Region| is_thawed_land(r) && is_by_fresh_water(graph, r);
+        let shore = |r: &Region| r.is_land() && is_by_fresh_water(graph, r);
         let shores = graph.regions.iter().map(|r| shore(r).then_some(0));
         let mut steps: Vec<Option<usize>> = shores.collect();
         for step in 1..=most {
             let next = |(id, region): (usize, &Region)| {
                 let mut around = region.neighbors.iter();
                 let near = around.any(|&other| steps[other].is_some());
-                steps[id].or((near && is_thawed_land(region)).then_some(step))
+                steps[id].or((near && region.is_land()).then_some(step))
             };
             steps = graph.regions.iter().enumerate().map(next).collect();
         }
@@ -2693,7 +2690,8 @@ mod tests {
                 let steps = steps_from_water(&graph, width - 1);
                 let before = oases;
                 for (id, region) in graph.regions.iter().enumerate() {
-                    if steps[id].is_none() || volcanic[id] {
+                    let frozen = region.temperature < FREEZING;
+                    if steps[id].is_none() || volcanic[id] || frozen {
                         assert_ne!(region.biome, Oasis, "{case}: {region:?}");
                         continue;
                     }
