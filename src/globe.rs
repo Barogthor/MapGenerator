@@ -257,15 +257,19 @@ impl Blend {
     fn new(graph: &MapGraph, mut sites: Vec<YearColors>, cell_side: f32) -> Self {
         /// Distance over which the colors are smoothed first, in map units, but on the maps whose
         /// cells are too large for it: the borders of a large map would look sharp. Any wider, the
-        /// small deserts and the banks of the rivers would fade away.
+        /// small deserts would fade away.
         const WIDTH: f32 = 0.25;
+        /// Biomes so narrow that this distance is enough to wash them out: they keep their color,
+        /// which only spreads around them.
+        const NARROW: [Biome; 3] = [Biome::Oasis, Biome::Beach, Biome::Scorched];
 
         let soft: Vec<_> = graph.regions.iter().map(is_soft).collect();
         // The means spread as a random walk does: as far as the square root of their number.
         for _ in 0..(WIDTH / cell_side).powi(2).round() as usize {
             let smoothed = graph.regions.iter().enumerate().map(|(id, region)| {
                 let neighbors = region.neighbors.iter();
-                let around = neighbors.filter(|&&other| soft[id] && soft[other]);
+                let smooth = soft[id] && !NARROW.contains(&region.biome);
+                let around = neighbors.filter(|&&other| smooth && soft[other]);
                 let colors = once(&id).chain(around).map(|&other| sites[other]);
                 mean(colors).unwrap_or(sites[id])
             });
@@ -290,10 +294,9 @@ impl Blend {
 }
 
 /// Tells whether the color of a `Region` of a planet fades into those around, as a `bool`: the
-/// land does, but for the volcanoes, and for the oases and the beaches, too narrow for it.
+/// land does, but for the lava.
 fn is_soft(region: &Region) -> bool {
-    let sharp = [Biome::Scorched, Biome::Lava, Biome::Oasis, Biome::Beach];
-    region.is_land() && !sharp.contains(&region.biome)
+    region.is_land() && region.biome != Biome::Lava
 }
 
 /// A planet in relief: the land raised away from its center, a single height per site and
@@ -1535,10 +1538,11 @@ pub(crate) mod tests {
             std::array::from_fn(|i| std::array::from_fn(|j| sum(i, j) / colors.len() as f32))
         };
         // The colors at the sites are those of the biomes on the first planet, and smoothed once
-        // on the second one, whose cells are smaller.
-        let mut sharp = vec![];
+        // on the second one, whose cells are smaller, but for the narrow biomes.
+        let narrow = [Biome::Oasis, Biome::Beach, Biome::Scorched];
+        let mut lava = 0;
         for (size, smoothed) in [(128, false), (192, true)] {
-            let map = &volcanic_planet(2, size);
+            let map = &volcanic_planet(3, size);
             let graph = map.graph();
             let seasons = MapMesh::new(map, Look::new(View::Biomes, false)).seasons;
             let segments = EdgeLines::new(map).segments();
@@ -1563,22 +1567,22 @@ pub(crate) mod tests {
             let site = |id: usize| colors(&seasons[starts[id]]);
 
             let (mut shared, mut faded, mut changed) = (0, 0, 0);
+            let mut fading = vec![];
             for (id, region) in graph.regions.iter().enumerate() {
                 let case = format!("{size}: {region:?}");
                 let vertices = &seasons[starts[id]..starts[id + 1]];
-                let narrow = matches!(region.biome, Biome::Oasis | Biome::Beach);
-                let rock = matches!(region.biome, Biome::Scorched | Biome::Lava);
-                assert_eq!(is_soft(region), !(region.water || narrow || rock), "{case}");
+                let sharp = region.water || region.biome == Biome::Lava;
+                assert_eq!(is_soft(region), !sharp, "{case}");
                 if !is_soft(region) {
                     assert!(vertices.iter().all(|v| colors(v) == site(id)), "{case}");
                     if region.is_land() {
                         assert!(gap(site(id), own(id)) <= 0.51, "{case}: {:?}", site(id));
-                        sharp.push(region.biome);
+                        lava += 1;
                     }
                     continue;
                 }
                 let mut around = vec![own(id)];
-                if smoothed {
+                if smoothed && !narrow.contains(&region.biome) {
                     let soft = region.neighbors.iter().copied();
                     around.extend(soft.filter(|&r| is_soft(&graph.regions[r])).map(own));
                 }
@@ -1604,7 +1608,10 @@ pub(crate) mod tests {
                         let expected = mean(&ends);
                         assert!(gap(at(step), expected) <= 1.01, "{case}: not {expected:?}");
                     }
-                    faded += usize::from(gap(corner, site(id)) > 10.);
+                    if gap(corner, site(id)) > 10. {
+                        faded += 1;
+                        fading.push(region.biome);
+                    }
 
                     // The same line seen from the other side: the other way round.
                     let other = region.neighbors[(i + 1) % region.neighbors.len()];
@@ -1626,10 +1633,12 @@ pub(crate) mod tests {
             println!("{size}: {shared} shared edges, {faded} faded corners, {changed} sites");
             assert!(shared > 1000 && faded > 1000, "{size}");
             assert_eq!(changed > 1000, smoothed, "{size}: {changed} smoothed sites");
+            for biome in narrow {
+                let count = fading.iter().filter(|&&other| other == biome).count();
+                assert!(count > 20, "{size}: {count} faded corners of {biome:?}");
+            }
         }
-        for biome in [Biome::Beach, Biome::Oasis, Biome::Scorched, Biome::Lava] {
-            assert!(sharp.contains(&biome), "no {biome:?}");
-        }
+        assert!(lava > 0, "no lava");
     }
 
     /// The marks do not depend on where the plates raise their volcanoes: at both poles,
