@@ -9,7 +9,7 @@ use std::ops::{Range, RangeInclusive};
 use nalgebra_glm::{vec3, Vec3};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
-use crate::climate::{sin_latitude, FREEZING};
+use crate::climate::{sin_latitude, sun_of, FREEZING};
 use crate::graph::{MapGraph, Region};
 use crate::map::MapSettings;
 use crate::plates::draw_on_planet;
@@ -121,6 +121,10 @@ const UNSETTLED: f64 = 1e-9;
 /// Distance from its center at which a local wind has died out, in degrees around the planet.
 const LOCAL_REACH: f32 = 40.;
 
+/// Share of the latitude of the sun that the bands of the winds follow: on a planet tilted like
+/// the Earth, about 9° on each side of the year.
+const SUN_SHARE: f32 = 0.4;
+
 /// Strength of a local wind at its center, that of the bands being 1: alone, it turns the wind
 /// there to within 30° of its own direction.
 const LOCAL_STRENGTH: f32 = 2.;
@@ -139,7 +143,7 @@ impl LocalWind {
     fn draw(rng: &mut StdRng) -> Self {
         let center = draw_on_planet(rng).normalize();
         // Any direction to turn from will do: that of the bands is defined everywhere.
-        let from = band_wind(center);
+        let from = band_wind(center, center.z);
         let (sin, cos) = rng.random_range(0.0..TAU).sin_cos();
         Self {
             center,
@@ -160,6 +164,10 @@ impl LocalWind {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlanetWinds {
     local: Vec<LocalWind>,
+    /// Sine of the latitude where the winds of both hemispheres meet: 0 over the year.
+    meeting: f32,
+    /// The same on the summer solstice of the north, the farthest it goes.
+    farthest: f32,
 }
 
 impl PlanetWinds {
@@ -170,7 +178,56 @@ impl PlanetWinds {
         let local = (0..settings.local_wind_count).map(|_| LocalWind::draw(&mut rng));
         Self {
             local: local.collect(),
+            meeting: 0.,
+            farthest: (SUN_SHARE * settings.tilt).to_radians().sin(),
         }
+    }
+
+    /// Returns the `PlanetWinds` of a time of the year, from the first number of
+    /// `climate::sun_of`, a `f32` from -1 to 1: the bands follow the sun, up to a share of the
+    /// tilt of the axis, and the local winds stay. Those of the year are those of 0.
+    pub fn under(&self, sun: f32) -> Self {
+        Self {
+            meeting: sun * self.farthest,
+            ..self.clone()
+        }
+    }
+
+    /// Returns the winds blowing over a `site: Vec3` in turn as the sun comes north: a
+    /// `Vec<([f32; 2], Vec3)>` of the direction of each one, see `at`, and of the values of `sun`
+    /// between which it blows, see `under`, its end excluded. The wind only turns where the limit
+    /// of a band goes by: no place has more than two of them, unless the axis is very tilted.
+    /// The first one starts before any sun, and the last one ends after.
+    pub fn over_year(&self, site: Vec3) -> Vec<([f32; 2], Vec3)> {
+        let sin_latitude = site.normalize().z;
+        let limits = [
+            -WESTERLIES.end,
+            -WESTERLIES.start,
+            0.,
+            WESTERLIES.start,
+            WESTERLIES.end,
+        ];
+        // The sun that brings each limit there: the inverse of `band`. Without any tilt, it is
+        // infinite or not even a number, and no limit goes by.
+        let turns = limits
+            .map(|limit| (sin_latitude - limit) / (1. - limit * sin_latitude) / self.farthest);
+        let mut ends: Vec<_> = turns.into_iter().filter(|turn| turn.abs() < 1.).collect();
+        ends.extend([-1., 1.]);
+        ends.sort_by(f32::total_cmp);
+        let last = ends.len() - 2;
+        let spans = ends.windows(2).enumerate().map(|(i, span)| {
+            let wind = self.under((span[0] + span[1]) / 2.).at(site);
+            let from = if i == 0 { -2. } else { span[0] };
+            let to = if i == last { 2. } else { span[1] };
+            ([from, to], wind)
+        });
+        spans.collect()
+    }
+
+    /// Sine of the latitude whose wind blows over a place, from that of its own one: the poles
+    /// keep theirs. On the map of Mercator, all the bands slide by the same length.
+    fn band(&self, sin_latitude: f32) -> f32 {
+        (sin_latitude - self.meeting) / (1. - self.meeting * sin_latitude)
     }
 
     /// Returns the direction the wind blows towards at a `site: Vec3` of the planet, as a
@@ -181,7 +238,7 @@ impl PlanetWinds {
         const CALM: f32 = 1e-3;
 
         let up = site.normalize();
-        let band = band_wind(up);
+        let band = band_wind(up, self.band(up.z));
         let local = self.local.iter().filter_map(|wind| wind.at(up));
         // Without any, the wind of the bands is not even rounded.
         match local.reduce(|sum, wind| sum + wind) {
@@ -205,13 +262,18 @@ pub(crate) fn east(up: Vec3) -> Vec3 {
 
 /// Wind of the bands of latitude in a direction `up: Vec3` from the center of the planet,
 /// as a unit vector tangent to the sphere: as much along the parallel as along the meridian,
-/// to the east and the pole between 30° and 60°, to the west and the equator elsewhere.
-fn band_wind(up: Vec3) -> Vec3 {
+/// to the east and the pole between 30° and 60°, to the west and the equator elsewhere. The band
+/// is that of a `sin_latitude: f32`, which is `up.z` over the year.
+fn band_wind(up: Vec3, sin_latitude: f32) -> Vec3 {
     let east = east(up);
     // On the equator, neither pole is closer.
-    let hemisphere = if up.z == 0. { 0. } else { up.z.signum() };
+    let hemisphere = if sin_latitude == 0. {
+        0.
+    } else {
+        sin_latitude.signum()
+    };
     let wind = (east + hemisphere * up.cross(&east)).normalize();
-    if WESTERLIES.contains(&up.z.abs()) {
+    if WESTERLIES.contains(&sin_latitude.abs()) {
         wind
     } else {
         -wind
@@ -234,8 +296,44 @@ struct Crossing {
 /// water and temperature are assigned, at the rates of `rainfall`: null on the water. The
 /// frozen water leaves the air as it is.
 pub(crate) fn planet_rainfall(graph: &MapGraph, sea_level: f32, winds: &PlanetWinds) -> Vec<f32> {
-    let around = crossings(graph, sea_level, winds);
-    let air = first_air(graph);
+    rainfall_when(graph, sea_level, winds, |region| region.temperature)
+}
+
+/// Returns the rain of the year on every region of the `MapGraph` of a planet, see
+/// `planet_rainfall`, and that of its solstices, the summer one of the north first: both follow
+/// their winds and the ice of that day. Without any tilt, the year has no season: `None`.
+pub(crate) fn seasonal_rainfall(
+    graph: &MapGraph,
+    settings: &MapSettings,
+) -> (Vec<f32>, Option<[Vec<f32>; 2]>) {
+    let winds = PlanetWinds::new(settings);
+    let year = || planet_rainfall(graph, settings.sea_level, &winds);
+    if settings.tilt == 0. {
+        return (year(), None);
+    }
+    // Each one takes long on a large planet, and they share nothing.
+    std::thread::scope(|scope| {
+        let solstices = [0.5, 0.].map(|date| {
+            let winds = winds.under(sun_of(date)[0]);
+            let temperature = move |region: &Region| region.temperature_at(date);
+            scope.spawn(move || rainfall_when(graph, settings.sea_level, &winds, temperature))
+        });
+        let year = year();
+        (year, Some(solstices.map(|rain| rain.join().unwrap())))
+    })
+}
+
+/// `planet_rainfall` at another time of the year, given by the winds and by the `temperature`
+/// of the water.
+fn rainfall_when(
+    graph: &MapGraph,
+    sea_level: f32,
+    winds: &PlanetWinds,
+    temperature: impl Fn(&Region) -> f32,
+) -> Vec<f32> {
+    let open_water = |r: &Region| r.water && temperature(r) >= FREEZING;
+    let around = crossings(graph, sea_level, winds, open_water);
+    let air = first_air(graph, open_water);
     let air = if winds.local.is_empty() {
         air_after(&around, air, PASSES)
     } else {
@@ -247,8 +345,7 @@ pub(crate) fn planet_rainfall(graph: &MapGraph, sea_level: f32, winds: &PlanetWi
 /// Air of a planet before its first pass, close to where the passes lead: it circles over the
 /// water where the winds part, at 30°, and takes long to fill up. Without open water, no
 /// moisture at all.
-fn first_air(graph: &MapGraph) -> Vec<f32> {
-    let open_water = |r: &Region| r.water && r.temperature >= FREEZING;
+fn first_air(graph: &MapGraph, open_water: impl Fn(&Region) -> bool) -> Vec<f32> {
     let regions = graph.regions.iter();
     regions
         .map(|r| if open_water(r) { 1. } else { 0. })
@@ -378,13 +475,18 @@ type Crossings = (Vec<Crossing>, Vec<(usize, f32)>);
 
 /// Crossings of all the regions of a planet, upwind first as far as the loops of the air and
 /// the local winds allow.
-fn crossings(graph: &MapGraph, sea_level: f32, winds: &PlanetWinds) -> Crossings {
+fn crossings(
+    graph: &MapGraph,
+    sea_level: f32,
+    winds: &PlanetWinds,
+    open_water: impl Fn(&Region) -> bool,
+) -> Crossings {
     let regions = &graph.regions;
     let height = |r: usize| regions[r].elevation.max(sea_level);
     // On the map of Mercator, where the wind of a whole band blows along one diagonal: only
     // the edge of the map, the limits of the bands and the local winds need another pass.
     let along = |region: &Region| {
-        let sin_latitude = sin_latitude(region).abs();
+        let sin_latitude = winds.band(sin_latitude(region)).abs();
         let diagonal = region.site.y.atan2(region.site.x) + sin_latitude.atanh();
         if WESTERLIES.contains(&sin_latitude) {
             diagonal
@@ -422,11 +524,11 @@ fn crossings(graph: &MapGraph, sea_level: f32, winds: &PlanetWinds) -> Crossings
         let (kept, gained) = if region.is_land() {
             let climb = (height(r) - height_in).max(0.);
             ((-RAIN * distance - LIFT * climb).exp(), 0.)
-        } else if region.temperature < FREEZING {
-            (1., 0.)
-        } else {
+        } else if open_water(region) {
             let kept = (-EVAPORATION * distance).exp();
             (kept, 1. - kept)
+        } else {
+            (1., 0.)
         };
         crossings.push(Crossing {
             region: r,
@@ -450,7 +552,11 @@ mod tests {
     const SEA: f32 = 0.5;
 
     /// Winds of a planet without any local one.
-    const BANDS: PlanetWinds = PlanetWinds { local: vec![] };
+    const BANDS: PlanetWinds = PlanetWinds {
+        local: vec![],
+        meeting: 0.,
+        farthest: 0.,
+    };
 
     /// Regions in a row along the x axis, `spacing: f32` apart, each next to the previous
     /// and the next one: land at the given elevation, or ocean for `None`.
@@ -642,6 +748,125 @@ mod tests {
         }
     }
 
+    /// Winds of the bands of a planet with a given tilt of its axis, in degrees.
+    fn tilted(tilt: f32) -> PlanetWinds {
+        PlanetWinds::new(&MapSettings {
+            tilt,
+            ..settings(1)
+        })
+    }
+
+    #[test]
+    fn the_bands_follow_the_sun() {
+        // Worked out by hand, from the latitude the sun leads them to, 0.4 * 23 = 9.2°, whose
+        // sine is s: a limit of sine l goes to (l + s) / (1 + l s).
+        let summer = [-55.05, -21.70, 9.2, 37.66, 64.30];
+        let winter = summer.map(|limit: f32| -limit);
+        let year = [-60f32, -30., 0., 30., 60.];
+        // The same for a tilt of 60°: 24°.
+        let steep = [-45.16, -6.72, 24., 48.90, 70.25];
+        for (tilt, sun, limits) in [
+            (23., 1., summer),
+            (23., 0., year),
+            (23., -1., winter),
+            (60., 1., steep),
+        ] {
+            let winds = tilted(tilt).under(sun);
+            let mut limits = limits.to_vec();
+            limits.sort_by(f32::total_cmp);
+            let ends = [&[-90.], &limits[..], &[90.]].concat();
+            for (band, ends) in ends.windows(2).enumerate() {
+                // From the south pole: to the west, to the east, then again to the west.
+                let side = [-1., 1., -1., -1., 1., -1.][band];
+                let pole = if band < 3 { -1. } else { 1. };
+                for latitude in [ends[0] + 0.05, (ends[0] + ends[1]) / 2., ends[1] - 0.05] {
+                    let [east, north, site] = frame(latitude, 77.);
+                    let wind = winds.at(site);
+                    let case = format!("sun {sun}, {latitude}°: {wind:?}");
+                    assert!(side * wind.dot(&east) > 0.7, "{case}");
+                    assert!(side * pole * wind.dot(&north) > 0.7, "{case}");
+                }
+            }
+        }
+        assert_eq!(tilted(23.).under(0.), tilted(23.));
+        // Without any tilt, the sun does not leave the equator.
+        for latitude in (-89..90).map(|latitude| latitude as f32 + 0.5) {
+            let [_, _, site] = frame(latitude, 12.);
+            assert_eq!(tilted(0.).under(1.).at(site), BANDS.at(site), "{latitude}°");
+        }
+    }
+
+    #[test]
+    fn a_place_has_a_few_winds_over_the_year() {
+        let mut most = 0;
+        for (tilt, count) in [(0., 6), (23., 0), (23., 6), (60., 12), (90., 0)] {
+            let settings = MapSettings {
+                tilt,
+                ..with_local_winds(settings(4), count)
+            };
+            let winds = PlanetWinds::new(&settings);
+            for (latitude, longitude) in
+                (-17..=17).flat_map(|i| (0..12).map(move |j| (5.1 * i as f32, 30. * j as f32)))
+            {
+                let [_, _, site] = frame(latitude, longitude);
+                let turns = winds.over_year(site);
+                let case = format!("tilt {tilt}, {count} winds, {latitude}°, {longitude}°");
+                assert!(
+                    turns[0].0[0] < -1. && turns[turns.len() - 1].0[1] > 1.,
+                    "{case}"
+                );
+                assert!(turns.windows(2).all(|t| t[0].0[1] == t[1].0[0]), "{case}");
+                assert!(tilt > 0. || turns.len() == 1, "{case}: {turns:?}");
+                most = most.max(turns.len());
+                // Every day has the wind of its sun, apart from the very turns.
+                for sun in (-50..=50).map(|i| i as f32 / 50.) {
+                    let ends = turns.iter().flat_map(|(span, _)| span);
+                    if ends.into_iter().any(|end| (end - sun).abs() < 1e-3) {
+                        continue;
+                    }
+                    let mut there = turns.iter().filter(|(t, _)| t[0] <= sun && sun < t[1]);
+                    let (_, wind) = there.next().unwrap();
+                    assert!(there.next().is_none(), "{case}: two winds");
+                    assert_eq!(*wind, winds.under(sun).at(site), "{case}, sun {sun}");
+                }
+            }
+        }
+        assert!((3..=5).contains(&most), "{most} winds at most");
+    }
+
+    #[test]
+    fn the_local_winds_stay_over_the_year() {
+        let still = PlanetWinds::new(&with_local_winds(settings(3), 6));
+        for sun in [-1., 0.5, 1.] {
+            assert_eq!(still.under(sun).local, still.local);
+        }
+    }
+
+    #[test]
+    fn the_solstices_have_their_own_rain() {
+        let (settings, graph) = &PLANETS[0];
+        let winds = PlanetWinds::new(settings);
+        let (year, solstices) = seasonal_rainfall(graph, settings);
+        assert_eq!(year, planet_rainfall(graph, SEA, &winds));
+        // On a planet as warm as it is on that day all the year long.
+        for (rain, (sun, date)) in solstices.unwrap().iter().zip([(1., 0.5), (-1., 0.)]) {
+            let mut that_day = graph.clone();
+            for region in &mut that_day.regions {
+                region.temperature = region.temperature_at(date);
+            }
+            assert!(
+                *rain == planet_rainfall(&that_day, SEA, &winds.under(sun)),
+                "{date}"
+            );
+            assert!(*rain != year, "{date}");
+        }
+        let upright = MapSettings {
+            tilt: 0.,
+            ..*settings
+        };
+        assert!(seasonal_rainfall(graph, &upright).1.is_none());
+    }
+
     /// Planets of the app of seeds 1 to 20, with no river and no other moisture than the
     /// rain of the wind, and this rain.
     static WINDY: LazyLock<Vec<(MapGraph, Vec<f32>)>> = LazyLock::new(|| {
@@ -812,14 +1037,15 @@ mod tests {
                     size,
                     ..settings(seed)
                 });
-                let rain = planet_rainfall(&graph, SEA, &BANDS);
-                let next = gap(&rain, &rain_after(&graph, SEA, &BANDS, PASSES + 1));
-                let limit = gap(&rain, &rain_after(&graph, SEA, &BANDS, 300));
-                println!("size {size}, seed {seed}: {next:.4} a pass, {limit:.4} to the limit");
-                assert!(
-                    next < 0.005 && limit < 0.05,
-                    "{size}, {seed}: {next}, {limit}"
-                );
+                // Over the year, then with the bands of a solstice.
+                for winds in [BANDS, tilted(23.).under(1.), tilted(60.).under(-1.)] {
+                    let rain = planet_rainfall(&graph, SEA, &winds);
+                    let next = gap(&rain, &rain_after(&graph, SEA, &winds, PASSES + 1));
+                    let limit = gap(&rain, &rain_after(&graph, SEA, &winds, 300));
+                    let case = format!("size {size}, seed {seed}, {winds:?}");
+                    println!("{case}: {next:.4} a pass, {limit:.4} to the limit");
+                    assert!(next < 0.005 && limit < 0.05, "{case}: {next}, {limit}");
+                }
             }
         }
     }
@@ -979,6 +1205,7 @@ mod tests {
             });
             let [one, both] = [&local[..1], &local[..]].map(|local| PlanetWinds {
                 local: local.to_vec(),
+                ..BANDS
             });
             let case = format!("{latitude}°");
             assert!(angle(check(&one, place, &case), band) > 30., "{case}");
@@ -1062,6 +1289,7 @@ mod tests {
                             region.latitude_shift = band.latitude_shift;
                             region.temperature = band.temperature;
                             region.moisture = band.moisture;
+                            region.rain_gap = band.rain_gap;
                             region.biome = band.biome;
                             region.color = band.color;
                         }
@@ -1124,8 +1352,8 @@ mod tests {
                 scope.spawn(move || {
                     for count in [6, 12] {
                         let winds = PlanetWinds::new(&with_local_winds(*settings, count));
-                        let around = crossings(graph, SEA, &winds);
-                        let air = settled_air(&around, &first_air(graph));
+                        let around = crossings(graph, SEA, &winds, open_water);
+                        let air = settled_air(&around, &first_air(graph, open_water));
                         // From an empty air, the passes only rise towards the limit, and from
                         // a full one they only fall: on every region, it lies between both.
                         let bounds = [0., 1.]
@@ -1151,10 +1379,15 @@ mod tests {
         });
     }
 
+    /// Whether a region gives moisture to the air over the year.
+    fn open_water(region: &Region) -> bool {
+        region.water && region.temperature >= FREEZING
+    }
+
     /// Rain of a planet after a number of passes, whatever its winds.
     fn rain_after(graph: &MapGraph, sea: f32, winds: &PlanetWinds, passes: usize) -> Vec<f32> {
-        let around = crossings(graph, sea, winds);
-        let air = air_after(&around, first_air(graph), passes);
+        let around = crossings(graph, sea, winds, open_water);
+        let air = air_after(&around, first_air(graph, open_water), passes);
         rain_from(graph, &around, &air)
     }
 
@@ -1208,7 +1441,7 @@ mod tests {
                     };
                     let graph = generate(settings);
                     let winds = PlanetWinds::new(&with_local_winds(settings, 6));
-                    let around = crossings(&graph, SEA, &winds);
+                    let around = crossings(&graph, SEA, &winds, open_water);
                     let rain = planet_rainfall(&graph, SEA, &winds);
                     for air in [0., 1.] {
                         let settled = settled_air(&around, &vec![air; graph.regions.len()]);

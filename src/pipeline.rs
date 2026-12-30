@@ -13,7 +13,7 @@ use math::map::MapShape;
 
 use crate::mesh::{IndexedMesh, MapColors, MapMesh};
 use crate::view::{temperature_gradient, View};
-use crate::{UniformStorage, VertexColor, VertexSeason};
+use crate::{UniformStorage, VertexColor, VertexSeason, VertexWind};
 
 /// Vertices on the graphics card, with the indices of the shapes drawn from them when
 /// they share their vertices.
@@ -291,6 +291,58 @@ impl SeasonPipeline {
     }
 }
 
+/// Draws the arrows of the wind of a planet that are there at a date of the year: the graphics card
+/// has those of the whole year, so that another date sends it nothing else.
+pub struct WindPipeline {
+    vertexes: VertexBuffer<VertexWind>,
+    program: Program,
+}
+
+impl WindPipeline {
+    /// Builds the pipeline of the wind, without any arrow yet.
+    pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
+        let vertex_src = include_str!("../resources/shaders/wind.vs.glsl");
+        let frag_src = include_str!("../resources/shaders/map.fs.glsl");
+        Self {
+            vertexes: VertexBuffer::empty(display, 0).expect("failed to build a vertex buffer"),
+            program: Program::from_source(display, vertex_src, frag_src, None).unwrap(),
+        }
+    }
+
+    /// Replaces the arrows by `data: &[VertexWind]`, three vertices per triangle.
+    pub fn update_vertexes(
+        &mut self,
+        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
+        data: &[VertexWind],
+    ) {
+        self.vertexes = VertexBuffer::new(display, data).expect("failed to build a vertex buffer");
+    }
+
+    /// Draws the arrows of a planet on a `Frame`: those of a `date: f32` of the year in a `View`
+    /// that follows the seasons, else those of the wind of the year, as the ground.
+    pub fn draw(
+        &self,
+        (view, date): (View, f32),
+        frame: &mut Frame,
+        uniforms: &UniformStorage,
+        draw_parameters: &DrawParameters<'_>,
+    ) -> Result<(), DrawError> {
+        let sun = match view.follows_seasons(MapShape::Planet) {
+            true => sun_of(date)[0],
+            false => 0.,
+        };
+        let mut uniforms = uniforms.clone();
+        uniforms.add("sun", UniformValue::Float(sun));
+        frame.draw(
+            &self.vertexes,
+            NoIndices(PrimitiveType::TrianglesList),
+            &self.program,
+            &uniforms,
+            draw_parameters,
+        )
+    }
+}
+
 /// The pipelines drawing a map: what a `MapMesh` is sent to.
 pub struct MapPipelines {
     pub ground: RegionPipeline,
@@ -298,7 +350,7 @@ pub struct MapPipelines {
     pub layers: RegionPipeline,
     pub sites: SitePipeline,
     pub outlines: WirePipeline,
-    pub winds: RegionPipeline,
+    pub winds: WindPipeline,
 }
 
 impl MapPipelines {
@@ -310,7 +362,7 @@ impl MapPipelines {
             layers: RegionPipeline::new(display),
             sites: SitePipeline::new(display),
             outlines: WirePipeline::new(display),
-            winds: RegionPipeline::new(display),
+            winds: WindPipeline::new(display),
         }
     }
 

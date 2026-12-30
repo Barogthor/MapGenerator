@@ -1139,6 +1139,8 @@ pub(crate) mod tests {
                 let year = mean(&dates.collect::<Vec<_>>());
                 assert!((year - round.temperature).abs() < 1e-5, "seed {seed}");
                 region.seasonal_gap = round.seasonal_gap;
+                // The ice of the solstices gives no rain.
+                region.rain_gap = round.rain_gap;
             }
             // The temperatures, the moisture, the biomes and the currents of the year stay.
             assert!(eccentric == *graph, "seed {seed}: more than the seasons");

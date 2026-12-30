@@ -15,7 +15,7 @@ use math::map::MapShape;
 use MapGenerator::mesh::{IndexedMesh, MapColors, MapMesh};
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::view::{temperature_color, View};
-use MapGenerator::{draw_params, UniformStorage, VertexColor, VertexSeason};
+use MapGenerator::{draw_params, UniformStorage, VertexColor, VertexSeason, VertexWind};
 
 /// Number of cells on each side of the window, and side of a cell in pixels.
 const CELLS: usize = 32;
@@ -27,6 +27,8 @@ struct Cell {
     light: f32,
     frozen: [f32; 3],
     thawed: [f32; 3],
+    /// Those of the thawed one on the summer solstice of the north, then on its winter one.
+    rains: [[f32; 3]; 2],
 }
 
 impl Cell {
@@ -46,6 +48,7 @@ impl Cell {
             light: 0.35 + share(0.236_068),
             frozen: color(0.302_776),
             thawed: color(0.316_625),
+            rains: [color(0.162_278), color(0.854_102)],
         }
     }
 
@@ -57,7 +60,12 @@ impl Cell {
         } else {
             let thaw = ((temperature - FREEZING + MELTING) / (2. * MELTING)).clamp(0., 1.);
             let thaw = thaw * thaw * (3. - 2. * thaw);
-            [0, 1, 2].map(|i| self.frozen[i] + thaw * (self.thawed[i] - self.frozen[i]))
+            // The whole color of a solstice on that day, none of it at the equinoxes.
+            let sun = -(std::f32::consts::TAU * date).cos();
+            let [summer, winter] = self.rains;
+            let rain = if sun > 0. { summer } else { winter };
+            let ground = |i: usize| self.thawed[i] + sun.abs() * (rain[i] - self.thawed[i]);
+            [0, 1, 2].map(|i| self.frozen[i] + thaw * (ground(i) - self.frozen[i]))
         };
         color.map(|channel| (channel * self.light).min(1.))
     }
@@ -96,6 +104,63 @@ fn drawn(display: &Display<WindowSurface>, draw: impl Fn(&mut glium::Frame)) -> 
     cells.collect()
 }
 
+/// Checks that the arrows of the wind are only there during their span: here, one per cell.
+fn check_winds(
+    display: &Display<WindowSurface>,
+    pipelines: &mut MapPipelines,
+    cells: &[Cell],
+    uniforms: &UniformStorage,
+) {
+    let span = |id: usize| {
+        // Right before and right after the year: the end of a span is out of it.
+        if id < 2 {
+            return [[-0.5, 0.], [0., 0.5]][id];
+        }
+        let from = 3. * (id as f32 * 0.618_034).fract() - 1.5;
+        [from, from + 0.8]
+    };
+    let vertices = ground(cells, |cell| cell.thawed);
+    let winds = vertices.indices.iter().map(|&index| {
+        let index = index as usize;
+        VertexWind::new(vertices.vertices[index], span(index / 4))
+    });
+    pipelines
+        .winds
+        .update_vertexes(display, &winds.collect::<Vec<_>>());
+    // The winds of the year where the ground has no season, whatever the date.
+    for (view, date, sun) in [
+        (View::Biomes, 0., -1.),
+        (View::Biomes, 0.25, 0.),
+        (View::Temperature, 0.5, 1.),
+        (View::Elevation, 0.5, 0.),
+        (View::Plates, 0., 0.),
+    ] {
+        let seen = drawn(display, |frame| {
+            let winds = &pipelines.winds;
+            winds
+                .draw((view, date), frame, uniforms, &draw_params())
+                .unwrap();
+        });
+        let mut there = 0;
+        for (id, (cell, seen)) in cells.iter().zip(&seen).enumerate() {
+            let [from, to] = span(id);
+            // The sun of the year is null without any rounding, that of a date is not.
+            let exact = !view.follows_seasons(MapShape::Planet);
+            if !exact && (from - sun).abs().min((to - sun).abs()) < 1e-3 {
+                continue;
+            }
+            let shown = from <= sun && sun < to;
+            let color = cell.thawed.map(|channel| (255. * channel).round() as u8);
+            let expected = if shown { color } else { [0; 3] };
+            let close = seen.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
+            assert!(close, "{view:?}, {date}, cell {id}: {seen:?}, {expected:?}");
+            there += usize::from(shown);
+        }
+        assert!((100..cells.len() - 100).contains(&there), "{there} arrows");
+    }
+    println!("the arrows of the wind come and go with the seasons");
+}
+
 fn main() {
     let event_loop = EventLoop::builder().build().unwrap();
     let side = (CELLS * PIXELS) as u32;
@@ -115,7 +180,7 @@ fn main() {
     let cells: Vec<_> = (1..=CELLS * CELLS).map(Cell::new).collect();
     let seasons = cells.iter().flat_map(|cell| {
         let waves = cell.region.seasonal_waves();
-        [VertexSeason::new(waves, cell.light, cell.frozen, cell.thawed); 4]
+        [VertexSeason::new(waves, cell.light, cell.frozen, cell.thawed, cell.rains); 4]
     });
     let mut pipelines = MapPipelines::new(&display);
     // The colors of the ground come later, as those of another view.
@@ -131,7 +196,7 @@ fn main() {
 
     let mut previous = vec![];
     for view in [View::Biomes, View::Temperature] {
-        for date in [0., 0.15, 0.4, 0.65, 0.9] {
+        for date in [0., 0.15, 0.25, 0.5, 0.65, 0.9] {
             // The colors worked out here, for the views and the maps without any season.
             let colors = MapColors {
                 ground: ground(&cells, |cell| cell.color(view, date)).vertices,
@@ -187,4 +252,5 @@ fn main() {
         }
     }
     println!("the shader has the colors of the seasons");
+    check_winds(&display, &mut pipelines, &cells, &uniforms);
 }

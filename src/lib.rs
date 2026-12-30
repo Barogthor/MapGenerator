@@ -108,6 +108,12 @@ impl VertexColor {
 
 glium::implement_vertex!(VertexColor, position, color);
 
+/// A color from 0 to 255 instead of 0 to 1, lighter on the graphics card: its last channel is unused.
+fn bytes(color: [f32; 3]) -> [u8; 4] {
+    let [r, g, b] = color.map(|channel| (255. * channel).round() as u8);
+    [r, g, b, 255]
+}
+
 /// What a vertex of the ground of a planet follows over the year, beside its `VertexColor`: its
 /// color at a date is worked out by the shader of `pipeline::SeasonPipeline`.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -120,21 +126,31 @@ pub struct VertexSeason {
     /// the last channel being unused.
     frozen: [u8; 4],
     thawed: [u8; 4],
+    /// What the rain makes of the thawed one at the summer solstice of the north, then at its
+    /// winter one.
+    summer: [u8; 4],
+    winter: [u8; 4],
 }
 
 impl VertexSeason {
     /// Returns what a vertex follows, from the `Region::seasonal_waves` of its region, the
     /// `light: f32` on it, and both colors of its region, from 0 to 1.
-    pub fn new(waves: [f32; 3], light: f32, frozen: [f32; 3], thawed: [f32; 3]) -> Self {
-        let [frozen, thawed] = [frozen, thawed].map(|color| {
-            let [r, g, b] = color.map(|channel| (255. * channel).round() as u8);
-            [r, g, b, 255]
-        });
+    pub fn new(
+        waves: [f32; 3],
+        light: f32,
+        frozen: [f32; 3],
+        thawed: [f32; 3],
+        rains: [[f32; 3]; 2],
+    ) -> Self {
+        let [summer, winter] = rains;
+        let [frozen, thawed, summer, winter] = [frozen, thawed, summer, winter].map(bytes);
         Self {
             waves,
             light,
             frozen,
             thawed,
+            summer,
+            winter,
         }
     }
 }
@@ -144,7 +160,40 @@ glium::implement_vertex!(
     waves normalize(false),
     light normalize(false),
     frozen normalize(true),
-    thawed normalize(true)
+    thawed normalize(true),
+    summer normalize(true),
+    winter normalize(true)
+);
+
+/// A vertex of an arrow of the wind of a planet, which is only there for a part of the year.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct VertexWind {
+    position: [f32; 3],
+    /// From 0 to 255, the last channel being unused.
+    color: [u8; 4],
+    /// Values of the first number of `math::climate::sun_of` between which the arrow is there,
+    /// its end excluded.
+    span: [f32; 2],
+}
+
+impl VertexWind {
+    /// Returns the `VertexWind` of a `vertex: VertexColor` of an arrow, which is there during a
+    /// `span: [f32; 2]`.
+    pub fn new(vertex: VertexColor, span: [f32; 2]) -> Self {
+        let VertexColor { position, color } = vertex;
+        Self {
+            position,
+            color: bytes(color),
+            span,
+        }
+    }
+}
+
+glium::implement_vertex!(
+    VertexWind,
+    position normalize(false),
+    color normalize(true),
+    span normalize(false)
 );
 
 #[derive(Default, Clone)]

@@ -68,6 +68,10 @@ pub struct Region {
     /// Mean moisture of the corners. On the land of a planet, its rank once smoothed over the
     /// land around: from the driest region (0) to the wettest (1).
     pub moisture: f32,
+    /// What the rain of the summer of the north adds to the moisture of the land of a planet, and
+    /// that of its winter takes away: negative where the winter is the rainy season. Smoothed
+    /// over the land around, and null along the fresh water.
+    pub rain_gap: f32,
     /// `true` for the land of a planet lying on a mountain, whose snow needs no moisture: a
     /// steep relief around it, not a high plateau. Always `false` on a flat map.
     pub mountain: bool,

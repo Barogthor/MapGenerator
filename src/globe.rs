@@ -24,9 +24,9 @@ use crate::mesh::{
 };
 use crate::relief::{clip, height_above_sea, light_on, lit_by, LIGHT, MAX_HEIGHT};
 use crate::view::{boundary_color, volcano_color, Look, View};
-use crate::{VertexColor, VertexSeason};
+use crate::{VertexColor, VertexSeason, VertexWind};
 
-/// Number of arrows of the wind around a planet.
+/// Number of places around a planet with an arrow of the wind.
 const WIND_ARROWS: u16 = 400;
 
 /// Sizes of an arrow of the wind, in map units: its whole length, that of its head, half the
@@ -67,7 +67,7 @@ pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
         sites: globe.sites(),
         outlines: globe.outlines(),
         winds: match map.settings().wind > 0. {
-            true => globe.drape(&wind_arrows(&PlanetWinds::new(map.settings()))),
+            true => globe.winds(&PlanetWinds::new(map.settings())),
             false => vec![],
         },
     }
@@ -85,9 +85,10 @@ pub fn globe_colors(map: &Map, look: Look) -> MapColors {
     }
 }
 
-/// Draws the wind of a planet: `WIND_ARROWS` arrows of the same length, as `Facet`s, where each
-/// one points the way of the `PlanetWinds`. White over a dark background.
-fn wind_arrows(winds: &PlanetWinds) -> Vec<Facet> {
+/// Draws the wind of a planet over the year: arrows of the same length, as `Facet`s, at
+/// `WIND_ARROWS` places, where each one points the way of the `PlanetWinds` as long as they blow
+/// that way, see `PlanetWinds::over_year`, whose span comes with it. White over a dark background.
+fn wind_arrows(winds: &PlanetWinds) -> Vec<([f32; 2], [Facet; 6])> {
     let arrows = (0..WIND_ARROWS).flat_map(|i| {
         // A spiral from a pole to the other, whose places are as far from each other
         // everywhere: each one is a golden angle further around the axis.
@@ -96,7 +97,11 @@ fn wind_arrows(winds: &PlanetWinds) -> Vec<Facet> {
         let radius = (1. - height * height).sqrt();
         let up = Vec3::new(radius * cos, radius * sin, height);
         // Around their places, the arrows of two winds facing each other do not meet.
-        arrow(up, winds.at(up), 1., [PresetColors::WHITE.into(), DARK])
+        let turns = winds.over_year(up).into_iter();
+        turns.map(move |(span, wind)| {
+            let colors = [PresetColors::WHITE.into(), DARK];
+            (span, arrow(up, wind, 1., colors))
+        })
     });
     arrows.collect()
 }
@@ -357,8 +362,15 @@ impl<'a> Globe<'a> {
             let waves = region.seasonal_waves();
             let [frozen, thawed] = [true, false]
                 .map(|frozen| region_color(region, region.biome_when(frozen), sea_level).into());
+            // The water has none: its color, which darkens with the depth, is that of the year.
+            let rains = [region.rain_gap, -region.rain_gap].map(|gap| match gap == 0. {
+                true => thawed,
+                false => region.biome_when(false).color_after(gap).into(),
+            });
             let vertices = lights.by_ref().take(1 + self.outline(id).len());
-            seasons.extend(vertices.map(|&light| VertexSeason::new(waves, light, frozen, thawed)));
+            seasons.extend(
+                vertices.map(|&light| VertexSeason::new(waves, light, frozen, thawed, rains)),
+            );
         }
         seasons
     }
@@ -593,6 +605,25 @@ impl<'a> Globe<'a> {
     /// the pieces in the order of their shapes, as a `Vec<VertexColor>` of triangles turned
     /// outwards.
     fn drape(&self, shapes: &[Facet]) -> Vec<VertexColor> {
+        let mut vertices = vec![];
+        self.drape_each(shapes, |_, triangle| vertices.extend(triangle));
+        vertices
+    }
+
+    /// Arrows of the `PlanetWinds` of the planet over the year, laid on the ground.
+    fn winds(&self, winds: &PlanetWinds) -> Vec<VertexWind> {
+        let (spans, arrows): (Vec<_>, Vec<_>) = wind_arrows(winds).into_iter().unzip();
+        let mut vertices = vec![];
+        self.drape_each(arrows.as_flattened(), |shape, triangle| {
+            let span = spans[shape / arrows[0].len()];
+            vertices.extend(triangle.map(|vertex| VertexWind::new(vertex, span)));
+        });
+        vertices
+    }
+
+    /// Lays every `Facet` on the ground, see `drape`, and gives each triangle to `lay`, with the
+    /// place of its shape among them.
+    fn drape_each(&self, shapes: &[Facet], mut lay: impl FnMut(usize, [VertexColor; 3])) {
         /// Side of a cube relative to the largest region: the fastest one measured.
         const CUBE_SIDE: f32 = 3.;
 
@@ -617,10 +648,9 @@ impl<'a> Globe<'a> {
             cubes.entry(cube(*site)).or_default().push(id);
         }
 
-        let mut vertices = vec![];
         // Kept from one piece to the next: there are too many to allocate each.
         let (mut piece, mut spare) = (vec![], vec![]);
-        for &(points, color) in shapes {
+        for (shape, &(points, color)) in shapes.iter().enumerate() {
             let corners = points.map(seen);
             let middle = (corners[0] + corners[1] + corners[2]) / 3.;
             let around = corners.iter().map(|corner| (corner - middle).norm());
@@ -657,15 +687,15 @@ impl<'a> Globe<'a> {
                     );
                     // A convex piece is a fan of triangles around its first point.
                     for i in 2..piece.len() {
-                        vertices.extend([0, i - 1, i].map(|i| {
+                        let triangle = [0, i - 1, i].map(|i| {
                             let point = plane.ground_at(piece[i]);
                             VertexColor::new(point.x, point.y, point.z, color)
-                        }));
+                        });
+                        lay(shape, triangle);
                     }
                 }
             }
         }
-        vertices
     }
 
     /// Draws the rivers on the ground: a `Vec<VertexColor>` of triangles turned outwards,
@@ -791,7 +821,7 @@ pub(crate) mod tests {
     use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
     use crate::view::{boundary_color, temperature_color, volcano_color, Look, View};
-    use crate::{State, VertexColor};
+    use crate::{State, VertexColor, VertexWind};
 
     /// A planet raised by its plates, then worn by the water, without any volcano: their
     /// marks, which cover the plates, have their own tests on `volcanic_planet`.
@@ -1315,6 +1345,7 @@ pub(crate) mod tests {
         let bytes = |color: Vec3| <[f32; 3]>::from(color).map(|c| (255. * c).round() as u8);
         let color_of = |biome: Biome| Vec3::from(<[f32; 3]>::from(biome.color()));
         let (mut ice, mut snow, mut tundra, mut slopes) = (0, 0, 0, 0);
+        let (mut greener, mut drier) = (0, 0);
         for (seed, tilt) in [(1, 23.), (2, 60.)] {
             let settings = MapSettings {
                 tilt,
@@ -1346,6 +1377,14 @@ pub(crate) mod tests {
                     assert_eq!(season.waves, region.seasonal_waves(), "{case}");
                     assert_eq!(season.frozen[..3], bytes(color(cold)), "{case}");
                     assert_eq!(season.thawed[..3], bytes(color(warm)), "{case}");
+                    let gap = region.rain_gap;
+                    for (rain, gap) in [(season.summer, gap), (season.winter, -gap)] {
+                        let expected = match region.water {
+                            true => bytes(color(warm)),
+                            false => bytes(Vec3::from(<[f32; 3]>::from(warm.color_after(gap)))),
+                        };
+                        assert_eq!(rain[..3], expected, "{case}");
+                    }
                     assert!(!region.water || season.light == 1., "{case}: lit water");
                     slopes += usize::from((season.light - 1.).abs() > 0.05);
                     // In the light, the color of the year is that of the ground.
@@ -1362,13 +1401,16 @@ pub(crate) mod tests {
                 }
                 ice += usize::from(cold == Biome::Ice && warm == Biome::Ocean);
                 snow += usize::from(cold == Biome::Snow);
+                let vertex = &mesh.seasons[start];
+                greener += usize::from(vertex.summer != vertex.thawed && region.rain_gap > 0.);
+                drier += usize::from(vertex.summer != vertex.thawed && region.rain_gap < 0.);
                 tundra += usize::from(cold == Biome::Snow && warm == Biome::Tundra);
                 start = end;
             }
             assert_eq!(start, mesh.seasons.len());
         }
         println!("{ice} oceans, {snow} snowy lands, {tundra} of tundra, {slopes} slopes");
-        for count in [ice, snow, tundra, slopes] {
+        for count in [ice, snow, tundra, slopes, greener, drier] {
             assert!(count > 20, "{count} cells of a kind");
         }
 
@@ -1775,6 +1817,21 @@ pub(crate) mod tests {
         tip: Vec3,
     }
 
+    /// Vertices of the arrows of the wind that are there under a `sun: f32`, see
+    /// `PlanetWinds::under`.
+    fn winds_at(mesh: &MapMesh, sun: f32) -> Vec<VertexColor> {
+        let winds = mesh.winds.iter();
+        let there = winds.filter(|wind| wind.span[0] <= sun && sun < wind.span[1]);
+        there.map(uncovered).collect()
+    }
+
+    /// A vertex of an arrow of the wind, whenever it is there.
+    fn uncovered(wind: &VertexWind) -> VertexColor {
+        let [x, y, z] = wind.position;
+        let [r, g, b, _] = wind.color.map(|channel| f32::from(channel) / 255.);
+        VertexColor::new(x, y, z, [r, g, b])
+    }
+
     /// Tells the arrows of the wind apart: each one is dark, then white over it.
     fn wind_arrows<'a>(winds: &'a [VertexColor], name: &str) -> Vec<DrawnArrow<'a>> {
         let white: [f32; 3] = PresetColors::WHITE.into();
@@ -1855,7 +1912,8 @@ pub(crate) mod tests {
         let (mut followed, mut between) = (0, 0);
         for (map, mesh) in WINDY.iter() {
             let name = name(map);
-            let arrows = wind_arrows(&mesh.winds, &name);
+            let winds = winds_at(mesh, 0.);
+            let arrows = wind_arrows(&winds, &name);
             // As many at every size.
             assert!(
                 (380..=420).contains(&arrows.len()),
@@ -1940,7 +1998,8 @@ pub(crate) mod tests {
             let name = format!("{}, {count} local winds", name(&map));
             // Those which carry the rain of this planet.
             let winds = PlanetWinds::new(&settings);
-            let arrows = wind_arrows(&mesh.winds, &name);
+            let drawn = winds_at(&mesh, 0.);
+            let arrows = wind_arrows(&drawn, &name);
             assert_eq!(arrows.len(), 400, "{name}");
             let mut turned = 0;
             for arrow in &arrows {
@@ -1963,13 +2022,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_arrows_turn_with_the_seasons() {
+        for (seed, tilt, count) in [(1, 23., 0), (4, 23., 6), (7, 60., 6), (2, 0., 6)] {
+            let settings = MapSettings {
+                seed,
+                tilt,
+                size: 64,
+                shape: MapShape::Planet,
+                local_wind_count: count,
+                ..State::default().settings
+            };
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let map = new_map(boundary, settings);
+            let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
+            let year = PlanetWinds::new(&settings);
+            for sun in [-1., -0.4, 0.7, 1.] {
+                let case = format!("{}, tilt {tilt}, sun {sun}", name(&map));
+                let winds = year.under(sun);
+                let drawn = winds_at(&mesh, sun);
+                let arrows = wind_arrows(&drawn, &case);
+                assert_eq!(arrows.len(), 400, "{case}");
+                let mut turned = 0;
+                for arrow in &arrows {
+                    let middle = level(arrow.tail + arrow.tip).normalize();
+                    let wind = winds.at(middle);
+                    // The wind turns at once where two bands meet: no telling on which side.
+                    let beside = [-0.002, 0.002].map(|z| winds.at(middle + z * Vec3::z()));
+                    if beside.iter().any(|other| other.dot(&wind) < 0.99) {
+                        continue;
+                    }
+                    let along = (arrow.tip - arrow.tail).normalize();
+                    assert!(along.dot(&wind) > 0.998, "{case}: {along:?}, not {wind:?}");
+                    turned += usize::from(along.dot(&year.at(middle)) < 0.9);
+                }
+                println!("{case}: {turned} arrows turned by the season");
+                match tilt == 0. {
+                    true => assert_eq!(turned, 0, "{case}"),
+                    false => assert!(turned > 20, "{case}: {turned}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_arrows_of_the_wind_lie_on_the_ground() {
         let white: [f32; 3] = PresetColors::WHITE.into();
         let (mut sea, mut plains, mut summits) = (0, 0, 0);
         for (map, mesh) in WINDY.iter() {
             let name = name(map);
             let ground = Surface::new(&mesh.ground.unrolled());
-            for triangle in mesh.winds.chunks(3) {
+            // Those of the whole year.
+            let year: Vec<_> = mesh.winds.iter().map(uncovered).collect();
+            for triangle in year.chunks(3) {
                 let points = [0, 1, 2].map(|i| position(&triangle[i]));
                 ground.assert_holds(&points, &format!("{name}: arrow of the wind"));
                 let [a, b, c] = points;
@@ -1985,7 +2089,8 @@ pub(crate) mod tests {
                 }
             }
 
-            let arrows = wind_arrows(&mesh.winds, &name);
+            let winds = winds_at(mesh, 0.);
+            let arrows = wind_arrows(&winds, &name);
             assert!(!arrows.is_empty(), "{name}: no arrow of the wind");
             for (id, arrow) in arrows.iter().enumerate() {
                 let both = [arrow.background, arrow.shape].concat();
