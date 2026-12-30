@@ -357,8 +357,17 @@ impl<'a> Globe<'a> {
             let waves = region.seasonal_waves();
             let [frozen, thawed] = [true, false]
                 .map(|frozen| region_color(region, region.biome_when(frozen), sea_level).into());
+            let rains = [region.rain_gap, -region.rain_gap].map(|moisture| {
+                let biome = region.biome_when(false);
+                match moisture == 0. {
+                    true => thawed,
+                    false => biome.color_after(moisture).into(),
+                }
+            });
             let vertices = lights.by_ref().take(1 + self.outline(id).len());
-            seasons.extend(vertices.map(|&light| VertexSeason::new(waves, light, frozen, thawed)));
+            seasons.extend(
+                vertices.map(|&light| VertexSeason::new(waves, light, frozen, thawed, rains)),
+            );
         }
         seasons
     }

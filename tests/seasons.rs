@@ -115,7 +115,13 @@ fn main() {
     let cells: Vec<_> = (1..=CELLS * CELLS).map(Cell::new).collect();
     let seasons = cells.iter().flat_map(|cell| {
         let waves = cell.region.seasonal_waves();
-        [VertexSeason::new(waves, cell.light, cell.frozen, cell.thawed); 4]
+        [VertexSeason::new(
+            waves,
+            cell.light,
+            cell.frozen,
+            cell.thawed,
+            [cell.thawed; 2],
+        ); 4]
     });
     let mut pipelines = MapPipelines::new(&display);
     // The colors of the ground come later, as those of another view.

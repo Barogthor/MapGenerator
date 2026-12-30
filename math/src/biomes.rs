@@ -8,7 +8,7 @@ use crate::climate::FREEZING;
 use crate::color::RGB;
 use crate::graph::{MapGraph, Region};
 use crate::map::{MapSettings, MapShape};
-use crate::wind::{planet_rainfall, rainfall, PlanetWinds};
+use crate::wind::{planet_rainfall, rainfall, rainfall_when, PlanetWinds};
 
 /// Kind of terrain of a region.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +73,43 @@ impl Biome {
         };
         let biomes = Self::ALL.into_iter();
         biomes.filter(|biome| !elsewhere.contains(biome))
+    }
+
+    /// Returns the biomes whose colors the vegetation goes towards in a dry season, then in a wet
+    /// one, as a `[Biome; 2]`: itself where the rain changes nothing.
+    fn beside(self) -> [Self; 2] {
+        match self {
+            Self::SubtropicalDesert => [self, Self::Grassland],
+            Self::TemperateDesert => [self, Self::Grassland],
+            Self::Grassland => [Self::TemperateDesert, Self::TemperateDeciduousForest],
+            Self::TropicalSeasonalForest => [Self::Grassland, Self::TropicalRainForest],
+            Self::TropicalRainForest => [Self::TropicalSeasonalForest, self],
+            Self::TemperateDeciduousForest => [Self::Grassland, Self::TemperateRainForest],
+            Self::TemperateRainForest => [Self::TemperateDeciduousForest, self],
+            Self::Shrubland => [Self::TemperateDesert, Self::Taiga],
+            Self::Taiga => [Self::Shrubland, self],
+            _ => [self, self],
+        }
+    }
+
+    /// Returns the `RGB` color of the biome once the rain of a season added some `moisture: f32`
+    /// to that of the year, or took it away when negative.
+    pub fn color_after(self, moisture: f32) -> RGB {
+        /// Share of the way to the color of the next biome, at most: the biome of the year must
+        /// still be told.
+        const MOST: f32 = 0.7;
+
+        let [drier, wetter] = self.beside();
+        let next = if moisture < 0. { drier } else { wetter };
+        // A biome spans a sixth of the moisture.
+        let share = MOST * (6. * moisture.abs()).min(1.);
+        let (from, to) = (self.color(), next.color());
+        let mix = |from: f32, to: f32| from + share * (to - from);
+        RGB {
+            r: mix(from.r, to.r),
+            g: mix(from.g, to.g),
+            b: mix(from.b, to.b),
+        }
     }
 
     /// Returns the `RGB` color of the biome. That of the ocean is its
@@ -236,6 +273,7 @@ pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
     }
     if settings.shape == MapShape::Planet {
         smooth_moisture(graph, settings.cell_side());
+        assign_rain_gap(graph, settings);
     }
     for (corner, moisture) in graph.corners.iter_mut().zip(moisture) {
         corner.moisture = moisture;
@@ -256,6 +294,46 @@ fn smooth_moisture(graph: &mut MapGraph, cell_side: f32) {
     let last = order.len().saturating_sub(1).max(1) as f32;
     for (rank, place) in order.into_iter().enumerate() {
         graph.regions[land.ids[place]].moisture = rank as f32 / last;
+    }
+}
+
+/// Sets what the seasons of the rain add to the moisture of the land of a planet, from the rain
+/// of both solstices, counted among that of the year. Without any tilt, nor any wind, none.
+fn assign_rain_gap(graph: &mut MapGraph, settings: &MapSettings) {
+    if settings.tilt == 0. || settings.wind == 0. {
+        for region in &mut graph.regions {
+            region.rain_gap = 0.;
+        }
+        return;
+    }
+    let winds = PlanetWinds::new(settings);
+    let land = Cells::new(graph, settings.cell_side(), Region::is_land);
+    let (graph_now, winds) = (&*graph, &winds);
+    let on_land = |rain: Vec<f32>| -> Vec<f32> { land.ids.iter().map(|&id| rain[id]).collect() };
+    let [mut year, summer, winter] = std::thread::scope(|scope| {
+        let solstice = |north: bool| {
+            let winds = winds.at_solstice(settings, north);
+            let date = if north { 0.5 } else { 0. };
+            let at = move |region: &Region| region.temperature_at(date);
+            scope.spawn(move || rainfall_when(graph_now, settings.sea_level, &winds, at))
+        };
+        let solstices = [solstice(true), solstice(false)];
+        let year = planet_rainfall(graph_now, settings.sea_level, winds);
+        let [summer, winter] = solstices.map(|rain| rain.join().unwrap());
+        [year, summer, winter].map(on_land)
+    });
+    year.sort_by(f32::total_cmp);
+    let last = year.len().saturating_sub(1).max(1) as f32;
+    let share = |rain: f32| year.partition_point(|&other| other < rain) as f32 / last;
+    let mut gaps = vec![0.; graph.regions.len()];
+    for ((&id, summer), winter) in land.ids.iter().zip(summer).zip(winter) {
+        gaps[id] = settings.wind * (share(summer) - share(winter)) / 2.;
+    }
+    let smoothed = land.smoothed(|id| gaps[id]);
+    let least = least_wetness(graph, settings.cell_side());
+    for (&id, gap) in land.ids.iter().zip(smoothed) {
+        let bank = least[id] == BANK_WETNESS;
+        graph.regions[id].rain_gap = if bank { 0. } else { gap };
     }
 }
 

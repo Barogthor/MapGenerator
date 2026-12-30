@@ -263,6 +263,7 @@ mod tests {
             }
             for (region, calm) in windy.regions.iter_mut().zip(&calm.regions) {
                 region.moisture = calm.moisture;
+                region.rain_gap = calm.rain_gap;
                 region.biome = calm.biome;
                 region.color = calm.color;
             }

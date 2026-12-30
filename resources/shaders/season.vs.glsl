@@ -8,6 +8,9 @@ in vec3 waves;
 in float light;
 in vec4 frozen;
 in vec4 thawed;
+// What the rain makes of the thawed color at the summer solstice of the north, and at its winter one.
+in vec4 summer;
+in vec4 winter;
 
 out vec3 oColor;
 
@@ -37,7 +40,8 @@ void main() {
         color = textureLod(gradient, (ratio * (count - 1.0) + 0.5) / count, 0.0).rgb;
     } else {
         float thaw = smoothstep(freezing - melting, freezing + melting, temperature);
-        color = mix(frozen.rgb, thawed.rgb, thaw);
+        vec3 rain = sun.x > 0.0 ? summer.rgb : winter.rgb;
+        color = mix(frozen.rgb, mix(thawed.rgb, rain, abs(sun.x)), thaw);
     }
     oColor = min(color * light, 1.0);
 }

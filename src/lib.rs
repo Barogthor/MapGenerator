@@ -120,13 +120,24 @@ pub struct VertexSeason {
     /// the last channel being unused.
     frozen: [u8; 4],
     thawed: [u8; 4],
+    /// What the rain makes of the thawed one at the summer solstice of the north, then at its
+    /// winter one.
+    summer: [u8; 4],
+    winter: [u8; 4],
 }
 
 impl VertexSeason {
     /// Returns what a vertex follows, from the `Region::seasonal_waves` of its region, the
     /// `light: f32` on it, and both colors of its region, from 0 to 1.
-    pub fn new(waves: [f32; 3], light: f32, frozen: [f32; 3], thawed: [f32; 3]) -> Self {
-        let [frozen, thawed] = [frozen, thawed].map(|color| {
+    pub fn new(
+        waves: [f32; 3],
+        light: f32,
+        frozen: [f32; 3],
+        thawed: [f32; 3],
+        rains: [[f32; 3]; 2],
+    ) -> Self {
+        let [summer, winter] = rains;
+        let [frozen, thawed, summer, winter] = [frozen, thawed, summer, winter].map(|color| {
             let [r, g, b] = color.map(|channel| (255. * channel).round() as u8);
             [r, g, b, 255]
         });
@@ -135,6 +146,8 @@ impl VertexSeason {
             light,
             frozen,
             thawed,
+            summer,
+            winter,
         }
     }
 }
@@ -144,7 +157,9 @@ glium::implement_vertex!(
     waves normalize(false),
     light normalize(false),
     frozen normalize(true),
-    thawed normalize(true)
+    thawed normalize(true),
+    summer normalize(true),
+    winter normalize(true)
 );
 
 #[derive(Default, Clone)]
