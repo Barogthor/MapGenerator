@@ -122,7 +122,7 @@ pub struct VertexSeason {
     waves: [f32; 3],
     /// Light on the ground, which multiplies its color.
     light: f32,
-    /// Colors of the region while it is frozen, then thawed, without this light: from 0 to 255,
+    /// Colors of the ground while it is frozen, then thawed, without this light: from 0 to 255,
     /// the last channel being unused.
     frozen: [u8; 4],
     thawed: [u8; 4],
@@ -133,8 +133,8 @@ pub struct VertexSeason {
 }
 
 impl VertexSeason {
-    /// Returns what a vertex follows, from the `Region::seasonal_waves` of its region, the
-    /// `light: f32` on it, and both colors of its region, from 0 to 1.
+    /// Returns what a vertex follows, from the `Region::seasonal_waves` of its place, the
+    /// `light: f32` on it, and its colors, from 0 to 1.
     pub fn new(
         waves: [f32; 3],
         light: f32,

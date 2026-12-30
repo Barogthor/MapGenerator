@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::iter::once;
 
-use math::biomes::FRESH_WATER_COLOR;
+use math::biomes::{Biome, FRESH_WATER_COLOR};
 use math::color::PresetColors;
 use math::currents::Current;
 use math::glm::{Vec2, Vec3};
@@ -62,7 +62,7 @@ pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
     let lights = globe.lights();
     MapMesh {
         ground: globe.ground(&lights, |region| look.view.color(region, map.settings())),
-        seasons: globe.seasons(&lights, map.settings().sea_level),
+        seasons: globe.seasons(&lights, map),
         layers: globe.layers(look.view, map.cell_side()),
         sites: globe.sites(),
         outlines: globe.outlines(),
@@ -219,6 +219,86 @@ fn height_on_globe(elevation: f32, sea_level: f32) -> f32 {
     SUMMIT * above * (1. + SOFTNESS) / (above + SOFTNESS)
 }
 
+/// Colors of a place of the ground over the year: frozen, thawed, then on the summer solstice of
+/// the north and on its winter one.
+type YearColors = [[f32; 3]; 4];
+
+/// Colors, or waves, between two others, `ratio: f32` going from 0 to 1.
+fn mixed<const N: usize>(from: [[f32; 3]; N], to: [[f32; 3]; N], ratio: f32) -> [[f32; 3]; N] {
+    let mix = |i: usize, j: usize| from[i][j] * (1. - ratio) + to[i][j] * ratio;
+    std::array::from_fn(|i| std::array::from_fn(|j| mix(i, j)))
+}
+
+/// Mean of some colors, or waves, or `None` without any.
+fn mean<const N: usize>(colors: impl Iterator<Item = [[f32; 3]; N]>) -> Option<[[f32; 3]; N]> {
+    let (sum, count) = colors.fold(([[0.; 3]; N], 0.), |(mut sum, count), colors| {
+        for (sum, color) in sum.iter_mut().flatten().zip(colors.iter().flatten()) {
+            *sum += color;
+        }
+        (sum, count + 1.)
+    });
+    (count > 0.).then(|| sum.map(|color| color.map(|channel| channel / count)))
+}
+
+/// Colors of a planet whose biomes fade into each other: every region has some at its site, and
+/// shares others at each corner with those it fades into.
+struct Blend {
+    /// Whether each region fades into the others that do.
+    soft: Vec<bool>,
+    /// Colors at the site of each region.
+    sites: Vec<YearColors>,
+    /// Mean of those of the soft regions around each corner: `None` where there is not any.
+    corners: Vec<Option<YearColors>>,
+}
+
+impl Blend {
+    /// Blends the colors of the regions of a `MapGraph`, given as `sites: Vec<YearColors>` in their
+    /// order. The cells are `cell_side: f32` wide.
+    fn new(graph: &MapGraph, mut sites: Vec<YearColors>, cell_side: f32) -> Self {
+        /// Distance over which the colors are smoothed first, in map units, but on the maps whose
+        /// cells are too large for it: the borders of a large map would look sharp. Any wider, the
+        /// small deserts would fade away.
+        const WIDTH: f32 = 0.25;
+        /// Biomes so narrow that this distance is enough to wash them out: they keep their color,
+        /// which only spreads around them.
+        const NARROW: [Biome; 3] = [Biome::Oasis, Biome::Beach, Biome::Scorched];
+
+        let soft: Vec<_> = graph.regions.iter().map(is_soft).collect();
+        // The means spread as a random walk does: as far as the square root of their number.
+        for _ in 0..(WIDTH / cell_side).powi(2).round() as usize {
+            let smoothed = graph.regions.iter().enumerate().map(|(id, region)| {
+                let neighbors = region.neighbors.iter();
+                let smooth = soft[id] && !NARROW.contains(&region.biome);
+                let around = neighbors.filter(|&&other| smooth && soft[other]);
+                let colors = once(&id).chain(around).map(|&other| sites[other]);
+                mean(colors).unwrap_or(sites[id])
+            });
+            sites = smoothed.collect();
+        }
+        let corners = graph.corners.iter().map(|corner| {
+            let touches = corner.touches.iter().filter(|&&id| soft[id]);
+            mean(touches.map(|&id| sites[id]))
+        });
+        Self {
+            corners: corners.collect(),
+            soft,
+            sites,
+        }
+    }
+
+    /// Colors of a region at one of its corners, both given by their ids.
+    fn at_corner(&self, region: usize, corner: usize) -> YearColors {
+        let shared = self.corners[corner].filter(|_| self.soft[region]);
+        shared.unwrap_or(self.sites[region])
+    }
+}
+
+/// Tells whether the color of a `Region` of a planet fades into those around, as a `bool`: the
+/// land does, but for the lava.
+fn is_soft(region: &Region) -> bool {
+    region.is_land() && region.biome != Biome::Lava
+}
+
 /// A planet in relief: the land raised away from its center, a single height per site and
 /// per corner, from which those of the points between two corners follow.
 struct Globe<'a> {
@@ -354,23 +434,55 @@ impl<'a> Globe<'a> {
     }
 
     /// What every vertex of the `ground` follows over the year, in their order, from its
-    /// `lights` and the `sea_level: f32` of the map.
-    fn seasons(&self, lights: &[f32], sea_level: f32) -> Vec<VertexSeason> {
-        let mut lights = lights.iter();
-        let mut seasons = Vec::with_capacity(lights.len());
-        for (id, region) in self.graph.regions.iter().enumerate() {
-            let waves = region.seasonal_waves();
+    /// `lights` and the `map: &Map`. The colors of the biomes fade into each other, see `Blend`.
+    fn seasons(&self, lights: &[f32], map: &Map) -> Vec<VertexSeason> {
+        let sea_level = map.settings().sea_level;
+        let colors = self.graph.regions.iter().map(|region| {
             let [frozen, thawed] = [true, false]
                 .map(|frozen| region_color(region, region.biome_when(frozen), sea_level).into());
             // The water has none: its color, which darkens with the depth, is that of the year.
-            let rains = [region.rain_gap, -region.rain_gap].map(|gap| match gap == 0. {
+            let [summer, winter] = [region.rain_gap, -region.rain_gap].map(|gap| match gap == 0. {
                 true => thawed,
                 false => region.biome_when(false).color_after(gap).into(),
             });
-            let vertices = lights.by_ref().take(1 + self.outline(id).len());
-            seasons.extend(
-                vertices.map(|&light| VertexSeason::new(waves, light, frozen, thawed, rains)),
-            );
+            [frozen, thawed, summer, winter]
+        });
+        let blend = Blend::new(self.graph, colors.collect(), map.cell_side());
+        // Mean of the waves of the land at a corner, but for the rock of the volcanoes.
+        let land_waves = |corner: usize| {
+            let touches = self.graph.corners[corner].touches.iter();
+            let land = touches.map(|&id| &self.graph.regions[id]);
+            let land = land.filter(|other| is_soft(other) && other.biome != Biome::Scorched);
+            mean(land.map(|other| [other.seasonal_waves()]))
+        };
+
+        let mut lights = lights.iter();
+        let mut seasons = Vec::with_capacity(lights.len());
+        for (id, region) in self.graph.regions.iter().enumerate() {
+            let own = [region.seasonal_waves()];
+            let outline = edge_corners(region).flat_map(|ends| {
+                let [from, to] = ends.map(|corner| blend.at_corner(id, corner));
+                // No snow lies on the rock, often colder than the land around, as it is higher:
+                // its edges follow the temperature of this land, to show its snow, which fades
+                // into the rock, only while there is some.
+                let waves = match region.biome {
+                    Biome::Scorched => {
+                        let [from, to] = ends.map(land_waves);
+                        [from.or(to), to.or(from)].map(|waves| waves.unwrap_or(own))
+                    }
+                    _ => [own; 2],
+                };
+                let between = self.ratios().map(move |ratio| {
+                    let waves = mixed(waves[0], waves[1], ratio);
+                    (mixed(from, to, ratio), waves)
+                });
+                once((from, waves[0])).chain(between)
+            });
+            let year = once((blend.sites[id], own)).chain(outline);
+            seasons.extend(year.zip(lights.by_ref()).map(|(year, &light)| {
+                let ([frozen, thawed, summer, winter], [waves]) = year;
+                VertexSeason::new(waves, light, frozen, thawed, [summer, winter])
+            }));
         }
         seasons
     }
@@ -805,7 +917,7 @@ pub(crate) mod tests {
 
     use math::biomes::{Biome, FRESH_WATER_COLOR};
     use math::boundaries::BoundaryKind;
-    use math::climate::FREEZING;
+    use math::climate::{sun_of, FREEZING};
     use math::color::PresetColors;
     use math::currents::Current;
     use math::glm::{Vec2, Vec3};
@@ -816,12 +928,12 @@ pub(crate) mod tests {
     use math::wind::PlanetWinds;
     use math::Boundary;
 
-    use super::Globe;
+    use super::{is_soft, Globe};
     use crate::edges::EdgeLines;
     use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
     use crate::view::{boundary_color, temperature_color, volcano_color, Look, View};
-    use crate::{State, VertexColor, VertexWind};
+    use crate::{State, VertexColor, VertexSeason, VertexWind};
 
     /// A planet raised by its plates, then worn by the water, without any volcano: their
     /// marks, which cover the plates, have their own tests on `volcanic_planet`.
@@ -1373,8 +1485,19 @@ pub(crate) mod tests {
                     _ => color_of(biome),
                 };
                 let vertices = mesh.seasons[start..end].iter();
-                for (season, vertex) in vertices.zip(&mesh.ground.vertices[start..end]) {
-                    assert_eq!(season.waves, region.seasonal_waves(), "{case}");
+                let vertices = vertices.zip(&mesh.ground.vertices[start..end]);
+                for (place, (season, vertex)) in vertices.enumerate() {
+                    // Around its site, the rock of a volcano follows the land by it.
+                    if place == 0 || region.biome != Biome::Scorched {
+                        assert_eq!(season.waves, region.seasonal_waves(), "{case}");
+                    }
+                    assert!(!region.water || season.light == 1., "{case}: lit water");
+                    slopes += usize::from((season.light - 1.).abs() > 0.05);
+                    // Around its site, a biome fades into the others: the cells of this size are
+                    // too large for any smoothing.
+                    if place > 0 && is_soft(region) {
+                        continue;
+                    }
                     assert_eq!(season.frozen[..3], bytes(color(cold)), "{case}");
                     assert_eq!(season.thawed[..3], bytes(color(warm)), "{case}");
                     let gap = region.rain_gap;
@@ -1385,8 +1508,6 @@ pub(crate) mod tests {
                         };
                         assert_eq!(rain[..3], expected, "{case}");
                     }
-                    assert!(!region.water || season.light == 1., "{case}: lit water");
-                    slopes += usize::from((season.light - 1.).abs() > 0.05);
                     // In the light, the color of the year is that of the ground.
                     let year = if frozen_now {
                         season.frozen
@@ -1421,6 +1542,176 @@ pub(crate) mod tests {
             let mesh = MapMesh::new(&flat, Look::new(View::Biomes, in_relief));
             assert!(mesh.seasons.is_empty());
         }
+    }
+
+    /// The land fades from a biome to another, without any seam between two cells, and nothing
+    /// else does.
+    #[test]
+    fn the_biomes_fade_into_each_other() {
+        let colors = |season: &VertexSeason| {
+            let colors = [season.frozen, season.thawed, season.summer, season.winter];
+            colors.map(|color| [0, 1, 2].map(|channel| f32::from(color[channel])))
+        };
+        let gap = |a: [[f32; 3]; 4], b: [[f32; 3]; 4]| {
+            let pairs = a.into_iter().flatten().zip(b.into_iter().flatten());
+            pairs.map(|(a, b)| (a - b).abs()).fold(0., f32::max)
+        };
+        let mean = |colors: &[[[f32; 3]; 4]]| -> [[f32; 3]; 4] {
+            let sum = |i: usize, j: usize| colors.iter().map(|color| color[i][j]).sum::<f32>();
+            std::array::from_fn(|i| std::array::from_fn(|j| sum(i, j) / colors.len() as f32))
+        };
+        // The colors at the sites are those of the biomes on the first planet, and smoothed once
+        // on the second one, whose cells are smaller, but for the narrow biomes.
+        let narrow = [Biome::Oasis, Biome::Beach, Biome::Scorched];
+        let mut lava = 0;
+        for (size, smoothed) in [(128, false), (192, true)] {
+            let map = &volcanic_planet(3, size);
+            let graph = map.graph();
+            let seasons = MapMesh::new(map, Look::new(View::Biomes, false)).seasons;
+            let segments = EdgeLines::new(map).segments();
+            let starts = starts(graph, segments);
+            assert_eq!(starts[graph.regions.len()], seasons.len());
+            // Those of a cell alone, as the shader has them.
+            let own = |id: usize| {
+                let region = &graph.regions[id];
+                let thawed = region.biome_when(false);
+                let gap = region.rain_gap;
+                let colors = [
+                    region.biome_when(true).color(),
+                    thawed.color(),
+                    thawed.color_after(gap),
+                    thawed.color_after(-gap),
+                ];
+                colors.map(|color| <[f32; 3]>::from(color).map(|channel| 255. * channel))
+            };
+            let site = |id: usize| colors(&seasons[starts[id]]);
+
+            let (mut shared, mut faded, mut changed) = (0, 0, 0);
+            let mut fading = vec![];
+            for (id, region) in graph.regions.iter().enumerate() {
+                let case = format!("{size}: {region:?}");
+                let vertices = &seasons[starts[id]..starts[id + 1]];
+                let sharp = region.water || region.biome == Biome::Lava;
+                assert_eq!(is_soft(region), !sharp, "{case}");
+                if !is_soft(region) {
+                    assert!(vertices.iter().all(|v| colors(v) == site(id)), "{case}");
+                    if region.is_land() {
+                        assert!(gap(site(id), own(id)) <= 0.51, "{case}: {:?}", site(id));
+                        lava += 1;
+                    }
+                    continue;
+                }
+                let mut around = vec![own(id)];
+                if smoothed && !narrow.contains(&region.biome) {
+                    let soft = region.neighbors.iter().copied();
+                    around.extend(soft.filter(|&r| is_soft(&graph.regions[r])).map(own));
+                }
+                let expected = mean(&around);
+                assert!(gap(site(id), expected) <= 0.51, "{case}: {:?}", site(id));
+                changed += usize::from(gap(site(id), own(id)) > 1.);
+                let outline = &vertices[1..];
+                for (i, ends) in edge_corners(region).enumerate() {
+                    // At a corner, as much of each of the cells that fade.
+                    let around = graph.corners[ends[0]].touches.into_iter();
+                    let around = around.filter(|&r| is_soft(&graph.regions[r])).map(site);
+                    let expected = mean(&around.collect::<Vec<_>>());
+                    let at = |step: usize| colors(&outline[(segments * i + step) % outline.len()]);
+                    let corner = at(0);
+                    assert!(
+                        gap(corner, expected) <= 1.01,
+                        "{case}: {corner:?}, not {expected:?}"
+                    );
+                    // Then evenly to the next one.
+                    for step in 1..segments {
+                        let mut ends = vec![corner; segments - step];
+                        ends.extend(vec![at(segments); step]);
+                        let expected = mean(&ends);
+                        assert!(gap(at(step), expected) <= 1.01, "{case}: not {expected:?}");
+                    }
+                    if gap(corner, site(id)) > 10. {
+                        faded += 1;
+                        fading.push(region.biome);
+                    }
+
+                    // The same line seen from the other side: the other way round.
+                    let other = region.neighbors[(i + 1) % region.neighbors.len()];
+                    let there = &graph.regions[other];
+                    if !is_soft(there) {
+                        continue;
+                    }
+                    let mut edges = edge_corners(there);
+                    let j = edges.position(|[from, to]| [to, from] == ends).unwrap();
+                    let far = &seasons[starts[other] + 1..starts[other + 1]];
+                    for step in 0..=segments {
+                        let there = &far[(segments * (j + 1) - step) % far.len()];
+                        let seam = gap(at(step), colors(there));
+                        assert!(seam <= 1., "{case}: a seam of {seam}");
+                    }
+                    shared += 1;
+                }
+            }
+            println!("{size}: {shared} shared edges, {faded} faded corners, {changed} sites");
+            assert!(shared > 1000 && faded > 1000, "{size}");
+            assert_eq!(changed > 1000, smoothed, "{size}: {changed} smoothed sites");
+            for biome in narrow {
+                let count = fading.iter().filter(|&&other| other == biome).count();
+                assert!(count > 20, "{size}: {count} faded corners of {biome:?}");
+            }
+        }
+        assert!(lava > 0, "no lava");
+    }
+
+    /// First vertex of each region of the ground, then their number, with `segments` per edge.
+    fn starts(graph: &MapGraph, segments: usize) -> Vec<usize> {
+        let mut starts = vec![0];
+        for region in &graph.regions {
+            starts.push(starts[starts.len() - 1] + 1 + segments * region.corners.len());
+        }
+        starts
+    }
+
+    /// The rock of the volcanoes, whose temperature is not that of the land around, shows the
+    /// snow of this land when there is some, and only then.
+    #[test]
+    fn the_volcanic_rock_freezes_with_the_land_around() {
+        // Dates at which a point around the rock would freeze too late, then too soon.
+        let mut apart = [0; 2];
+        for (seed, size) in [(1, 64), (2, 64), (3, 128)] {
+            let map = &volcanic_planet(seed, size);
+            let graph = map.graph();
+            let seasons = MapMesh::new(map, Look::new(View::Biomes, false)).seasons;
+            let segments = EdgeLines::new(map).segments();
+            let starts = starts(graph, segments);
+            let rocks = graph.regions.iter().enumerate();
+            for (id, rock) in rocks.filter(|(_, region)| region.biome == Biome::Scorched) {
+                for (i, ends) in edge_corners(rock).enumerate() {
+                    for step in 0..segments {
+                        let waves = seasons[starts[id] + 1 + segments * i + step].waves;
+                        // The land by this point: at the corner, or at both ends of the edge.
+                        let ends = if step == 0 { &ends[..1] } else { &ends[..] };
+                        let touches = ends.iter().flat_map(|&end| &graph.corners[end].touches);
+                        let land = touches.map(|&id| &graph.regions[id]);
+                        let land = land.filter(|r| is_soft(r) && r.biome != Biome::Scorched);
+                        let land: Vec<_> = land.collect();
+                        for date in (0..24).map(|date| date as f32 / 24.) {
+                            let [cos, sin] = sun_of(date);
+                            let frozen = waves[0] + waves[1] * cos + waves[2] * sin < FREEZING;
+                            let around = land.iter().map(|r| r.temperature_at(date) < FREEZING);
+                            let count = around.filter(|&frozen| frozen).count();
+                            // Between a land with snow and another without, either will do.
+                            if land.is_empty() || (count > 0 && count < land.len()) {
+                                continue;
+                            }
+                            assert_eq!(frozen, count > 0, "{seed}, {date}, {step}: {rock:?}");
+                            let own = rock.temperature_at(date) < FREEZING;
+                            apart[usize::from(own)] += usize::from(own != frozen);
+                        }
+                    }
+                }
+            }
+        }
+        println!("{apart:?} dates at which the rock itself freezes late, or soon");
+        assert!(apart.iter().all(|&count| count > 100), "{apart:?}");
     }
 
     /// The marks do not depend on where the plates raise their volcanoes: at both poles,
