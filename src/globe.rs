@@ -8,7 +8,6 @@ use std::f32::consts::{PI, TAU};
 use std::iter::once;
 
 use math::biomes::{Biome, FRESH_WATER_COLOR};
-use math::climate::FREEZING;
 use math::color::PresetColors;
 use math::currents::Current;
 use math::glm::{Vec2, Vec3};
@@ -224,15 +223,15 @@ fn height_on_globe(elevation: f32, sea_level: f32) -> f32 {
 /// the north and on its winter one.
 type YearColors = [[f32; 3]; 4];
 
-/// Colors between two others, `ratio: f32` going from 0 to 1.
-fn mixed(from: YearColors, to: YearColors, ratio: f32) -> YearColors {
+/// Colors, or waves, between two others, `ratio: f32` going from 0 to 1.
+fn mixed<const N: usize>(from: [[f32; 3]; N], to: [[f32; 3]; N], ratio: f32) -> [[f32; 3]; N] {
     let mix = |i: usize, j: usize| from[i][j] * (1. - ratio) + to[i][j] * ratio;
     std::array::from_fn(|i| std::array::from_fn(|j| mix(i, j)))
 }
 
-/// Mean of some colors, or `None` without any.
-fn mean(colors: impl Iterator<Item = YearColors>) -> Option<YearColors> {
-    let (sum, count) = colors.fold((YearColors::default(), 0.), |(mut sum, count), colors| {
+/// Mean of some colors, or waves, or `None` without any.
+fn mean<const N: usize>(colors: impl Iterator<Item = [[f32; 3]; N]>) -> Option<[[f32; 3]; N]> {
+    let (sum, count) = colors.fold(([[0.; 3]; N], 0.), |(mut sum, count), colors| {
         for (sum, color) in sum.iter_mut().flatten().zip(colors.iter().flatten()) {
             *sum += color;
         }
@@ -243,8 +242,7 @@ fn mean(colors: impl Iterator<Item = YearColors>) -> Option<YearColors> {
 
 /// Colors of a planet whose biomes fade into each other: every region has some at its site, and
 /// shares others at each corner with those it fades into.
-struct Blend<'a> {
-    graph: &'a MapGraph,
+struct Blend {
     /// Whether each region fades into the others that do.
     soft: Vec<bool>,
     /// Colors at the site of each region.
@@ -253,10 +251,10 @@ struct Blend<'a> {
     corners: Vec<Option<YearColors>>,
 }
 
-impl<'a> Blend<'a> {
+impl Blend {
     /// Blends the colors of the regions of a `MapGraph`, given as `sites: Vec<YearColors>` in their
     /// order. The cells are `cell_side: f32` wide.
-    fn new(graph: &'a MapGraph, mut sites: Vec<YearColors>, cell_side: f32) -> Self {
+    fn new(graph: &MapGraph, mut sites: Vec<YearColors>, cell_side: f32) -> Self {
         /// Distance over which the colors are smoothed first, in map units, but on the maps whose
         /// cells are too large for it: the borders of a large map would look sharp. Any wider, the
         /// small deserts would fade away.
@@ -282,7 +280,6 @@ impl<'a> Blend<'a> {
             mean(touches.map(|&id| sites[id]))
         });
         Self {
-            graph,
             corners: corners.collect(),
             soft,
             sites,
@@ -292,39 +289,7 @@ impl<'a> Blend<'a> {
     /// Colors of a region at one of its corners, both given by their ids.
     fn at_corner(&self, region: usize, corner: usize) -> YearColors {
         let shared = self.corners[corner].filter(|_| self.soft[region]);
-        let shared = shared.unwrap_or(self.sites[region]);
-        match self.graph.regions[region].biome {
-            Biome::Scorched => self.around_rock(region, corner, shared),
-            _ => shared,
-        }
-    }
-
-    /// Colors of a volcanic `rock` at one of its corners, both given by their ids, from those
-    /// `shared: YearColors` there. No snow lies on the rock, often colder than the land around,
-    /// as it is higher: it would show the snow of a land that has none. While it freezes, then
-    /// while it does not, it takes the mean of what this land looks like meanwhile.
-    fn around_rock(&self, rock: usize, corner: usize, shared: YearColors) -> YearColors {
-        /// Number of dates of the year at which the land is looked at.
-        const DATES: usize = 24;
-
-        let is_frozen =
-            |id: usize, date: f32| self.graph.regions[id].temperature_at(date) < FREEZING;
-        let while_frozen = |state: bool| {
-            let dates = (0..DATES).map(|date| date as f32 / DATES as f32);
-            let dates = dates.filter(|&date| is_frozen(rock, date) == state);
-            let colors = dates.flat_map(|date| {
-                let touches = self.graph.corners[corner].touches.iter();
-                let touches = touches.filter(|&&id| self.soft[id]);
-                touches.map(move |&id| match (self.sites[id], is_frozen(id, date)) {
-                    ([frozen, ..], true) => [frozen; 4],
-                    ([_, thawed, summer, winter], false) => [thawed, thawed, summer, winter],
-                })
-            });
-            mean(colors).unwrap_or(shared)
-        };
-        let [frozen, ..] = while_frozen(true);
-        let [_, thawed, summer, winter] = while_frozen(false);
-        [frozen, thawed, summer, winter]
+        shared.unwrap_or(self.sites[region])
     }
 }
 
@@ -483,19 +448,36 @@ impl<'a> Globe<'a> {
             [frozen, thawed, summer, winter]
         });
         let blend = Blend::new(self.graph, colors.collect(), map.cell_side());
+        // No snow lies on the rock of the volcanoes, often colder than the land around, as it is
+        // higher: at its corners, it follows the temperature of this land, to show its snow, which
+        // fades into the rock, only while there is some.
+        let waves_at = |region: &Region, corner: usize| {
+            let own = [region.seasonal_waves()];
+            if region.biome != Biome::Scorched {
+                return own;
+            }
+            let touches = self.graph.corners[corner].touches.iter();
+            let land = touches.map(|&id| &self.graph.regions[id]);
+            let land = land.filter(|other| is_soft(other) && other.biome != Biome::Scorched);
+            mean(land.map(|other| [other.seasonal_waves()])).unwrap_or(own)
+        };
 
         let mut lights = lights.iter();
         let mut seasons = Vec::with_capacity(lights.len());
         for (id, region) in self.graph.regions.iter().enumerate() {
-            let waves = region.seasonal_waves();
             let outline = edge_corners(region).flat_map(|ends| {
                 let [from, to] = ends.map(|corner| blend.at_corner(id, corner));
-                let between = self.ratios().map(move |ratio| mixed(from, to, ratio));
-                once(from).chain(between)
+                let waves = ends.map(|corner| waves_at(region, corner));
+                let between = self.ratios().map(move |ratio| {
+                    let waves = mixed(waves[0], waves[1], ratio);
+                    (mixed(from, to, ratio), waves)
+                });
+                once((from, waves[0])).chain(between)
             });
-            let colors = once(blend.sites[id]).chain(outline);
-            seasons.extend(colors.zip(lights.by_ref()).map(|(colors, &light)| {
-                let [frozen, thawed, summer, winter] = colors;
+            let site = (blend.sites[id], [region.seasonal_waves()]);
+            let year = once(site).chain(outline);
+            seasons.extend(year.zip(lights.by_ref()).map(|(year, &light)| {
+                let ([frozen, thawed, summer, winter], [waves]) = year;
                 VertexSeason::new(waves, light, frozen, thawed, [summer, winter])
             }));
         }
@@ -932,11 +914,11 @@ pub(crate) mod tests {
 
     use math::biomes::{Biome, FRESH_WATER_COLOR};
     use math::boundaries::BoundaryKind;
-    use math::climate::FREEZING;
+    use math::climate::{sun_of, FREEZING};
     use math::color::PresetColors;
     use math::currents::Current;
     use math::glm::{Vec2, Vec3};
-    use math::graph::{MapGraph, Region};
+    use math::graph::MapGraph;
     use math::map::{new_map, Map, MapSettings, MapShape, ReliefSource};
     use math::sphere::PLANET_RADIUS;
     use math::volcanoes::Volcano;
@@ -1502,7 +1484,10 @@ pub(crate) mod tests {
                 let vertices = mesh.seasons[start..end].iter();
                 let vertices = vertices.zip(&mesh.ground.vertices[start..end]);
                 for (place, (season, vertex)) in vertices.enumerate() {
-                    assert_eq!(season.waves, region.seasonal_waves(), "{case}");
+                    // Around its site, the rock of a volcano follows the land by it.
+                    if place == 0 || region.biome != Biome::Scorched {
+                        assert_eq!(season.waves, region.seasonal_waves(), "{case}");
+                    }
                     assert!(!region.water || season.light == 1., "{case}: lit water");
                     slopes += usize::from((season.light - 1.).abs() > 0.05);
                     // Around its site, a biome fades into the others: the cells of this size are
@@ -1581,10 +1566,7 @@ pub(crate) mod tests {
             let graph = map.graph();
             let seasons = MapMesh::new(map, Look::new(View::Biomes, false)).seasons;
             let segments = EdgeLines::new(map).segments();
-            let mut starts = vec![0];
-            for region in &graph.regions {
-                starts.push(starts[starts.len() - 1] + 1 + segments * region.corners.len());
-            }
+            let starts = starts(graph, segments);
             assert_eq!(starts[graph.regions.len()], seasons.len());
             // Those of a cell alone, as the shader has them.
             let own = |id: usize| {
@@ -1600,14 +1582,6 @@ pub(crate) mod tests {
                 colors.map(|color| <[f32; 3]>::from(color).map(|channel| 255. * channel))
             };
             let site = |id: usize| colors(&seasons[starts[id]]);
-            // The rock shares the colors of the land that freezes when it does: for the others,
-            // see `the_volcanic_rock_follows_the_frost_around_it`.
-            let apart = |region: &Region, corner: usize| {
-                let mut touches = graph.corners[corner].touches.iter();
-                let frost = frost(region);
-                region.biome == Biome::Scorched
-                    && touches.any(|&id| self::frost(&graph.regions[id]) != frost)
-            };
 
             let (mut shared, mut faded, mut changed) = (0, 0, 0);
             let mut fading = vec![];
@@ -1641,7 +1615,7 @@ pub(crate) mod tests {
                     let at = |step: usize| colors(&outline[(segments * i + step) % outline.len()]);
                     let corner = at(0);
                     assert!(
-                        apart(region, ends[0]) || gap(corner, expected) <= 1.01,
+                        gap(corner, expected) <= 1.01,
                         "{case}: {corner:?}, not {expected:?}"
                     );
                     // Then evenly to the next one.
@@ -1659,8 +1633,7 @@ pub(crate) mod tests {
                     // The same line seen from the other side: the other way round.
                     let other = region.neighbors[(i + 1) % region.neighbors.len()];
                     let there = &graph.regions[other];
-                    let mut cells = [region, there].into_iter();
-                    if !is_soft(there) || cells.any(|r| ends.iter().any(|&end| apart(r, end))) {
+                    if !is_soft(there) {
                         continue;
                     }
                     let mut edges = edge_corners(there);
@@ -1685,73 +1658,54 @@ pub(crate) mod tests {
         assert!(lava > 0, "no lava");
     }
 
-    /// Whether a `Region` is frozen at 24 dates of the year.
-    fn frost(region: &Region) -> [bool; 24] {
-        std::array::from_fn(|date| region.temperature_at(date as f32 / 24.) < FREEZING)
+    /// First vertex of each region of the ground, then their number, with `segments` per edge.
+    fn starts(graph: &MapGraph, segments: usize) -> Vec<usize> {
+        let mut starts = vec![0];
+        for region in &graph.regions {
+            starts.push(starts[starts.len() - 1] + 1 + segments * region.corners.len());
+        }
+        starts
     }
 
-    /// The rock of the volcanoes has no snow of its own: it does not show that of a land that
-    /// freezes later, nor the green of one that is still frozen.
+    /// The rock of the volcanoes, whose temperature is not that of the land around, shows the
+    /// snow of this land when there is some, and only then.
     #[test]
-    fn the_volcanic_rock_follows_the_frost_around_it() {
-        // The frozen color, or those of the thawed ground: over the year and at both solstices.
-        let shown = |season: &VertexSeason, frozen: bool| {
-            let colors = match frozen {
-                true => [season.frozen; 3],
-                false => [season.thawed, season.summer, season.winter],
-            };
-            colors.map(|color| Vec3::from([0, 1, 2].map(|channel| f32::from(color[channel]))))
-        };
-        // Corners beside a land that is thawed while the rock is frozen, and the other way round.
+    fn the_volcanic_rock_freezes_with_the_land_around() {
+        // Dates at which a corner of the rock would freeze too late, then too soon.
         let mut apart = [0; 2];
-        for seed in 1..=3 {
-            let map = &volcanic_planet(seed, 64);
+        for (seed, size) in [(1, 64), (2, 64), (3, 128)] {
+            let map = &volcanic_planet(seed, size);
             let graph = map.graph();
             let seasons = MapMesh::new(map, Look::new(View::Biomes, false)).seasons;
             let segments = EdgeLines::new(map).segments();
-            let mut starts = vec![0];
-            for region in &graph.regions {
-                starts.push(starts[starts.len() - 1] + 1 + segments * region.corners.len());
-            }
+            let starts = starts(graph, segments);
             let rocks = graph.regions.iter().enumerate();
             for (id, rock) in rocks.filter(|(_, region)| region.biome == Biome::Scorched) {
                 for (i, ends) in edge_corners(rock).enumerate() {
-                    let corner = &seasons[starts[id] + 1 + segments * i];
+                    let waves = seasons[starts[id] + 1 + segments * i].waves;
                     let touches = graph.corners[ends[0]].touches.iter();
-                    let around = touches.map(|&id| (&graph.regions[id], &seasons[starts[id]]));
-                    let around: Vec<_> = around.filter(|(region, _)| is_soft(region)).collect();
-                    for frozen in [true, false] {
-                        let dates = (0..24).filter(|&date| frost(rock)[date] == frozen);
-                        let states = dates.flat_map(|date| {
-                            let states = around.iter();
-                            states.map(move |&(region, site)| (site, frost(region)[date]))
-                        });
-                        let states: Vec<_> = states.collect();
-                        // The rock never freezes, or never thaws.
-                        if states.is_empty() {
+                    let land = touches.map(|&id| &graph.regions[id]);
+                    let land = land.filter(|r| is_soft(r) && r.biome != Biome::Scorched);
+                    let land: Vec<_> = land.collect();
+                    for date in (0..24).map(|date| date as f32 / 24.) {
+                        // As the shader does.
+                        let [cos, sin] = sun_of(date);
+                        let frozen = waves[0] + waves[1] * cos + waves[2] * sin < FREEZING;
+                        let around = land.iter().map(|r| r.temperature_at(date) < FREEZING);
+                        let count = around.filter(|&frozen| frozen).count();
+                        // Between a land with snow and another without, either will do.
+                        if land.is_empty() || (count > 0 && count < land.len()) {
                             continue;
                         }
-                        let other = states.iter().any(|&(_, state)| state != frozen);
-                        apart[usize::from(frozen)] += usize::from(other);
-                        let colors = states.iter().map(|&(site, state)| shown(site, state));
-                        let mut expected = [Vec3::zeros(); 3];
-                        for color in colors {
-                            for (sum, color) in expected.iter_mut().zip(color) {
-                                *sum += color / states.len() as f32;
-                            }
-                        }
-                        // While it is frozen, it has a single color: that of the year.
-                        let colors = shown(corner, frozen).into_iter().zip(expected);
-                        for (color, expected) in colors.take(if frozen { 1 } else { 3 }) {
-                            let gap = (color - expected).amax();
-                            assert!(gap <= 1.01, "{seed}: {color:?}, not {expected:?}: {rock:?}");
-                        }
+                        assert_eq!(frozen, count > 0, "{seed}, {date}: {rock:?}");
+                        let own = rock.temperature_at(date) < FREEZING;
+                        apart[usize::from(own)] += usize::from(own != frozen);
                     }
                 }
             }
         }
-        println!("{apart:?} corners between the rock and a land that does not freeze with it");
-        assert!(apart.iter().all(|&count| count > 10), "{apart:?}");
+        println!("{apart:?} dates at which the rock itself freezes late, or soon");
+        assert!(apart.iter().all(|&count| count > 100), "{apart:?}");
     }
 
     /// The marks do not depend on where the plates raise their volcanoes: at both poles,
