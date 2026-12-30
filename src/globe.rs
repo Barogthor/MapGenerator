@@ -255,11 +255,11 @@ impl Blend {
     /// Blends the `regions: Vec<YearColors>` of a planet, whose cells are `cell_side: f32` wide.
     fn new(graph: &MapGraph, mut regions: Vec<YearColors>, cell_side: f32) -> Self {
         // TEMPORARY, to compare the widths: `none` for sharp borders, else the width in map units
-        // the colors are smoothed over before they are mixed at the corners, 0 by default.
+        // the colors are smoothed over before they are mixed at the corners, 0.25 by default.
         let setting = std::env::var("BLEND").unwrap_or_default();
         let sharp = setting == "none";
         let beaches = setting.ends_with('b');
-        let width: f32 = setting.trim_end_matches('b').parse().unwrap_or(0.);
+        let width: f32 = setting.trim_end_matches('b').parse().unwrap_or(0.25);
 
         let is_soft = |region: &Region| match region.biome {
             Biome::Scorched | Biome::Lava | Biome::Oasis => false,
