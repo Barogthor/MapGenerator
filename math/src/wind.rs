@@ -9,7 +9,7 @@ use std::ops::{Range, RangeInclusive};
 use nalgebra_glm::{vec3, Vec3};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
-use crate::climate::{sin_latitude, FREEZING};
+use crate::climate::{sin_latitude, sun_of, FREEZING};
 use crate::graph::{MapGraph, Region};
 use crate::map::MapSettings;
 use crate::plates::draw_on_planet;
@@ -166,6 +166,8 @@ pub struct PlanetWinds {
     local: Vec<LocalWind>,
     /// Sine of the latitude where the winds of both hemispheres meet: 0 over the year.
     meeting: f32,
+    /// The same on the summer solstice of the north, the farthest it goes.
+    farthest: f32,
 }
 
 impl PlanetWinds {
@@ -177,15 +179,16 @@ impl PlanetWinds {
         Self {
             local: local.collect(),
             meeting: 0.,
+            farthest: (SUN_SHARE * settings.tilt).to_radians().sin(),
         }
     }
 
-    /// Returns the `PlanetWinds` at a solstice, that of the summer of the north or not: the
-    /// bands follow the sun, up to a share of the tilt of the axis, and the local winds stay.
-    pub(crate) fn at_solstice(&self, settings: &MapSettings, north: bool) -> Self {
-        let meeting = (SUN_SHARE * settings.tilt).to_radians().sin();
+    /// Returns the `PlanetWinds` of a time of the year, from the first number of
+    /// `climate::sun_of`, a `f32` from -1 to 1: the bands follow the sun, up to a share of the
+    /// tilt of the axis, and the local winds stay. Those of the year are those of 0.
+    pub fn under(&self, sun: f32) -> Self {
         Self {
-            meeting: if north { meeting } else { -meeting },
+            meeting: sun * self.farthest,
             ..self.clone()
         }
     }
@@ -265,9 +268,33 @@ pub(crate) fn planet_rainfall(graph: &MapGraph, sea_level: f32, winds: &PlanetWi
     rainfall_when(graph, sea_level, winds, |region| region.temperature)
 }
 
+/// Returns the rain of the year on every region of the `MapGraph` of a planet, see
+/// `planet_rainfall`, and that of its solstices, the summer one of the north first: both follow
+/// their winds and the ice of that day. Without any tilt, the year has no season: `None`.
+pub(crate) fn seasonal_rainfall(
+    graph: &MapGraph,
+    settings: &MapSettings,
+) -> (Vec<f32>, Option<[Vec<f32>; 2]>) {
+    let winds = PlanetWinds::new(settings);
+    let year = || planet_rainfall(graph, settings.sea_level, &winds);
+    if settings.tilt == 0. {
+        return (year(), None);
+    }
+    // Each one takes long on a large planet, and they share nothing.
+    std::thread::scope(|scope| {
+        let solstices = [0.5, 0.].map(|date| {
+            let winds = winds.under(sun_of(date)[0]);
+            let temperature = move |region: &Region| region.temperature_at(date);
+            scope.spawn(move || rainfall_when(graph, settings.sea_level, &winds, temperature))
+        });
+        let year = year();
+        (year, Some(solstices.map(|rain| rain.join().unwrap())))
+    })
+}
+
 /// `planet_rainfall` at another time of the year, given by the winds and by the `temperature`
 /// of the water.
-pub(crate) fn rainfall_when(
+fn rainfall_when(
     graph: &MapGraph,
     sea_level: f32,
     winds: &PlanetWinds,
@@ -497,6 +524,7 @@ mod tests {
     const BANDS: PlanetWinds = PlanetWinds {
         local: vec![],
         meeting: 0.,
+        farthest: 0.,
     };
 
     /// Regions in a row along the x axis, `spacing: f32` apart, each next to the previous
@@ -687,6 +715,80 @@ mod tests {
             assert_close(wind.norm(), 1., "pole");
             assert_close(wind.z, 0., "pole");
         }
+    }
+
+    /// Winds of the bands of a planet with a given tilt of its axis, in degrees.
+    fn tilted(tilt: f32) -> PlanetWinds {
+        PlanetWinds::new(&MapSettings {
+            tilt,
+            ..settings(1)
+        })
+    }
+
+    #[test]
+    fn the_bands_follow_the_sun() {
+        // Worked out by hand, from the latitude the sun leads them to, 0.4 * 23 = 9.2°, whose
+        // sine is s: a limit of sine l goes to (l + s) / (1 + l s).
+        let summer = [-55.05, -21.70, 9.2, 37.66, 64.30];
+        let winter = summer.map(|limit: f32| -limit);
+        let year = [-60f32, -30., 0., 30., 60.];
+        for (sun, limits) in [(1., summer), (0., year), (-1., winter)] {
+            let winds = tilted(23.).under(sun);
+            let mut limits = limits.to_vec();
+            limits.sort_by(f32::total_cmp);
+            let ends = [&[-90.], &limits[..], &[90.]].concat();
+            for (band, ends) in ends.windows(2).enumerate() {
+                // From the south pole: to the west, to the east, then again to the west.
+                let side = [-1., 1., -1., -1., 1., -1.][band];
+                let pole = if band < 3 { -1. } else { 1. };
+                for latitude in [ends[0] + 0.05, (ends[0] + ends[1]) / 2., ends[1] - 0.05] {
+                    let [east, north, site] = frame(latitude, 77.);
+                    let wind = winds.at(site);
+                    let case = format!("sun {sun}, {latitude}°: {wind:?}");
+                    assert!(side * wind.dot(&east) > 0.7, "{case}");
+                    assert!(side * pole * wind.dot(&north) > 0.7, "{case}");
+                }
+            }
+        }
+        assert_eq!(tilted(23.).under(0.), tilted(23.));
+        // Without any tilt, the sun does not leave the equator.
+        for latitude in (-89..90).map(|latitude| latitude as f32 + 0.5) {
+            let [_, _, site] = frame(latitude, 12.);
+            assert_eq!(tilted(0.).under(1.).at(site), BANDS.at(site), "{latitude}°");
+        }
+    }
+
+    #[test]
+    fn the_local_winds_stay_over_the_year() {
+        let still = PlanetWinds::new(&with_local_winds(settings(3), 6));
+        for sun in [-1., 0.5, 1.] {
+            assert_eq!(still.under(sun).local, still.local);
+        }
+    }
+
+    #[test]
+    fn the_solstices_have_their_own_rain() {
+        let (settings, graph) = &PLANETS[0];
+        let winds = PlanetWinds::new(settings);
+        let (year, solstices) = seasonal_rainfall(graph, settings);
+        assert_eq!(year, planet_rainfall(graph, SEA, &winds));
+        // On a planet as warm as it is on that day all the year long.
+        for (rain, (sun, date)) in solstices.unwrap().iter().zip([(1., 0.5), (-1., 0.)]) {
+            let mut that_day = graph.clone();
+            for region in &mut that_day.regions {
+                region.temperature = region.temperature_at(date);
+            }
+            assert!(
+                *rain == planet_rainfall(&that_day, SEA, &winds.under(sun)),
+                "{date}"
+            );
+            assert!(*rain != year, "{date}");
+        }
+        let upright = MapSettings {
+            tilt: 0.,
+            ..*settings
+        };
+        assert!(seasonal_rainfall(graph, &upright).1.is_none());
     }
 
     /// Planets of the app of seeds 1 to 20, with no river and no other moisture than the

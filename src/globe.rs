@@ -357,12 +357,10 @@ impl<'a> Globe<'a> {
             let waves = region.seasonal_waves();
             let [frozen, thawed] = [true, false]
                 .map(|frozen| region_color(region, region.biome_when(frozen), sea_level).into());
-            let rains = [region.rain_gap, -region.rain_gap].map(|moisture| {
-                let biome = region.biome_when(false);
-                match moisture == 0. {
-                    true => thawed,
-                    false => biome.color_after(moisture).into(),
-                }
+            // The water has none: its color, which darkens with the depth, is that of the year.
+            let rains = [region.rain_gap, -region.rain_gap].map(|gap| match gap == 0. {
+                true => thawed,
+                false => region.biome_when(false).color_after(gap).into(),
             });
             let vertices = lights.by_ref().take(1 + self.outline(id).len());
             seasons.extend(
@@ -1324,6 +1322,7 @@ pub(crate) mod tests {
         let bytes = |color: Vec3| <[f32; 3]>::from(color).map(|c| (255. * c).round() as u8);
         let color_of = |biome: Biome| Vec3::from(<[f32; 3]>::from(biome.color()));
         let (mut ice, mut snow, mut tundra, mut slopes) = (0, 0, 0, 0);
+        let (mut greener, mut drier) = (0, 0);
         for (seed, tilt) in [(1, 23.), (2, 60.)] {
             let settings = MapSettings {
                 tilt,
@@ -1355,6 +1354,14 @@ pub(crate) mod tests {
                     assert_eq!(season.waves, region.seasonal_waves(), "{case}");
                     assert_eq!(season.frozen[..3], bytes(color(cold)), "{case}");
                     assert_eq!(season.thawed[..3], bytes(color(warm)), "{case}");
+                    let gap = region.rain_gap;
+                    for (rain, gap) in [(season.summer, gap), (season.winter, -gap)] {
+                        let expected = match region.water {
+                            true => bytes(color(warm)),
+                            false => bytes(Vec3::from(<[f32; 3]>::from(warm.color_after(gap)))),
+                        };
+                        assert_eq!(rain[..3], expected, "{case}");
+                    }
                     assert!(!region.water || season.light == 1., "{case}: lit water");
                     slopes += usize::from((season.light - 1.).abs() > 0.05);
                     // In the light, the color of the year is that of the ground.
@@ -1371,13 +1378,16 @@ pub(crate) mod tests {
                 }
                 ice += usize::from(cold == Biome::Ice && warm == Biome::Ocean);
                 snow += usize::from(cold == Biome::Snow);
+                let vertex = &mesh.seasons[start];
+                greener += usize::from(vertex.summer != vertex.thawed && region.rain_gap > 0.);
+                drier += usize::from(vertex.summer != vertex.thawed && region.rain_gap < 0.);
                 tundra += usize::from(cold == Biome::Snow && warm == Biome::Tundra);
                 start = end;
             }
             assert_eq!(start, mesh.seasons.len());
         }
         println!("{ice} oceans, {snow} snowy lands, {tundra} of tundra, {slopes} slopes");
-        for count in [ice, snow, tundra, slopes] {
+        for count in [ice, snow, tundra, slopes, greener, drier] {
             assert!(count > 20, "{count} cells of a kind");
         }
 
