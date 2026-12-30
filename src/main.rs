@@ -276,7 +276,7 @@ impl App {
         layers.draw(frame, uniforms, &params).unwrap();
         if context.ui_state.show_winds {
             let winds = &context.pipelines.winds;
-            winds.draw(frame, uniforms, &params).unwrap();
+            winds.draw(seen, frame, uniforms, &params).unwrap();
         }
     }
 

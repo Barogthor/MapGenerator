@@ -193,6 +193,36 @@ impl PlanetWinds {
         }
     }
 
+    /// Returns the winds blowing over a `site: Vec3` in turn as the sun comes north: a
+    /// `Vec<([f32; 2], Vec3)>` of the direction of each one, see `at`, and of the values of `sun`
+    /// between which it blows, see `under`, its end excluded. The wind only turns where the limit
+    /// of a band goes by: no place has more than two of them, unless the axis is very tilted.
+    /// The first one starts before any sun, and the last one ends after.
+    pub fn over_year(&self, site: Vec3) -> Vec<([f32; 2], Vec3)> {
+        let sin_latitude = site.normalize().z;
+        let limits = [
+            -WESTERLIES.end,
+            -WESTERLIES.start,
+            0.,
+            WESTERLIES.start,
+            WESTERLIES.end,
+        ];
+        // The sun that brings each limit there: the inverse of `band`.
+        let turns = limits
+            .map(|limit| (sin_latitude - limit) / (1. - limit * sin_latitude) / self.farthest);
+        let mut ends: Vec<_> = turns.into_iter().filter(|turn| turn.abs() < 1.).collect();
+        ends.extend([-1., 1.]);
+        ends.sort_by(f32::total_cmp);
+        let last = ends.len() - 2;
+        let spans = ends.windows(2).enumerate().map(|(i, span)| {
+            let wind = self.under((span[0] + span[1]) / 2.).at(site);
+            let from = if i == 0 { -2. } else { span[0] };
+            let to = if i == last { 2. } else { span[1] };
+            ([from, to], wind)
+        });
+        spans.collect()
+    }
+
     /// Sine of the latitude whose wind blows over a place, from that of its own one: the poles
     /// keep theirs. On the map of Mercator, all the bands slide by the same length.
     fn band(&self, sin_latitude: f32) -> f32 {
@@ -756,6 +786,44 @@ mod tests {
             let [_, _, site] = frame(latitude, 12.);
             assert_eq!(tilted(0.).under(1.).at(site), BANDS.at(site), "{latitude}°");
         }
+    }
+
+    #[test]
+    fn a_place_has_a_few_winds_over_the_year() {
+        let mut most = 0;
+        for (tilt, count) in [(0., 6), (23., 0), (23., 6), (60., 12), (90., 0)] {
+            let settings = MapSettings {
+                tilt,
+                ..with_local_winds(settings(4), count)
+            };
+            let winds = PlanetWinds::new(&settings);
+            for (latitude, longitude) in
+                (-17..=17).flat_map(|i| (0..12).map(move |j| (5.1 * i as f32, 30. * j as f32)))
+            {
+                let [_, _, site] = frame(latitude, longitude);
+                let turns = winds.over_year(site);
+                let case = format!("tilt {tilt}, {count} winds, {latitude}°, {longitude}°");
+                assert!(
+                    turns[0].0[0] < -1. && turns[turns.len() - 1].0[1] > 1.,
+                    "{case}"
+                );
+                assert!(turns.windows(2).all(|t| t[0].0[1] == t[1].0[0]), "{case}");
+                assert!(tilt > 0. || turns.len() == 1, "{case}: {turns:?}");
+                most = most.max(turns.len());
+                // Every day has the wind of its sun, apart from the very turns.
+                for sun in (-50..=50).map(|i| i as f32 / 50.) {
+                    let ends = turns.iter().flat_map(|(span, _)| span);
+                    if ends.into_iter().any(|end| (end - sun).abs() < 1e-3) {
+                        continue;
+                    }
+                    let mut there = turns.iter().filter(|(t, _)| t[0] <= sun && sun < t[1]);
+                    let (_, wind) = there.next().unwrap();
+                    assert!(there.next().is_none(), "{case}: two winds");
+                    assert_eq!(*wind, winds.under(sun).at(site), "{case}, sun {sun}");
+                }
+            }
+        }
+        assert!((3..=5).contains(&most), "{most} winds at most");
     }
 
     #[test]

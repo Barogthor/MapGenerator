@@ -14,7 +14,7 @@ use crate::edges::EdgeLines;
 use crate::globe::{globe_colors, globe_mesh};
 use crate::relief::{relief_colors, relief_mesh};
 use crate::view::{boundary_color, volcano_color, Look, View};
-use crate::{VertexColor, VertexSeason};
+use crate::{VertexColor, VertexSeason, VertexWind};
 
 /// Height of the rivers and arrows, above the outlines.
 const OVERLAY_Z: f32 = 2.;
@@ -80,8 +80,9 @@ pub struct MapMesh {
     /// Lines: the frame of the map, then the edges of the regions.
     pub outlines: IndexedMesh,
     /// Triangles of the arrows of the wind over a planet, in the order they cover each
-    /// other, the same in every `View`: none on a flat map, nor without any wind.
-    pub winds: Vec<VertexColor>,
+    /// other, those of the whole year together, the same in every `View`: none on a flat map,
+    /// nor without any wind.
+    pub winds: Vec<VertexWind>,
     /// What each vertex of the ground of a planet follows over the year, the same in every
     /// `View`: none on a flat map.
     pub seasons: Vec<VertexSeason>,

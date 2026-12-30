@@ -162,6 +162,30 @@ glium::implement_vertex!(
     winter normalize(true)
 );
 
+/// A vertex of an arrow of the wind of a planet, which is only there for a part of the year.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct VertexWind {
+    position: [f32; 3],
+    color: [f32; 3],
+    /// Values of the first number of `math::climate::sun_of` between which the arrow is there,
+    /// its end excluded.
+    span: [f32; 2],
+}
+
+impl VertexWind {
+    /// Returns the `VertexColor` of an arrow which is there during a `span: [f32; 2]`.
+    pub fn new(vertex: VertexColor, span: [f32; 2]) -> Self {
+        let VertexColor { position, color } = vertex;
+        Self {
+            position,
+            color,
+            span,
+        }
+    }
+}
+
+glium::implement_vertex!(VertexWind, position, color, span);
+
 #[derive(Default, Clone)]
 pub struct UniformStorage<'a>(HashMap<String, UniformValue<'a>>);
 

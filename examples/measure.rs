@@ -29,7 +29,7 @@ use MapGenerator::background::{Drawing, Job, Part, Worker};
 use MapGenerator::mesh::{MapColors, MapMesh};
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::view::{Look, View};
-use MapGenerator::{draw_params, State, UniformStorage, VertexColor, VertexSeason};
+use MapGenerator::{draw_params, State, UniformStorage, VertexColor, VertexSeason, VertexWind};
 
 fn boundary() -> Boundary {
     Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.)
@@ -234,11 +234,11 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
                 mesh.layers.len(),
                 mesh.sites.len(),
                 mesh.outlines.vertices.len(),
-                mesh.winds.len(),
             ];
             let indices = [mesh.ground.indices.len(), mesh.outlines.indices.len()];
             let bytes = vertices.iter().sum::<usize>() * size_of::<VertexColor>()
                 + indices.iter().sum::<usize>() * size_of::<u32>()
+                + mesh.winds.len() * size_of::<VertexWind>()
                 + mesh.seasons.len() * size_of::<VertexSeason>();
             let start = Instant::now();
             pipelines.upload(display, &mesh);
@@ -271,6 +271,12 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
                     .outlines
                     .draw(&mut frame, &uniforms, &params)
                     .unwrap();
+                if shape == MapShape::Planet {
+                    pipelines
+                        .winds
+                        .draw(seen, &mut frame, &uniforms, &params)
+                        .unwrap();
+                }
                 display.finish();
                 frames.push(start.elapsed());
                 frame.finish().unwrap();
@@ -292,7 +298,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
                 vertices[2],
                 vertices[3],
                 indices[1],
-                vertices[4],
+                mesh.winds.len(),
                 bytes / 1_000_000,
             );
         }

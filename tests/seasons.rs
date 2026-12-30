@@ -15,7 +15,7 @@ use math::map::MapShape;
 use MapGenerator::mesh::{IndexedMesh, MapColors, MapMesh};
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::view::{temperature_color, View};
-use MapGenerator::{draw_params, UniformStorage, VertexColor, VertexSeason};
+use MapGenerator::{draw_params, UniformStorage, VertexColor, VertexSeason, VertexWind};
 
 /// Number of cells on each side of the window, and side of a cell in pixels.
 const CELLS: usize = 32;
@@ -102,6 +102,57 @@ fn drawn(display: &Display<WindowSurface>, draw: impl Fn(&mut glium::Frame)) -> 
         [0, 1, 2].map(|channel| image.data[pixel + channel])
     });
     cells.collect()
+}
+
+/// Checks that the arrows of the wind are only there during their span: here, one per cell.
+fn check_winds(
+    display: &Display<WindowSurface>,
+    pipelines: &mut MapPipelines,
+    cells: &[Cell],
+    uniforms: &UniformStorage,
+) {
+    let span = |id: usize| {
+        let from = 3. * (id as f32 * 0.618_034).fract() - 1.5;
+        [from, from + 0.8]
+    };
+    let vertices = ground(cells, |cell| cell.thawed);
+    let winds = vertices.indices.iter().map(|&index| {
+        let index = index as usize;
+        VertexWind::new(vertices.vertices[index], span(index / 4))
+    });
+    pipelines
+        .winds
+        .update_vertexes(display, &winds.collect::<Vec<_>>());
+    // The winds of the year where the ground has no season, whatever the date.
+    for (view, date, sun) in [
+        (View::Biomes, 0., -1.),
+        (View::Biomes, 0.25, 0.),
+        (View::Temperature, 0.5, 1.),
+        (View::Elevation, 0.5, 0.),
+        (View::Plates, 0., 0.),
+    ] {
+        let seen = drawn(display, |frame| {
+            let winds = &pipelines.winds;
+            winds
+                .draw((view, date), frame, uniforms, &draw_params())
+                .unwrap();
+        });
+        let mut there = 0;
+        for (id, (cell, seen)) in cells.iter().zip(&seen).enumerate() {
+            let [from, to] = span(id);
+            if (from - sun).abs().min((to - sun).abs()) < 1e-3 {
+                continue;
+            }
+            let shown = from <= sun && sun < to;
+            let color = cell.thawed.map(|channel| (255. * channel).round() as u8);
+            let expected = if shown { color } else { [0; 3] };
+            let close = seen.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
+            assert!(close, "{view:?}, {date}, cell {id}: {seen:?}, {expected:?}");
+            there += usize::from(shown);
+        }
+        assert!((100..cells.len() - 100).contains(&there), "{there} arrows");
+    }
+    println!("the arrows of the wind come and go with the seasons");
 }
 
 fn main() {
@@ -195,4 +246,5 @@ fn main() {
         }
     }
     println!("the shader has the colors of the seasons");
+    check_winds(&display, &mut pipelines, &cells, &uniforms);
 }
