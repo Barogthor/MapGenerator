@@ -122,8 +122,8 @@ pub struct VertexSeason {
     waves: [f32; 3],
     /// Light on the ground, which multiplies its color.
     light: f32,
-    /// Colors of the ground while it is frozen, then thawed, without this light: from 0 to 255,
-    /// the last channel being unused.
+    /// Colors of the ground while it is frozen, then thawed, without this light: from 0 to 255.
+    /// The last channel of the first one is null `without_snow`, the others are unused.
     frozen: [u8; 4],
     thawed: [u8; 4],
     /// What the rain makes of the thawed one at the summer solstice of the north, then at its
@@ -152,6 +152,13 @@ impl VertexSeason {
             summer,
             winter,
         }
+    }
+
+    /// The same vertex, on a ground where the snow of the land around only fades: the limit of
+    /// the frost does not cross it.
+    pub fn without_snow(mut self) -> Self {
+        self.frozen[3] = 0;
+        self
     }
 }
 

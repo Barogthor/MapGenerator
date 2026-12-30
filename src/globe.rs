@@ -299,6 +299,11 @@ fn is_soft(region: &Region) -> bool {
     region.is_land() && region.biome != Biome::Lava
 }
 
+/// Tells whether a `Region` is of the rock or of the lava of a volcano, as a `bool`.
+fn is_volcanic(region: &Region) -> bool {
+    matches!(region.biome, Biome::Scorched | Biome::Lava)
+}
+
 /// A planet in relief: the land raised away from its center, a single height per site and
 /// per corner, from which those of the points between two corners follow.
 struct Globe<'a> {
@@ -448,12 +453,11 @@ impl<'a> Globe<'a> {
             [frozen, thawed, summer, winter]
         });
         let blend = Blend::new(self.graph, colors.collect(), map.cell_side());
-        // Mean of the waves of the land at a corner, but for the rock of the volcanoes.
-        let land_waves = |corner: usize| {
+        // Mean of the waves of some regions around a corner.
+        let waves_at = |corner: usize, kept: &dyn Fn(&Region) -> bool| {
             let touches = self.graph.corners[corner].touches.iter();
-            let land = touches.map(|&id| &self.graph.regions[id]);
-            let land = land.filter(|other| is_soft(other) && other.biome != Biome::Scorched);
-            mean(land.map(|other| [other.seasonal_waves()]))
+            let around = touches.map(|&id| &self.graph.regions[id]);
+            mean(around.filter(|r| kept(r)).map(|r| [r.seasonal_waves()]))
         };
 
         let mut lights = lights.iter();
@@ -462,16 +466,18 @@ impl<'a> Globe<'a> {
             let own = [region.seasonal_waves()];
             let outline = edge_corners(region).flat_map(|ends| {
                 let [from, to] = ends.map(|corner| blend.at_corner(id, corner));
-                // No snow lies on the rock, often colder than the land around, as it is higher:
-                // its edges follow the temperature of this land, to show its snow, which fades
-                // into the rock, only while there is some.
-                let waves = match region.biome {
-                    Biome::Scorched => {
-                        let [from, to] = ends.map(land_waves);
-                        [from.or(to), to.or(from)].map(|waves| waves.unwrap_or(own))
-                    }
-                    _ => [own; 2],
-                };
+                // The frost crosses the cells of the land, and those of the water, but neither
+                // reaches the other: the coast stays sharp. No snow lies on the rock of the
+                // volcanoes, often colder than the land around, as it is higher: its edges follow
+                // this land, to show its snow only while there is some.
+                let [from_land, to_land] = ends.map(|corner| {
+                    waves_at(corner, &|r| r.water == region.water && !is_volcanic(r))
+                });
+                let alone = ends.map(|corner| waves_at(corner, &is_volcanic).unwrap_or(own));
+                let waves = [
+                    from_land.or(to_land).unwrap_or(alone[0]),
+                    to_land.or(from_land).unwrap_or(alone[1]),
+                ];
                 let between = self.ratios().map(move |ratio| {
                     let waves = mixed(waves[0], waves[1], ratio);
                     (mixed(from, to, ratio), waves)
@@ -481,7 +487,11 @@ impl<'a> Globe<'a> {
             let year = once((blend.sites[id], own)).chain(outline);
             seasons.extend(year.zip(lights.by_ref()).map(|(year, &light)| {
                 let ([frozen, thawed, summer, winter], [waves]) = year;
-                VertexSeason::new(waves, light, frozen, thawed, [summer, winter])
+                let season = VertexSeason::new(waves, light, frozen, thawed, [summer, winter]);
+                match region.biome == Biome::Scorched {
+                    true => season.without_snow(),
+                    false => season,
+                }
             }));
         }
         seasons

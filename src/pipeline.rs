@@ -220,7 +220,7 @@ impl SeasonPipeline {
     /// Builds the pipeline of the seasons, without any vertex yet.
     pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
         let vertex_src = include_str!("../resources/shaders/season.vs.glsl");
-        let frag_src = include_str!("../resources/shaders/map.fs.glsl");
+        let frag_src = include_str!("../resources/shaders/season.fs.glsl");
         let colors = temperature_gradient()
             .into_iter()
             .map(|[r, g, b]| (r, g, b));
