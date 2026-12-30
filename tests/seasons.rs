@@ -112,6 +112,10 @@ fn check_winds(
     uniforms: &UniformStorage,
 ) {
     let span = |id: usize| {
+        // Right before and right after the year: the end of a span is out of it.
+        if id < 2 {
+            return [[-0.5, 0.], [0., 0.5]][id];
+        }
         let from = 3. * (id as f32 * 0.618_034).fract() - 1.5;
         [from, from + 0.8]
     };
@@ -140,7 +144,9 @@ fn check_winds(
         let mut there = 0;
         for (id, (cell, seen)) in cells.iter().zip(&seen).enumerate() {
             let [from, to] = span(id);
-            if (from - sun).abs().min((to - sun).abs()) < 1e-3 {
+            // The sun of the year is null without any rounding, that of a date is not.
+            let exact = !view.follows_seasons(MapShape::Planet);
+            if !exact && (from - sun).abs().min((to - sun).abs()) < 1e-3 {
                 continue;
             }
             let shown = from <= sun && sun < to;

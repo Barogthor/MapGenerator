@@ -207,7 +207,8 @@ impl PlanetWinds {
             WESTERLIES.start,
             WESTERLIES.end,
         ];
-        // The sun that brings each limit there: the inverse of `band`.
+        // The sun that brings each limit there: the inverse of `band`. Without any tilt, it is
+        // infinite or not even a number, and no limit goes by.
         let turns = limits
             .map(|limit| (sin_latitude - limit) / (1. - limit * sin_latitude) / self.farthest);
         let mut ends: Vec<_> = turns.into_iter().filter(|turn| turn.abs() < 1.).collect();
@@ -762,8 +763,15 @@ mod tests {
         let summer = [-55.05, -21.70, 9.2, 37.66, 64.30];
         let winter = summer.map(|limit: f32| -limit);
         let year = [-60f32, -30., 0., 30., 60.];
-        for (sun, limits) in [(1., summer), (0., year), (-1., winter)] {
-            let winds = tilted(23.).under(sun);
+        // The same for a tilt of 60°: 24°.
+        let steep = [-45.16, -6.72, 24., 48.90, 70.25];
+        for (tilt, sun, limits) in [
+            (23., 1., summer),
+            (23., 0., year),
+            (23., -1., winter),
+            (60., 1., steep),
+        ] {
+            let winds = tilted(tilt).under(sun);
             let mut limits = limits.to_vec();
             limits.sort_by(f32::total_cmp);
             let ends = [&[-90.], &limits[..], &[90.]].concat();
@@ -1029,14 +1037,15 @@ mod tests {
                     size,
                     ..settings(seed)
                 });
-                let rain = planet_rainfall(&graph, SEA, &BANDS);
-                let next = gap(&rain, &rain_after(&graph, SEA, &BANDS, PASSES + 1));
-                let limit = gap(&rain, &rain_after(&graph, SEA, &BANDS, 300));
-                println!("size {size}, seed {seed}: {next:.4} a pass, {limit:.4} to the limit");
-                assert!(
-                    next < 0.005 && limit < 0.05,
-                    "{size}, {seed}: {next}, {limit}"
-                );
+                // Over the year, then with the bands of a solstice.
+                for winds in [BANDS, tilted(23.).under(1.), tilted(60.).under(-1.)] {
+                    let rain = planet_rainfall(&graph, SEA, &winds);
+                    let next = gap(&rain, &rain_after(&graph, SEA, &winds, PASSES + 1));
+                    let limit = gap(&rain, &rain_after(&graph, SEA, &winds, 300));
+                    let case = format!("size {size}, seed {seed}, {winds:?}");
+                    println!("{case}: {next:.4} a pass, {limit:.4} to the limit");
+                    assert!(next < 0.005 && limit < 0.05, "{case}: {next}, {limit}");
+                }
             }
         }
     }

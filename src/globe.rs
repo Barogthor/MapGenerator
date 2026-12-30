@@ -26,7 +26,7 @@ use crate::relief::{clip, height_above_sea, light_on, lit_by, LIGHT, MAX_HEIGHT}
 use crate::view::{boundary_color, volcano_color, Look, View};
 use crate::{VertexColor, VertexSeason, VertexWind};
 
-/// Number of arrows of the wind around a planet.
+/// Number of places around a planet with an arrow of the wind.
 const WIND_ARROWS: u16 = 400;
 
 /// Sizes of an arrow of the wind, in map units: its whole length, that of its head, half the
@@ -821,8 +821,7 @@ pub(crate) mod tests {
     use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
     use crate::view::{boundary_color, temperature_color, volcano_color, Look, View};
-    use crate::VertexWind;
-    use crate::{State, VertexColor};
+    use crate::{State, VertexColor, VertexWind};
 
     /// A planet raised by its plates, then worn by the water, without any volcano: their
     /// marks, which cover the plates, have their own tests on `volcanic_planet`.
@@ -1829,7 +1828,8 @@ pub(crate) mod tests {
     /// A vertex of an arrow of the wind, whenever it is there.
     fn uncovered(wind: &VertexWind) -> VertexColor {
         let [x, y, z] = wind.position;
-        VertexColor::new(x, y, z, wind.color)
+        let [r, g, b, _] = wind.color.map(|channel| f32::from(channel) / 255.);
+        VertexColor::new(x, y, z, [r, g, b])
     }
 
     /// Tells the arrows of the wind apart: each one is dark, then white over it.

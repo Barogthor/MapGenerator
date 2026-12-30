@@ -108,6 +108,12 @@ impl VertexColor {
 
 glium::implement_vertex!(VertexColor, position, color);
 
+/// A color from 0 to 255 instead of 0 to 1, lighter on the graphics card: its last channel is unused.
+fn bytes(color: [f32; 3]) -> [u8; 4] {
+    let [r, g, b] = color.map(|channel| (255. * channel).round() as u8);
+    [r, g, b, 255]
+}
+
 /// What a vertex of the ground of a planet follows over the year, beside its `VertexColor`: its
 /// color at a date is worked out by the shader of `pipeline::SeasonPipeline`.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -137,10 +143,7 @@ impl VertexSeason {
         rains: [[f32; 3]; 2],
     ) -> Self {
         let [summer, winter] = rains;
-        let [frozen, thawed, summer, winter] = [frozen, thawed, summer, winter].map(|color| {
-            let [r, g, b] = color.map(|channel| (255. * channel).round() as u8);
-            [r, g, b, 255]
-        });
+        let [frozen, thawed, summer, winter] = [frozen, thawed, summer, winter].map(bytes);
         Self {
             waves,
             light,
@@ -166,25 +169,32 @@ glium::implement_vertex!(
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct VertexWind {
     position: [f32; 3],
-    color: [f32; 3],
+    /// From 0 to 255, the last channel being unused.
+    color: [u8; 4],
     /// Values of the first number of `math::climate::sun_of` between which the arrow is there,
     /// its end excluded.
     span: [f32; 2],
 }
 
 impl VertexWind {
-    /// Returns the `VertexColor` of an arrow which is there during a `span: [f32; 2]`.
+    /// Returns the `VertexWind` of a `vertex: VertexColor` of an arrow, which is there during a
+    /// `span: [f32; 2]`.
     pub fn new(vertex: VertexColor, span: [f32; 2]) -> Self {
         let VertexColor { position, color } = vertex;
         Self {
             position,
-            color,
+            color: bytes(color),
             span,
         }
     }
 }
 
-glium::implement_vertex!(VertexWind, position, color, span);
+glium::implement_vertex!(
+    VertexWind,
+    position normalize(false),
+    color normalize(true),
+    span normalize(false)
+);
 
 #[derive(Default, Clone)]
 pub struct UniformStorage<'a>(HashMap<String, UniformValue<'a>>);
