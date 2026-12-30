@@ -133,7 +133,7 @@ pub struct VertexSeason {
 }
 
 impl VertexSeason {
-    /// Returns what a vertex follows, from the `Region::seasonal_waves` of its region, the
+    /// Returns what a vertex follows, from the `Region::seasonal_waves` of its place, the
     /// `light: f32` on it, and its colors, from 0 to 1.
     pub fn new(
         waves: [f32; 3],

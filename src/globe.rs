@@ -448,34 +448,37 @@ impl<'a> Globe<'a> {
             [frozen, thawed, summer, winter]
         });
         let blend = Blend::new(self.graph, colors.collect(), map.cell_side());
-        // No snow lies on the rock of the volcanoes, often colder than the land around, as it is
-        // higher: at its corners, it follows the temperature of this land, to show its snow, which
-        // fades into the rock, only while there is some.
-        let waves_at = |region: &Region, corner: usize| {
-            let own = [region.seasonal_waves()];
-            if region.biome != Biome::Scorched {
-                return own;
-            }
+        // Mean of the waves of the land at a corner, but for the rock of the volcanoes.
+        let land_waves = |corner: usize| {
             let touches = self.graph.corners[corner].touches.iter();
             let land = touches.map(|&id| &self.graph.regions[id]);
             let land = land.filter(|other| is_soft(other) && other.biome != Biome::Scorched);
-            mean(land.map(|other| [other.seasonal_waves()])).unwrap_or(own)
+            mean(land.map(|other| [other.seasonal_waves()]))
         };
 
         let mut lights = lights.iter();
         let mut seasons = Vec::with_capacity(lights.len());
         for (id, region) in self.graph.regions.iter().enumerate() {
+            let own = [region.seasonal_waves()];
             let outline = edge_corners(region).flat_map(|ends| {
                 let [from, to] = ends.map(|corner| blend.at_corner(id, corner));
-                let waves = ends.map(|corner| waves_at(region, corner));
+                // No snow lies on the rock, often colder than the land around, as it is higher:
+                // its edges follow the temperature of this land, to show its snow, which fades
+                // into the rock, only while there is some.
+                let waves = match region.biome {
+                    Biome::Scorched => {
+                        let [from, to] = ends.map(land_waves);
+                        [from.or(to), to.or(from)].map(|waves| waves.unwrap_or(own))
+                    }
+                    _ => [own; 2],
+                };
                 let between = self.ratios().map(move |ratio| {
                     let waves = mixed(waves[0], waves[1], ratio);
                     (mixed(from, to, ratio), waves)
                 });
                 once((from, waves[0])).chain(between)
             });
-            let site = (blend.sites[id], [region.seasonal_waves()]);
-            let year = once(site).chain(outline);
+            let year = once((blend.sites[id], own)).chain(outline);
             seasons.extend(year.zip(lights.by_ref()).map(|(year, &light)| {
                 let ([frozen, thawed, summer, winter], [waves]) = year;
                 VertexSeason::new(waves, light, frozen, thawed, [summer, winter])
@@ -1671,7 +1674,7 @@ pub(crate) mod tests {
     /// snow of this land when there is some, and only then.
     #[test]
     fn the_volcanic_rock_freezes_with_the_land_around() {
-        // Dates at which a corner of the rock would freeze too late, then too soon.
+        // Dates at which a point around the rock would freeze too late, then too soon.
         let mut apart = [0; 2];
         for (seed, size) in [(1, 64), (2, 64), (3, 128)] {
             let map = &volcanic_planet(seed, size);
@@ -1682,24 +1685,27 @@ pub(crate) mod tests {
             let rocks = graph.regions.iter().enumerate();
             for (id, rock) in rocks.filter(|(_, region)| region.biome == Biome::Scorched) {
                 for (i, ends) in edge_corners(rock).enumerate() {
-                    let waves = seasons[starts[id] + 1 + segments * i].waves;
-                    let touches = graph.corners[ends[0]].touches.iter();
-                    let land = touches.map(|&id| &graph.regions[id]);
-                    let land = land.filter(|r| is_soft(r) && r.biome != Biome::Scorched);
-                    let land: Vec<_> = land.collect();
-                    for date in (0..24).map(|date| date as f32 / 24.) {
-                        // As the shader does.
-                        let [cos, sin] = sun_of(date);
-                        let frozen = waves[0] + waves[1] * cos + waves[2] * sin < FREEZING;
-                        let around = land.iter().map(|r| r.temperature_at(date) < FREEZING);
-                        let count = around.filter(|&frozen| frozen).count();
-                        // Between a land with snow and another without, either will do.
-                        if land.is_empty() || (count > 0 && count < land.len()) {
-                            continue;
+                    for step in 0..segments {
+                        let waves = seasons[starts[id] + 1 + segments * i + step].waves;
+                        // The land by this point: at the corner, or at both ends of the edge.
+                        let ends = if step == 0 { &ends[..1] } else { &ends[..] };
+                        let touches = ends.iter().flat_map(|&end| &graph.corners[end].touches);
+                        let land = touches.map(|&id| &graph.regions[id]);
+                        let land = land.filter(|r| is_soft(r) && r.biome != Biome::Scorched);
+                        let land: Vec<_> = land.collect();
+                        for date in (0..24).map(|date| date as f32 / 24.) {
+                            let [cos, sin] = sun_of(date);
+                            let frozen = waves[0] + waves[1] * cos + waves[2] * sin < FREEZING;
+                            let around = land.iter().map(|r| r.temperature_at(date) < FREEZING);
+                            let count = around.filter(|&frozen| frozen).count();
+                            // Between a land with snow and another without, either will do.
+                            if land.is_empty() || (count > 0 && count < land.len()) {
+                                continue;
+                            }
+                            assert_eq!(frozen, count > 0, "{seed}, {date}, {step}: {rock:?}");
+                            let own = rock.temperature_at(date) < FREEZING;
+                            apart[usize::from(own)] += usize::from(own != frozen);
                         }
-                        assert_eq!(frozen, count > 0, "{seed}, {date}: {rock:?}");
-                        let own = rock.temperature_at(date) < FREEZING;
-                        apart[usize::from(own)] += usize::from(own != frozen);
                     }
                 }
             }
