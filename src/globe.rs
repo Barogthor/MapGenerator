@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::iter::once;
 
-use math::biomes::FRESH_WATER_COLOR;
+use math::biomes::{Biome, FRESH_WATER_COLOR};
 use math::color::PresetColors;
 use math::currents::Current;
 use math::glm::{Vec2, Vec3};
@@ -62,7 +62,7 @@ pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
     let lights = globe.lights();
     MapMesh {
         ground: globe.ground(&lights, |region| look.view.color(region, map.settings())),
-        seasons: globe.seasons(&lights, map.settings().sea_level),
+        seasons: globe.seasons(&lights, map),
         layers: globe.layers(look.view, map.cell_side()),
         sites: globe.sites(),
         outlines: globe.outlines(),
@@ -219,6 +219,84 @@ fn height_on_globe(elevation: f32, sea_level: f32) -> f32 {
     SUMMIT * above * (1. + SOFTNESS) / (above + SOFTNESS)
 }
 
+/// Colors of a region over the year: frozen, thawed, then on the summer solstice of the north and
+/// on its winter one.
+type YearColors = [[f32; 3]; 4];
+
+/// Colors between two others, `ratio: f32` going from 0 to 1.
+fn mixed(from: YearColors, to: YearColors, ratio: f32) -> YearColors {
+    let mix = |i: usize, j: usize| from[i][j] * (1. - ratio) + to[i][j] * ratio;
+    std::array::from_fn(|i| std::array::from_fn(|j| mix(i, j)))
+}
+
+/// Mean of some colors, or `None` without any.
+fn mean(colors: impl Iterator<Item = YearColors>) -> Option<YearColors> {
+    let (sum, count) = colors.fold((YearColors::default(), 0.), |(mut sum, count), colors| {
+        for (sum, color) in sum.iter_mut().flatten().zip(colors.iter().flatten()) {
+            *sum += color;
+        }
+        (sum, count + 1.)
+    });
+    (count > 0.).then(|| sum.map(|color| color.map(|channel| channel / count)))
+}
+
+/// Colors of a planet whose biomes fade into each other: every region has one at its site, and
+/// shares another one at each corner with those it fades into.
+struct Blend {
+    /// Whether each region fades into the others that do.
+    soft: Vec<bool>,
+    /// Colors at the sites.
+    regions: Vec<YearColors>,
+    /// Colors of the soft regions at each corner: `None` where there is not any.
+    corners: Vec<Option<YearColors>>,
+}
+
+impl Blend {
+    /// Blends the `regions: Vec<YearColors>` of a planet, whose cells are `cell_side: f32` wide.
+    fn new(graph: &MapGraph, mut regions: Vec<YearColors>, cell_side: f32) -> Self {
+        // TEMPORARY, to compare the widths: `none` for sharp borders, else the width in map units
+        // the colors are smoothed over before they are mixed at the corners, 0 by default.
+        let setting = std::env::var("BLEND").unwrap_or_default();
+        let sharp = setting == "none";
+        let beaches = setting.ends_with('b');
+        let width: f32 = setting.trim_end_matches('b').parse().unwrap_or(0.);
+
+        let is_soft = |region: &Region| match region.biome {
+            Biome::Scorched | Biome::Lava | Biome::Oasis => false,
+            Biome::Beach => beaches,
+            _ => !sharp && region.is_land(),
+        };
+        let soft: Vec<_> = graph.regions.iter().map(is_soft).collect();
+        for _ in 0..(width / cell_side).powi(2).round() as usize {
+            let smoothed = graph.regions.iter().enumerate().map(|(id, region)| {
+                let around = region.neighbors.iter().filter(|&&other| soft[other]);
+                match soft[id] {
+                    true => mean(once(&id).chain(around).map(|&id| regions[id])).unwrap(),
+                    false => regions[id],
+                }
+            });
+            regions = smoothed.collect();
+        }
+        let corners = graph.corners.iter().map(|corner| {
+            let touches = corner.touches.iter().filter(|&&id| soft[id]);
+            mean(touches.map(|&id| regions[id]))
+        });
+        Self {
+            corners: corners.collect(),
+            soft,
+            regions,
+        }
+    }
+
+    /// Colors of a region at one of its corners, both given by their ids.
+    fn at_corner(&self, region: usize, corner: usize) -> YearColors {
+        match self.soft[region] {
+            true => self.corners[corner].unwrap_or(self.regions[region]),
+            false => self.regions[region],
+        }
+    }
+}
+
 /// A planet in relief: the land raised away from its center, a single height per site and
 /// per corner, from which those of the points between two corners follow.
 struct Globe<'a> {
@@ -354,23 +432,35 @@ impl<'a> Globe<'a> {
     }
 
     /// What every vertex of the `ground` follows over the year, in their order, from its
-    /// `lights` and the `sea_level: f32` of the map.
-    fn seasons(&self, lights: &[f32], sea_level: f32) -> Vec<VertexSeason> {
+    /// `lights` and the `map: &Map`. The colors of the biomes fade into each other, see `Blend`.
+    fn seasons(&self, lights: &[f32], map: &Map) -> Vec<VertexSeason> {
+        let sea_level = map.settings().sea_level;
+        let colors = self.graph.regions.iter().map(|region| {
+            let [frozen, thawed] = [true, false]
+                .map(|frozen| region_color(region, region.biome_when(frozen), sea_level).into());
+            // The water has none: its color, which darkens with the depth, is that of the year.
+            let [summer, winter] = [region.rain_gap, -region.rain_gap].map(|gap| match gap == 0. {
+                true => thawed,
+                false => region.biome_when(false).color_after(gap).into(),
+            });
+            [frozen, thawed, summer, winter]
+        });
+        let blend = Blend::new(self.graph, colors.collect(), map.cell_side());
+
         let mut lights = lights.iter();
         let mut seasons = Vec::with_capacity(lights.len());
         for (id, region) in self.graph.regions.iter().enumerate() {
             let waves = region.seasonal_waves();
-            let [frozen, thawed] = [true, false]
-                .map(|frozen| region_color(region, region.biome_when(frozen), sea_level).into());
-            // The water has none: its color, which darkens with the depth, is that of the year.
-            let rains = [region.rain_gap, -region.rain_gap].map(|gap| match gap == 0. {
-                true => thawed,
-                false => region.biome_when(false).color_after(gap).into(),
+            let outline = edge_corners(region).flat_map(|ends| {
+                let [from, to] = ends.map(|corner| blend.at_corner(id, corner));
+                let between = self.ratios().map(move |ratio| mixed(from, to, ratio));
+                once(from).chain(between)
             });
-            let vertices = lights.by_ref().take(1 + self.outline(id).len());
-            seasons.extend(
-                vertices.map(|&light| VertexSeason::new(waves, light, frozen, thawed, rains)),
-            );
+            let colors = once(blend.regions[id]).chain(outline);
+            seasons.extend(colors.zip(lights.by_ref()).map(|(colors, &light)| {
+                let [frozen, thawed, summer, winter] = colors;
+                VertexSeason::new(waves, light, frozen, thawed, [summer, winter])
+            }));
         }
         seasons
     }
