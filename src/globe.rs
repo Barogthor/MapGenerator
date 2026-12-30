@@ -219,8 +219,8 @@ fn height_on_globe(elevation: f32, sea_level: f32) -> f32 {
     SUMMIT * above * (1. + SOFTNESS) / (above + SOFTNESS)
 }
 
-/// Colors of a region over the year: frozen, thawed, then on the summer solstice of the north and
-/// on its winter one.
+/// Colors of a place of the ground over the year: frozen, thawed, then on the summer solstice of
+/// the north and on its winter one.
 type YearColors = [[f32; 3]; 4];
 
 /// Colors between two others, `ratio: f32` going from 0 to 1.
@@ -245,45 +245,47 @@ fn mean(colors: impl Iterator<Item = YearColors>) -> Option<YearColors> {
 struct Blend {
     /// Whether each region fades into the others that do.
     soft: Vec<bool>,
-    /// Colors at the sites.
-    regions: Vec<YearColors>,
-    /// Colors of the soft regions at each corner: `None` where there is not any.
+    /// Colors at the site of each region.
+    sites: Vec<YearColors>,
+    /// Mean of those of the soft regions around each corner: `None` where there is not any.
     corners: Vec<Option<YearColors>>,
 }
 
 impl Blend {
-    /// Blends the `regions: Vec<YearColors>` of a planet, whose cells are `cell_side: f32` wide.
-    fn new(graph: &MapGraph, mut regions: Vec<YearColors>, cell_side: f32) -> Self {
-        /// Distance over which the colors are smoothed first where the cells are smaller, in map
-        /// units: the borders of a large map would look sharp. Any wider, the small deserts and
-        /// the banks of the rivers would fade away.
+    /// Blends the colors of the regions of a `MapGraph`, given as `sites: Vec<YearColors>` in their
+    /// order. The cells are `cell_side: f32` wide.
+    fn new(graph: &MapGraph, mut sites: Vec<YearColors>, cell_side: f32) -> Self {
+        /// Distance over which the colors are smoothed first, in map units, but on the maps whose
+        /// cells are too large for it: the borders of a large map would look sharp. Any wider, the
+        /// small deserts and the banks of the rivers would fade away.
         const WIDTH: f32 = 0.25;
 
         let soft: Vec<_> = graph.regions.iter().map(is_soft).collect();
         // The means spread as a random walk does: as far as the square root of their number.
         for _ in 0..(WIDTH / cell_side).powi(2).round() as usize {
             let smoothed = graph.regions.iter().enumerate().map(|(id, region)| {
-                let around = region.neighbors.iter().filter(|&&other| soft[other]);
-                let around = soft[id].then(|| mean(once(&id).chain(around).map(|&id| regions[id])));
-                around.flatten().unwrap_or(regions[id])
+                let neighbors = region.neighbors.iter();
+                let around = neighbors.filter(|&&other| soft[id] && soft[other]);
+                let colors = once(&id).chain(around).map(|&other| sites[other]);
+                mean(colors).unwrap_or(sites[id])
             });
-            regions = smoothed.collect();
+            sites = smoothed.collect();
         }
         let corners = graph.corners.iter().map(|corner| {
             let touches = corner.touches.iter().filter(|&&id| soft[id]);
-            mean(touches.map(|&id| regions[id]))
+            mean(touches.map(|&id| sites[id]))
         });
         Self {
             corners: corners.collect(),
             soft,
-            regions,
+            sites,
         }
     }
 
     /// Colors of a region at one of its corners, both given by their ids.
     fn at_corner(&self, region: usize, corner: usize) -> YearColors {
         let shared = self.corners[corner].filter(|_| self.soft[region]);
-        shared.unwrap_or(self.regions[region])
+        shared.unwrap_or(self.sites[region])
     }
 }
 
@@ -453,7 +455,7 @@ impl<'a> Globe<'a> {
                 let between = self.ratios().map(move |ratio| mixed(from, to, ratio));
                 once(from).chain(between)
             });
-            let colors = once(blend.regions[id]).chain(outline);
+            let colors = once(blend.sites[id]).chain(outline);
             seasons.extend(colors.zip(lights.by_ref()).map(|(colors, &light)| {
                 let [frozen, thawed, summer, winter] = colors;
                 VertexSeason::new(waves, light, frozen, thawed, [summer, winter])
@@ -1465,7 +1467,8 @@ pub(crate) mod tests {
                     assert_eq!(season.waves, region.seasonal_waves(), "{case}");
                     assert!(!region.water || season.light == 1., "{case}: lit water");
                     slopes += usize::from((season.light - 1.).abs() > 0.05);
-                    // Around its site, a biome fades into the others.
+                    // Around its site, a biome fades into the others: the cells of this size are
+                    // too large for any smoothing.
                     if place > 0 && is_soft(region) {
                         continue;
                     }
@@ -1527,9 +1530,14 @@ pub(crate) mod tests {
             let pairs = a.into_iter().flatten().zip(b.into_iter().flatten());
             pairs.map(|(a, b)| (a - b).abs()).fold(0., f32::max)
         };
-        // The colors at the sites, those of the biomes on the first planet, and smoothed first
+        let mean = |colors: &[[[f32; 3]; 4]]| -> [[f32; 3]; 4] {
+            let sum = |i: usize, j: usize| colors.iter().map(|color| color[i][j]).sum::<f32>();
+            std::array::from_fn(|i| std::array::from_fn(|j| sum(i, j) / colors.len() as f32))
+        };
+        // The colors at the sites are those of the biomes on the first planet, and smoothed once
         // on the second one, whose cells are smaller.
-        for (size, smoothed) in [(128, false), (256, true)] {
+        let mut sharp = vec![];
+        for (size, smoothed) in [(128, false), (192, true)] {
             let map = &volcanic_planet(2, size);
             let graph = map.graph();
             let seasons = MapMesh::new(map, Look::new(View::Biomes, false)).seasons;
@@ -1554,7 +1562,7 @@ pub(crate) mod tests {
             };
             let site = |id: usize| colors(&seasons[starts[id]]);
 
-            let (mut shared, mut faded, mut sharp, mut changed) = (0, 0, 0, 0);
+            let (mut shared, mut faded, mut changed) = (0, 0, 0);
             for (id, region) in graph.regions.iter().enumerate() {
                 let case = format!("{size}: {region:?}");
                 let vertices = &seasons[starts[id]..starts[id + 1]];
@@ -1563,29 +1571,39 @@ pub(crate) mod tests {
                 assert_eq!(is_soft(region), !(region.water || narrow || rock), "{case}");
                 if !is_soft(region) {
                     assert!(vertices.iter().all(|v| colors(v) == site(id)), "{case}");
-                    sharp += usize::from(region.is_land());
+                    if region.is_land() {
+                        assert!(gap(site(id), own(id)) <= 0.51, "{case}: {:?}", site(id));
+                        sharp.push(region.biome);
+                    }
                     continue;
                 }
-                let moved = gap(site(id), own(id)) > 1.;
-                assert!(smoothed || !moved, "{case}: {:?}", site(id));
-                changed += usize::from(moved);
+                let mut around = vec![own(id)];
+                if smoothed {
+                    let soft = region.neighbors.iter().copied();
+                    around.extend(soft.filter(|&r| is_soft(&graph.regions[r])).map(own));
+                }
+                let expected = mean(&around);
+                assert!(gap(site(id), expected) <= 0.51, "{case}: {:?}", site(id));
+                changed += usize::from(gap(site(id), own(id)) > 1.);
                 let outline = &vertices[1..];
                 for (i, ends) in edge_corners(region).enumerate() {
                     // At a corner, as much of each of the cells that fade.
                     let around = graph.corners[ends[0]].touches.into_iter();
-                    let around: Vec<_> = around.filter(|&r| is_soft(&graph.regions[r])).collect();
-                    let sites: Vec<_> = around.iter().map(|&r| site(r)).collect();
-                    let mean: [[f32; 3]; 4] = std::array::from_fn(|color| {
-                        std::array::from_fn(|channel| {
-                            let sum: f32 = sites.iter().map(|site| site[color][channel]).sum();
-                            sum / sites.len() as f32
-                        })
-                    });
-                    let corner = colors(&outline[segments * i]);
+                    let around = around.filter(|&r| is_soft(&graph.regions[r])).map(site);
+                    let expected = mean(&around.collect::<Vec<_>>());
+                    let at = |step: usize| colors(&outline[(segments * i + step) % outline.len()]);
+                    let corner = at(0);
                     assert!(
-                        gap(corner, mean) <= 1.01,
-                        "{case}: {corner:?}, not {mean:?}"
+                        gap(corner, expected) <= 1.01,
+                        "{case}: {corner:?}, not {expected:?}"
                     );
+                    // Then evenly to the next one.
+                    for step in 1..segments {
+                        let mut ends = vec![corner; segments - step];
+                        ends.extend(vec![at(segments); step]);
+                        let expected = mean(&ends);
+                        assert!(gap(at(step), expected) <= 1.01, "{case}: not {expected:?}");
+                    }
                     faded += usize::from(gap(corner, site(id)) > 10.);
 
                     // The same line seen from the other side: the other way round.
@@ -1598,17 +1616,19 @@ pub(crate) mod tests {
                     let j = edges.position(|[from, to]| [to, from] == ends).unwrap();
                     let far = &seasons[starts[other] + 1..starts[other + 1]];
                     for step in 0..=segments {
-                        let here = &outline[(segments * i + step) % outline.len()];
                         let there = &far[(segments * (j + 1) - step) % far.len()];
-                        let seam = gap(colors(here), colors(there));
+                        let seam = gap(at(step), colors(there));
                         assert!(seam <= 1., "{case}: a seam of {seam}");
                     }
                     shared += 1;
                 }
             }
-            println!("{size}: {shared} shared edges, {faded} faded corners, {sharp} sharp cells");
-            assert!(shared > 1000 && faded > 1000 && sharp > 100, "{size}");
+            println!("{size}: {shared} shared edges, {faded} faded corners, {changed} sites");
+            assert!(shared > 1000 && faded > 1000, "{size}");
             assert_eq!(changed > 1000, smoothed, "{size}: {changed} smoothed sites");
+        }
+        for biome in [Biome::Beach, Biome::Oasis, Biome::Scorched, Biome::Lava] {
+            assert!(sharp.contains(&biome), "no {biome:?}");
         }
     }
 
