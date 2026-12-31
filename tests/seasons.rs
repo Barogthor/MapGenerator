@@ -238,7 +238,7 @@ fn main() {
             let season = VertexSeason::new(waves, side.light, side.frozen, side.thawed, side.rains);
             match cell.crossed {
                 true => season,
-                false => season.without_snow(),
+                false => season.uncrossed(),
             }
         });
         // In the order of the vertices of `ground`.

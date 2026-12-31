@@ -453,43 +453,51 @@ impl<'a> Globe<'a> {
             [frozen, thawed, summer, winter]
         });
         let blend = Blend::new(self.graph, colors.collect(), map.cell_side());
-        // Mean of the waves of some regions around a corner.
-        let waves_at = |corner: usize, kept: &dyn Fn(&Region) -> bool| {
-            let touches = self.graph.corners[corner].touches.iter();
-            let around = touches.map(|&id| &self.graph.regions[id]);
-            mean(around.filter(|r| kept(r)).map(|r| [r.seasonal_waves()]))
+        let regions = &self.graph.regions;
+        let waves: Vec<_> = regions.iter().map(|r| [r.seasonal_waves()]).collect();
+        // Mean of the waves of the regions of a kind around each corner, if any.
+        let shared = |kind: fn(&Region) -> bool| -> Vec<_> {
+            let corners = self.graph.corners.iter().map(|corner| {
+                let touches = corner.touches.iter().copied();
+                mean(touches.filter(|&id| kind(&regions[id])).map(|id| waves[id]))
+            });
+            corners.collect()
         };
+        let water = shared(|region| region.water);
+        let land = shared(|region| region.is_land() && !is_volcanic(region));
+        let volcanic = shared(is_volcanic);
 
         let mut lights = lights.iter();
         let mut seasons = Vec::with_capacity(lights.len());
         for (id, region) in self.graph.regions.iter().enumerate() {
-            let own = [region.seasonal_waves()];
+            let own = waves[id];
+            // The frost crosses the land, and the water, but never from one to the other: the coast
+            // stays sharp.
+            let same = if region.water { &water } else { &land };
             let outline = edge_corners(region).flat_map(|ends| {
                 let [from, to] = ends.map(|corner| blend.at_corner(id, corner));
-                // The frost crosses the cells of the land, and those of the water, but neither
-                // reaches the other: the coast stays sharp. No snow lies on the rock of the
-                // volcanoes, often colder than the land around, as it is higher: its edges follow
-                // this land, to show its snow only while there is some.
-                let [from_land, to_land] = ends.map(|corner| {
-                    waves_at(corner, &|r| r.water == region.water && !is_volcanic(r))
-                });
-                let alone = ends.map(|corner| waves_at(corner, &is_volcanic).unwrap_or(own));
-                let waves = [
-                    from_land.or(to_land).unwrap_or(alone[0]),
-                    to_land.or(from_land).unwrap_or(alone[1]),
-                ];
+                // No snow lies on the volcanoes, often colder than the land around, as they are
+                // higher: this land ignores them, or its snow would last around them, and the
+                // edges of the rock follow it, to show its snow only while there is some. Away
+                // from it, the rock and the lava follow each other.
+                let [corner, end] = ends.map(|id| same[id].or(volcanic[id]).unwrap_or(own));
+                // An edge which leaves this land for the rock alone follows the land all along.
+                let waves = match ends.map(|id| same[id]) {
+                    [None, Some(land)] | [Some(land), None] => [land; 2],
+                    _ => [corner, end],
+                };
                 let between = self.ratios().map(move |ratio| {
                     let waves = mixed(waves[0], waves[1], ratio);
                     (mixed(from, to, ratio), waves)
                 });
-                once((from, waves[0])).chain(between)
+                once((from, corner)).chain(between)
             });
             let year = once((blend.sites[id], own)).chain(outline);
             seasons.extend(year.zip(lights.by_ref()).map(|(year, &light)| {
                 let ([frozen, thawed, summer, winter], [waves]) = year;
                 let season = VertexSeason::new(waves, light, frozen, thawed, [summer, winter]);
                 match region.biome == Biome::Scorched {
-                    true => season.without_snow(),
+                    true => season.uncrossed(),
                     false => season,
                 }
             }));
@@ -931,14 +939,14 @@ pub(crate) mod tests {
     use math::color::PresetColors;
     use math::currents::Current;
     use math::glm::{Vec2, Vec3};
-    use math::graph::MapGraph;
+    use math::graph::{MapGraph, Region};
     use math::map::{new_map, Map, MapSettings, MapShape, ReliefSource};
     use math::sphere::PLANET_RADIUS;
     use math::volcanoes::Volcano;
     use math::wind::PlanetWinds;
     use math::Boundary;
 
-    use super::{is_soft, is_volcanic, Globe};
+    use super::{is_soft, Globe};
     use crate::edges::EdgeLines;
     use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
@@ -1643,17 +1651,12 @@ pub(crate) mod tests {
                         fading.push(region.biome);
                     }
 
-                    // The same line seen from the other side: the other way round.
-                    let other = region.neighbors[(i + 1) % region.neighbors.len()];
-                    let there = &graph.regions[other];
-                    if !is_soft(there) {
+                    let (other, far) = other_side(graph, (id, i), segments);
+                    if !is_soft(&graph.regions[other]) {
                         continue;
                     }
-                    let mut edges = edge_corners(there);
-                    let j = edges.position(|[from, to]| [to, from] == ends).unwrap();
-                    let far = &seasons[starts[other] + 1..starts[other + 1]];
-                    for step in 0..=segments {
-                        let there = &far[(segments * (j + 1) - step) % far.len()];
+                    for (step, vertex) in far.into_iter().enumerate() {
+                        let there = &seasons[starts[other] + vertex];
                         let seam = gap(at(step), colors(there));
                         assert!(seam <= 1., "{case}: a seam of {seam}");
                     }
@@ -1671,6 +1674,26 @@ pub(crate) mod tests {
         assert!(lava > 0, "no lava");
     }
 
+    /// The region on the other side of the edge `i` of a region, both given as `(id, i)`, then its
+    /// vertices along this edge, from the first corner to the second one as this region has them:
+    /// the site of a region is its vertex 0.
+    fn other_side(
+        graph: &MapGraph,
+        (id, i): (usize, usize),
+        segments: usize,
+    ) -> (usize, Vec<usize>) {
+        let region = &graph.regions[id];
+        let ends = edge_corners(region).nth(i).unwrap();
+        let other = region.neighbors[(i + 1) % region.neighbors.len()];
+        let there = &graph.regions[other];
+        // The same line, the other way round.
+        let mut edges = edge_corners(there);
+        let j = edges.position(|[from, to]| [to, from] == ends).unwrap();
+        let count = segments * there.corners.len();
+        let vertices = (0..=segments).map(|step| 1 + (segments * (j + 1) - step) % count);
+        (other, vertices.collect())
+    }
+
     /// The limit of the frost crosses the land, and the water, without any seam between two cells,
     /// but never from one to the other: the coast stays sharp.
     #[test]
@@ -1679,6 +1702,7 @@ pub(crate) mod tests {
             let pairs = a.into_iter().zip(b);
             pairs.map(|(a, b)| (a - b).abs()).fold(0., f32::max)
         };
+        let volcanic = |region: &Region| matches!(region.biome, Biome::Scorched | Biome::Lava);
         for (seed, size) in [(1, 64), (3, 128), (3, 192)] {
             let map = &volcanic_planet(seed, size);
             let graph = map.graph();
@@ -1689,11 +1713,12 @@ pub(crate) mod tests {
             let around = |corner: usize, water: bool| {
                 let touches = graph.corners[corner].touches.iter();
                 let same = touches.map(|&id| &graph.regions[id]);
-                let same = same.filter(|r| r.water == water && !is_volcanic(r));
+                let same = same.filter(|r| r.water == water && !volcanic(r));
                 let waves: Vec<_> = same.map(|r| r.seasonal_waves()).collect();
                 [0, 1, 2].map(|i| waves.iter().map(|w| w[i]).sum::<f32>() / waves.len() as f32)
             };
-            let (mut shared, mut coasts, mut crossed, mut rocks) = ([0; 2], 0, 0, 0);
+            let (mut shared, mut coasts, mut crossed) = ([0; 2], 0, 0);
+            let (mut rocks, mut craters) = (0, 0);
             for (id, region) in graph.regions.iter().enumerate() {
                 let case = format!("{seed}, {size}: {region:?}");
                 let vertices = &seasons[starts[id]..starts[id + 1]];
@@ -1706,35 +1731,26 @@ pub(crate) mod tests {
                     "{case}"
                 );
                 rocks += usize::from(rock);
-                if is_volcanic(region) {
-                    continue;
-                }
                 let outline = &vertices[1..];
                 for (i, ends) in edge_corners(region).enumerate() {
-                    let [from, to] = ends.map(|corner| around(corner, region.water));
-                    for step in 0..segments {
-                        let ratio = step as f32 / segments as f32;
-                        let expected = [0, 1, 2].map(|i| from[i] + ratio * (to[i] - from[i]));
-                        let waves = outline[segments * i + step].waves;
-                        assert!(gap(waves, expected) < 1e-5, "{case}: {waves:?}");
+                    let at = |step: usize| outline[(segments * i + step) % outline.len()].waves;
+                    if !volcanic(region) {
+                        let [from, to] = ends.map(|corner| around(corner, region.water));
+                        for step in 0..segments {
+                            let ratio = step as f32 / segments as f32;
+                            let expected = [0, 1, 2].map(|i| from[i] + ratio * (to[i] - from[i]));
+                            assert!(gap(at(step), expected) < 1e-5, "{case}: {:?}", at(step));
+                        }
+                        crossed += usize::from(gap(from, region.seasonal_waves()) > 1e-3);
                     }
-                    crossed += usize::from(gap(from, region.seasonal_waves()) > 1e-3);
 
-                    // The same line seen from the other side.
-                    let other = region.neighbors[(i + 1) % region.neighbors.len()];
+                    let (other, far) = other_side(graph, (id, i), segments);
                     let there = &graph.regions[other];
-                    if is_volcanic(there) {
-                        continue;
-                    }
-                    let mut edges = edge_corners(there);
-                    let j = edges.position(|[from, to]| [to, from] == ends).unwrap();
-                    let far = &seasons[starts[other] + 1..starts[other + 1]];
-                    let seams = (0..=segments).map(|step| {
-                        let here = &outline[(segments * i + step) % outline.len()];
-                        let there = &far[(segments * (j + 1) - step) % far.len()];
-                        gap(here.waves, there.waves)
-                    });
+                    let far = far.into_iter().enumerate();
+                    let seams = far
+                        .map(|(step, vertex)| gap(at(step), seasons[starts[other] + vertex].waves));
                     let seam = seams.fold(0., f32::max);
+                    craters += usize::from(volcanic(region) && volcanic(there));
                     if there.water == region.water {
                         assert!(seam < 1e-5, "{case}: a seam of {seam}");
                         shared[usize::from(region.water)] += 1;
