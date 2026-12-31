@@ -160,6 +160,21 @@ impl LocalWind {
     }
 }
 
+/// Trial: what the arrow of a place shows while the limit of a band goes by, see
+/// `PlanetWinds::shown`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Passage {
+    /// The wind itself, which turns at once.
+    Sudden,
+    /// The wind of the bands turns little by little, through the west.
+    Turning,
+    /// The arrow shrinks away, then grows again the other way.
+    Fading,
+    /// The mean of both winds, from one to the other: it turns between two that are close, and
+    /// shrinks between two that face each other.
+    Blended,
+}
+
 /// Winds of a planet: those of the bands of latitude, and the local ones.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlanetWinds {
@@ -224,6 +239,46 @@ impl PlanetWinds {
         spans.collect()
     }
 
+    /// Returns what the arrow of a `site: Vec3` shows under a `sun: f32`, see `under`: a `Vec3`
+    /// in the direction of the wind, whose length is the size of the arrow, 1 away from the limits
+    /// of the bands. Only an arrow does so: the wind itself turns at once.
+    pub fn shown(&self, site: Vec3, sun: f32, passage: Passage) -> Vec3 {
+        /// How far from a limit the arrow starts to change, as a value of `sun`.
+        const REACH: f32 = 0.25;
+
+        let up = site.normalize();
+        let limits = [
+            -WESTERLIES.end,
+            -WESTERLIES.start,
+            0.,
+            WESTERLIES.start,
+            WESTERLIES.end,
+        ];
+        // The suns that bring the limits there, even out of the year: see `over_year`.
+        let turns = limits.map(|limit| (up.z - limit) / (1. - limit * up.z) / self.farthest);
+        let mut near = turns.into_iter().filter(|turn| (turn - sun).abs() < REACH);
+        let Some(turn) = near.next().filter(|_| passage != Passage::Sudden) else {
+            return self.under(sun).at(site);
+        };
+        let sides = [turn - REACH, turn + REACH].map(|sun| self.under(sun));
+        let [before, after] = sides.each_ref().map(|winds| winds.at(site));
+        let share = (sun - turn + REACH) / (2. * REACH);
+        let share = share * share * (3. - 2. * share);
+        match passage {
+            Passage::Fading if share < 0.5 => before * (1. - 2. * share),
+            Passage::Fading => after * (2. * share - 1.),
+            Passage::Turning => {
+                let [from, to] = sides.map(|winds| band_wind(up, winds.band(up.z)));
+                let angle = from.dot(&to).clamp(-1., 1.).acos();
+                let turned = |angle: f32| from * angle.cos() + up.cross(&from) * angle.sin();
+                let to_the_west = up.cross(&from).dot(&east(up)) < 0.;
+                let side = if to_the_west { 1. } else { -1. };
+                self.with_local(up, turned(side * share * angle))
+            }
+            _ => before.lerp(&after, share),
+        }
+    }
+
     /// Sine of the latitude whose wind blows over a place, from that of its own one: the poles
     /// keep theirs. On the map of Mercator, all the bands slide by the same length.
     fn band(&self, sin_latitude: f32) -> f32 {
@@ -234,11 +289,16 @@ impl PlanetWinds {
     /// unit `Vec3` tangent to the sphere: exactly that of the bands out of reach of the
     /// local winds, and where they cancel it out.
     pub fn at(&self, site: Vec3) -> Vec3 {
+        let up = site.normalize();
+        self.with_local(up, band_wind(up, self.band(up.z)))
+    }
+
+    /// Direction of the wind in a direction `up: Vec3` from the center of the planet, once the
+    /// local winds turn aside that of the `band: Vec3`: see `at`.
+    fn with_local(&self, up: Vec3, band: Vec3) -> Vec3 {
         /// Length under which the sum of the winds has no direction left.
         const CALM: f32 = 1e-3;
 
-        let up = site.normalize();
-        let band = band_wind(up, self.band(up.z));
         let local = self.local.iter().filter_map(|wind| wind.at(up));
         // Without any, the wind of the bands is not even rounded.
         match local.reduce(|sum, wind| sum + wind) {

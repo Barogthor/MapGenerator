@@ -203,6 +203,31 @@ glium::implement_vertex!(
     span normalize(false)
 );
 
+/// Trial: a vertex of the ground around a place with an arrow of the wind, which the shader draws
+/// on it.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct VertexBreeze {
+    position: [f32; 3],
+    /// Number of the place, among `Breezes::places`.
+    place: u32,
+}
+
+impl VertexBreeze {
+    /// Returns the `VertexBreeze` of a `position: Vec3` around a `place: usize`.
+    pub fn new(position: math::glm::Vec3, place: usize) -> Self {
+        Self {
+            position: position.into(),
+            place: place as u32,
+        }
+    }
+}
+
+glium::implement_vertex!(
+    VertexBreeze,
+    position normalize(false),
+    place normalize(false)
+);
+
 #[derive(Default, Clone)]
 pub struct UniformStorage<'a>(HashMap<String, UniformValue<'a>>);
 

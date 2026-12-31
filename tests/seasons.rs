@@ -252,6 +252,7 @@ fn main() {
         sites: vec![],
         outlines: IndexedMesh::default(),
         winds: vec![],
+        breezes: Default::default(),
         seasons: seasons.collect(),
     };
     pipelines.upload(&display, &mesh);

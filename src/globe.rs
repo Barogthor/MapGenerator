@@ -18,13 +18,13 @@ use math::wind::PlanetWinds;
 
 use crate::edges::EdgeLines;
 use crate::mesh::{
-    edge_corners, outlined_edges, river_width, FanMesh, IndexedMesh, MapColors, MapMesh,
+    edge_corners, outlined_edges, river_width, Breezes, FanMesh, IndexedMesh, MapColors, MapMesh,
     ARROW_HALF_WIDTH, ARROW_LENGTH, BOUNDARY_WIDTH, MARK_RADIUS, MARK_SIDES, OUTLINED_MARK_RADIUS,
     STRIP_WIDTH,
 };
 use crate::relief::{clip, height_above_sea, light_on, lit_by, LIGHT, MAX_HEIGHT};
 use crate::view::{boundary_color, volcano_color, Look, View};
-use crate::{VertexColor, VertexSeason, VertexWind};
+use crate::{VertexBreeze, VertexColor, VertexSeason, VertexWind};
 
 /// Number of places around a planet with an arrow of the wind.
 const WIND_ARROWS: u16 = 400;
@@ -70,6 +70,10 @@ pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
             true => globe.winds(&PlanetWinds::new(map.settings())),
             false => vec![],
         },
+        breezes: match map.settings().wind > 0. {
+            true => Box::new(globe.breezes(PlanetWinds::new(map.settings()))),
+            false => Box::default(),
+        },
     }
 }
 
@@ -85,17 +89,23 @@ pub fn globe_colors(map: &Map, look: Look) -> MapColors {
     }
 }
 
-/// Draws the wind of a planet over the year: arrows of the same length, as `Facet`s, at
-/// `WIND_ARROWS` places, where each one points the way of the `PlanetWinds` as long as they blow
-/// that way, see `PlanetWinds::over_year`, whose span comes with it. White over a dark background.
-fn wind_arrows(winds: &PlanetWinds) -> Vec<([f32; 2], [Facet; 6])> {
-    let arrows = (0..WIND_ARROWS).flat_map(|i| {
+/// Places of the arrows of the wind, from the north pole to the south one: a unit `Vec3` each.
+fn wind_places() -> impl Iterator<Item = Vec3> {
+    (0..WIND_ARROWS).map(|i| {
         // A spiral from a pole to the other, whose places are as far from each other
         // everywhere: each one is a golden angle further around the axis.
         let height = 1. - f32::from(2 * i + 1) / f32::from(WIND_ARROWS);
         let (sin, cos) = (f32::from(i) * PI * (3. - 5f32.sqrt())).sin_cos();
         let radius = (1. - height * height).sqrt();
-        let up = Vec3::new(radius * cos, radius * sin, height);
+        Vec3::new(radius * cos, radius * sin, height)
+    })
+}
+
+/// Draws the wind of a planet over the year: arrows of the same length, as `Facet`s, at
+/// `WIND_ARROWS` places, where each one points the way of the `PlanetWinds` as long as they blow
+/// that way, see `PlanetWinds::over_year`, whose span comes with it. White over a dark background.
+fn wind_arrows(winds: &PlanetWinds) -> Vec<([f32; 2], [Facet; 6])> {
+    let arrows = wind_places().flat_map(|up| {
         // Around their places, the arrows of two winds facing each other do not meet.
         let turns = winds.over_year(up).into_iter();
         turns.map(move |(span, wind)| {
@@ -749,6 +759,51 @@ impl<'a> Globe<'a> {
             vertices.extend(triangle.map(|vertex| VertexWind::new(vertex, span)));
         });
         vertices
+    }
+
+    /// Trial: the triangles of the ground under the arrows of the `PlanetWinds`, whichever way they
+    /// turn.
+    fn breezes(&self, winds: PlanetWinds) -> Breezes {
+        /// Distance from its place that an arrow reaches, with its background, seen from the center
+        /// of a planet of radius 1.
+        const REACH: f32 = 1.2 / PLANET_RADIUS;
+
+        let places: Vec<_> = wind_places().collect();
+        let (mut vertices, mut indices) = (vec![], vec![]);
+        for (id, site) in self.sites.iter().enumerate() {
+            let points: Vec<_> = once(site).chain(self.outline(id)).copied().collect();
+            let seen: Vec<_> = points.iter().map(|point| point.normalize()).collect();
+            let reach = seen.iter().map(|point| (point - seen[0]).norm());
+            let reach = reach.fold(0., f32::max) + REACH;
+            // The places go down from the north pole, evenly.
+            let count = f32::from(WIND_ARROWS);
+            let after = |height: f32| ((1. - height) * count / 2.).clamp(0., count) as usize;
+            for place in after(seen[0].z + reach)..after(seen[0].z - reach) + 1 {
+                let near = |up: &&Vec3| (*up - seen[0]).norm() < reach;
+                let Some(up) = places.get(place).filter(near) else {
+                    continue;
+                };
+                let first = vertices.len() as u32;
+                let before = indices.len();
+                for i in 1..points.len() {
+                    let next = i % (points.len() - 1) + 1;
+                    let middle = (seen[0] + seen[i] + seen[next]) / 3.;
+                    let around = [0, i, next].map(|i| (seen[i] - middle).norm());
+                    if (up - middle).norm() < REACH + around.into_iter().fold(0., f32::max) {
+                        indices.extend([0, i, next].map(|i| first + i as u32));
+                    }
+                }
+                if indices.len() > before {
+                    vertices.extend(points.iter().map(|&point| VertexBreeze::new(point, place)));
+                }
+            }
+        }
+        Breezes {
+            winds,
+            places,
+            vertices,
+            indices,
+        }
     }
 
     /// Lays every `Facet` on the ground, see `drape`, and gives each triangle to `lay`, with the

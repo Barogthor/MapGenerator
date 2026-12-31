@@ -11,9 +11,11 @@ use glium::{
 use math::climate::{sun_of, FREEZING, MELTING, TEMPERATURE_SCALE};
 use math::map::MapShape;
 
-use crate::mesh::{IndexedMesh, MapColors, MapMesh};
+use crate::mesh::{Breezes, IndexedMesh, MapColors, MapMesh};
 use crate::view::{temperature_gradient, View};
-use crate::{UniformStorage, VertexColor, VertexSeason, VertexWind};
+use crate::{UniformStorage, VertexBreeze, VertexColor, VertexSeason, VertexWind};
+use math::glm::Vec3;
+use math::wind::{Passage, PlanetWinds};
 
 /// Vertices on the graphics card, with the indices of the shapes drawn from them when
 /// they share their vertices.
@@ -343,6 +345,88 @@ impl WindPipeline {
     }
 }
 
+/// Trial: draws the arrows of the wind of a planet at a date of the year, on the ground around
+/// their places. Another date only sends the wind of each place.
+pub struct BreezePipeline {
+    vertexes: VertexBuffer<VertexBreeze>,
+    indexes: IndexBuffer<u32>,
+    winds: PlanetWinds,
+    places: Vec<Vec3>,
+    /// What the arrows show while the limit of a band goes by.
+    pub passage: Passage,
+    program: Program,
+}
+
+impl BreezePipeline {
+    /// Builds the pipeline of the wind, without any arrow yet.
+    pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
+        let vertex_src = include_str!("../resources/shaders/breeze.vs.glsl");
+        let frag_src = include_str!("../resources/shaders/breeze.fs.glsl");
+        Self {
+            vertexes: VertexBuffer::empty(display, 0).expect("failed to build a vertex buffer"),
+            indexes: IndexBuffer::empty(display, PrimitiveType::TrianglesList, 0)
+                .expect("failed to build an index buffer"),
+            winds: PlanetWinds::default(),
+            places: vec![],
+            passage: Passage::Blended,
+            program: Program::from_source(display, vertex_src, frag_src, None).unwrap(),
+        }
+    }
+
+    /// Replaces the ground under the arrows, and their winds.
+    pub fn update(
+        &mut self,
+        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
+        breezes: &Breezes,
+    ) {
+        self.vertexes =
+            VertexBuffer::new(display, &breezes.vertices).expect("failed to build a vertex buffer");
+        self.indexes = IndexBuffer::new(display, PrimitiveType::TrianglesList, &breezes.indices)
+            .expect("failed to build an index buffer");
+        self.winds = breezes.winds.clone();
+        self.places = breezes.places.clone();
+    }
+
+    /// Draws the arrows of a planet on a `Frame`: those of a `date: f32` of the year in a `View`
+    /// that follows the seasons, else those of the wind of the year, as the ground.
+    pub fn draw(
+        &self,
+        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
+        (view, date): (View, f32),
+        frame: &mut Frame,
+        uniforms: &UniformStorage,
+        draw_parameters: &DrawParameters<'_>,
+    ) -> Result<(), DrawError> {
+        if self.places.is_empty() {
+            return Ok(());
+        }
+        let (sun, passage) = match view.follows_seasons(MapShape::Planet) {
+            true => (sun_of(date)[0], self.passage),
+            false => (0., Passage::Sudden),
+        };
+        // The places, then their winds.
+        let shown = self.places.iter();
+        let shown = shown.map(|&up| self.winds.shown(up, sun, passage));
+        let texels = self.places.iter().copied().chain(shown);
+        let arrows = Texture1d::with_format(
+            display,
+            texels.map(|v| (v.x, v.y, v.z)).collect::<Vec<_>>(),
+            UncompressedFloatFormat::F32F32F32,
+            MipmapsOption::NoMipmap,
+        );
+        let arrows = arrows.expect("failed to build the arrows of the wind");
+        let mut uniforms = uniforms.clone();
+        uniforms.add("arrows", UniformValue::Texture1d(&arrows, None));
+        frame.draw(
+            &self.vertexes,
+            &self.indexes,
+            &self.program,
+            &uniforms,
+            draw_parameters,
+        )
+    }
+}
+
 /// The pipelines drawing a map: what a `MapMesh` is sent to.
 pub struct MapPipelines {
     pub ground: RegionPipeline,
@@ -351,6 +435,7 @@ pub struct MapPipelines {
     pub sites: SitePipeline,
     pub outlines: WirePipeline,
     pub winds: WindPipeline,
+    pub breezes: BreezePipeline,
 }
 
 impl MapPipelines {
@@ -363,6 +448,7 @@ impl MapPipelines {
             sites: SitePipeline::new(display),
             outlines: WirePipeline::new(display),
             winds: WindPipeline::new(display),
+            breezes: BreezePipeline::new(display),
         }
     }
 
@@ -377,6 +463,7 @@ impl MapPipelines {
         self.sites.update_vertexes(display, &mesh.sites);
         self.outlines.update_indexed(display, &mesh.outlines);
         self.winds.update_vertexes(display, &mesh.winds);
+        self.breezes.update(display, &mesh.breezes);
         self.seasons.update_vertexes(display, &mesh.seasons);
     }
 

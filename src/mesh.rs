@@ -8,13 +8,14 @@ use math::color::PresetColors;
 use math::glm::{Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::{Map, MapShape};
+use math::wind::PlanetWinds;
 use math::Boundary;
 
 use crate::edges::EdgeLines;
 use crate::globe::{globe_colors, globe_mesh};
 use crate::relief::{relief_colors, relief_mesh};
 use crate::view::{boundary_color, volcano_color, Look, View};
-use crate::{VertexColor, VertexSeason, VertexWind};
+use crate::{VertexBreeze, VertexColor, VertexSeason, VertexWind};
 
 /// Height of the rivers and arrows, above the outlines.
 const OVERLAY_Z: f32 = 2.;
@@ -69,6 +70,17 @@ impl IndexedMesh {
     }
 }
 
+/// Trial: the ground under the arrows of the wind of a planet, on which the shader draws them.
+#[derive(Default)]
+pub struct Breezes {
+    pub winds: PlanetWinds,
+    /// Direction of each arrow from the center of the planet.
+    pub places: Vec<Vec3>,
+    /// Vertices of the ground around the places, and three indices per triangle.
+    pub vertices: Vec<VertexBreeze>,
+    pub indices: Vec<u32>,
+}
+
 /// Everything drawn for a map, as vertices.
 pub struct MapMesh {
     /// Triangles filling the regions.
@@ -83,6 +95,8 @@ pub struct MapMesh {
     /// other, those of the whole year together, the same in every `View`: none on a flat map,
     /// nor without any wind.
     pub winds: Vec<VertexWind>,
+    /// Trial: replaces `winds`.
+    pub breezes: Box<Breezes>,
     /// What each vertex of the ground of a planet follows over the year, the same in every
     /// `View`: none on a flat map.
     pub seasons: Vec<VertexSeason>,
@@ -138,6 +152,7 @@ impl MapMesh {
             sites: region_sites(map.graph()),
             outlines: map_outlines(&edges, map),
             winds: vec![],
+            breezes: Box::default(),
             seasons: vec![],
         }
     }
