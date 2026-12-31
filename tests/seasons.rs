@@ -1,5 +1,6 @@
-//! Checks that the shader of the seasons gives the colors worked out here, in a hidden window: it
-//! needs a graphics card. They are drawn as in the application, by `MapPipelines`.
+//! Checks that the shaders of the seasons and of the wind give the colors worked out here, in a
+//! hidden window: it needs a graphics card. They are drawn as in the application, by
+//! `MapPipelines`.
 
 use glium::backend::glutin::SimpleWindowBuilder;
 use glium::glutin::surface::WindowSurface;
@@ -10,9 +11,12 @@ use glium::winit::window::Window;
 use glium::{Display, Surface};
 
 use math::climate::{FREEZING, MELTING};
+use math::glm::{vec2, vec3, Vec2, Vec3};
 use math::graph::Region;
-use math::map::MapShape;
-use MapGenerator::mesh::{IndexedMesh, MapColors, MapMesh};
+use math::map::{MapSettings, MapShape};
+use math::sphere::PLANET_RADIUS;
+use math::wind::PlanetWinds;
+use MapGenerator::mesh::{IndexedMesh, MapColors, MapMesh, WindMesh};
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::view::{temperature_color, View};
 use MapGenerator::{draw_params, UniformStorage, VertexColor, VertexSeason, VertexWind};
@@ -139,8 +143,8 @@ fn ground(cells: &[Cell], color: impl Fn(&Cell) -> [f32; 3]) -> IndexedMesh {
     mesh
 }
 
-/// Color of the middle of every cell once `draw` has filled a frame.
-fn drawn(display: &Display<WindowSurface>, draw: impl Fn(&mut glium::Frame)) -> Vec<[u8; 3]> {
+/// Colors of the pixels once `draw` has filled a frame, row after row from the bottom left.
+fn pixels(display: &Display<WindowSurface>, draw: impl Fn(&mut glium::Frame)) -> Vec<[u8; 3]> {
     let mut frame = display.draw();
     frame.clear_color_and_depth((0., 0., 0., 1.), 1.);
     draw(&mut frame);
@@ -148,71 +152,169 @@ fn drawn(display: &Display<WindowSurface>, draw: impl Fn(&mut glium::Frame)) -> 
     let image: glium::texture::RawImage2d<u8> = display.read_front_buffer().unwrap();
     let side = CELLS * PIXELS;
     assert_eq!((image.width, image.height), (side as u32, side as u32));
+    let pixels = image.data.chunks(4);
+    pixels.map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect()
+}
+
+/// Color of the middle of every cell once `draw` has filled a frame.
+fn drawn(display: &Display<WindowSurface>, draw: impl Fn(&mut glium::Frame)) -> Vec<[u8; 3]> {
+    let pixels = pixels(display, draw);
     let middle = |place: usize| place * PIXELS + PIXELS / 2;
-    let cells = (0..CELLS * CELLS).map(|id| {
-        let pixel = 4 * (middle(id / CELLS) * side + middle(id % CELLS));
-        [0, 1, 2].map(|channel| image.data[pixel + channel])
-    });
+    let cells = (0..CELLS * CELLS)
+        .map(|id| pixels[middle(id / CELLS) * CELLS * PIXELS + middle(id % CELLS)]);
     cells.collect()
 }
 
-/// Checks that the arrows of the wind are only there during their span: here, one per cell.
-fn check_winds(
-    display: &Display<WindowSurface>,
-    pipelines: &mut MapPipelines,
-    cells: &[Cell],
-    uniforms: &UniformStorage,
-) {
-    let span = |id: usize| {
-        // Right before and right after the year: the end of a span is out of it.
-        if id < 2 {
-            return [[-0.5, 0.], [0., 0.5]][id];
-        }
-        let from = 3. * (id as f32 * 0.618_034).fract() - 1.5;
-        [from, from + 0.8]
+/// Two directions touching the planet at a place, at a right angle: the second one is to the left
+/// of the first one, seen from the sky.
+fn tangents(up: Vec3) -> [Vec3; 2] {
+    let side = up.cross(&vec3(0.3, -0.5, 0.2)).normalize();
+    [side, up.cross(&side)]
+}
+
+/// Arrows of a planet with local winds, at a few places from the south to the north, the limits
+/// of the bands included: each one on a steep triangle wider than what is looked at.
+fn wind_mesh() -> WindMesh {
+    let settings = MapSettings {
+        shape: MapShape::Planet,
+        tilt: 23.,
+        local_wind_count: 6,
+        ..MapSettings::default()
     };
-    let vertices = ground(cells, |cell| cell.sides[0].thawed);
-    let winds = vertices.indices.iter().map(|&index| {
-        let index = index as usize;
-        VertexWind::new(vertices.vertices[index], span(index / 4))
+    let places = (-11..=11).map(|i| {
+        let (latitude, longitude) = (7.5 * i as f32, 137.5 * i as f32);
+        let (sin, cos) = latitude.to_radians().sin_cos();
+        let (y, x) = longitude.to_radians().sin_cos();
+        vec3(cos * x, cos * y, sin)
     });
-    pipelines
-        .winds
-        .update_vertexes(display, &winds.collect::<Vec<_>>());
-    // The winds of the year where the ground has no season, whatever the date.
-    for (view, date, sun) in [
-        (View::Biomes, 0., -1.),
-        (View::Biomes, 0.25, 0.),
-        (View::Temperature, 0.5, 1.),
-        (View::Elevation, 0.5, 0.),
-        (View::Plates, 0., 0.),
-    ] {
-        let seen = drawn(display, |frame| {
-            let winds = &pipelines.winds;
-            winds
-                .draw((view, date), frame, uniforms, &draw_params())
-                .unwrap();
-        });
-        let mut there = 0;
-        for (id, (cell, seen)) in cells.iter().zip(&seen).enumerate() {
-            let [from, to] = span(id);
-            // The sun of the year is null without any rounding, that of a date is not.
-            let exact = !view.follows_seasons(MapShape::Planet);
-            if !exact && (from - sun).abs().min((to - sun).abs()) < 1e-3 {
-                continue;
-            }
-            let shown = from <= sun && sun < to;
-            let color = cell.sides[0]
-                .thawed
-                .map(|channel| (255. * channel).round() as u8);
-            let expected = if shown { color } else { [0; 3] };
-            let close = seen.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
-            assert!(close, "{view:?}, {date}, cell {id}: {seen:?}, {expected:?}");
-            there += usize::from(shown);
+    let mut mesh = WindMesh {
+        winds: PlanetWinds::new(&settings),
+        places: places.collect(),
+        ..WindMesh::default()
+    };
+    for (place, &up) in mesh.places.iter().enumerate() {
+        let [right, left] = tangents(up);
+        for (corner, height) in [1., 1.09, 1.03].into_iter().enumerate() {
+            let (sin, cos) = (std::f32::consts::TAU * corner as f32 / 3.).sin_cos();
+            let seen = up * PLANET_RADIUS + 5. * (cos * right + sin * left);
+            mesh.indices.push(mesh.vertices.len() as u32);
+            mesh.vertices.push(VertexWind::new(height * seen, place));
         }
-        assert!((100..cells.len() - 100).contains(&there), "{there} arrows");
     }
-    println!("the arrows of the wind come and go with the seasons");
+    mesh
+}
+
+/// Color of a point of the plane touching the planet at the place of an arrow, given what it
+/// shows: white, dark around, or none. The sizes are those of the design.
+fn arrow_color(shown: Vec2, at: Vec2) -> [u8; 3] {
+    let size = shown.norm();
+    if size < 0.01 {
+        return [0; 3];
+    }
+    // From its tail, on its way then on its left, in its own size.
+    let along = shown / size;
+    let x = at.dot(&along) / size + 0.9;
+    let y = (at.y * along.x - at.x * along.y) / size;
+    let shaft = (0. ..1.05).contains(&x) && y.abs() < 0.09;
+    // As far from both sides of the head as from its base, which is 0.66 wide.
+    let head = |margin: f32| {
+        let lean = f32::atan2(0.33, 0.75);
+        x > 1.05 - margin && y.abs() * lean.cos() - (1.8 - x) * lean.sin() < margin
+    };
+    if shaft || head(0.) {
+        [255; 3]
+    } else if head(0.1) || (-0.1..1.05).contains(&x) && y.abs() < 0.19 {
+        [20, 20, 30]
+    } else {
+        [0; 3]
+    }
+}
+
+/// Checks the arrows of a `WindMesh` in every kind of view, each one seen from the center of the
+/// planet, where the relief hides nothing of its shape.
+fn check_winds(display: &Display<WindowSurface>, pipelines: &mut MapPipelines, mesh: &WindMesh) {
+    /// Half the side of what is looked at, in map units: more than an arrow reaches.
+    const HALF_SIDE: f32 = 1.3;
+
+    let side = CELLS * PIXELS;
+    let point = |x: usize, y: usize| {
+        let along = |pixel: usize| HALF_SIDE * (2. * (pixel as f32 + 0.5) / side as f32 - 1.);
+        vec2(along(x), along(y))
+    };
+    let identity = [0, 1, 2, 3].map(|i| [0, 1, 2, 3].map(|j| if i == j { 1f32 } else { 0. }));
+    let seen = |pipelines: &MapPipelines, view, date, up: Vec3| {
+        let [right, left] = tangents(up);
+        let scale = PLANET_RADIUS / HALF_SIDE;
+        let column = |i: usize| [scale * right[i], scale * left[i], 0., up[i]];
+        let vp = [column(0), column(1), column(2), [0.; 4]];
+        let mut uniforms = UniformStorage::default();
+        uniforms.add("vp", vp.as_uniform_value());
+        uniforms.add("model", identity.as_uniform_value());
+        pixels(display, |frame| {
+            pipelines
+                .winds
+                .draw((view, date), frame, &uniforms, &draw_params())
+                .unwrap();
+        })
+    };
+    // The wind of the year where the ground has no season, whatever the date.
+    for (view, date, seasonal) in [
+        (View::Biomes, 0., true),
+        (View::Biomes, 0.25, true),
+        (View::Temperature, 0.37, true),
+        (View::Temperature, 0.5, true),
+        (View::Elevation, 0.5, false),
+        (View::Plates, 0.25, false),
+    ] {
+        // From -1 on the winter solstice of the north to 1 on its summer one.
+        let sun = seasonal.then(|| -(std::f32::consts::TAU * date).cos());
+        let (mut whole, mut smaller, mut gone) = (0, 0, 0);
+        for &up in &mesh.places {
+            let wind = match sun {
+                Some(sun) => mesh.winds.shown(up, sun),
+                None => mesh.winds.at(up),
+            };
+            match wind.norm() {
+                size if size > 0.999 => whole += 1,
+                size if size > 0.01 => smaller += 1,
+                _ => gone += 1,
+            }
+            let [right, left] = tangents(up);
+            let shown = vec2(wind.dot(&right), wind.dot(&left));
+            let image = seen(pipelines, view, date, up);
+            let mut checked = 0;
+            for (id, actual) in image.iter().enumerate() {
+                let at = point(id % side, id / side);
+                let expected = arrow_color(shown, at);
+                // No telling the color of a pixel on an edge.
+                let around = [vec2(1., 0.), vec2(-1., 0.), vec2(0., 1.), vec2(0., -1.)];
+                let step = 2. * HALF_SIDE / side as f32;
+                if around
+                    .iter()
+                    .any(|way| arrow_color(shown, at + way * step) != expected)
+                {
+                    continue;
+                }
+                assert!(
+                    actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "{view:?}, {date}, at {up:?}: {actual:?} at {at:?}, not {expected:?}"
+                );
+                checked += 1;
+            }
+            assert!(checked > image.len() * 9 / 10, "{checked} pixels checked");
+        }
+        println!("{view:?}, {date}: {whole} whole arrows, {smaller} smaller ones, {gone} gone");
+        match sun {
+            // Around the limits of the bands.
+            Some(_) => assert!(whole > 5 && smaller > 0, "{whole}, {smaller}"),
+            None => assert_eq!(whole, mesh.places.len()),
+        }
+    }
+    // None is left once a map without any wind comes.
+    pipelines.winds.update(display, &WindMesh::default());
+    let image = seen(pipelines, View::Biomes, 0., mesh.places[0]);
+    assert!(image.iter().all(|pixel| *pixel == [0; 3]));
+    println!("the shader has the arrows of the wind");
 }
 
 fn main() {
@@ -251,8 +353,7 @@ fn main() {
         layers: vec![],
         sites: vec![],
         outlines: IndexedMesh::default(),
-        winds: vec![],
-        breezes: Default::default(),
+        winds: Box::new(wind_mesh()),
         seasons: seasons.collect(),
     };
     pipelines.upload(&display, &mesh);
@@ -315,5 +416,5 @@ fn main() {
         }
     }
     println!("the shader has the colors of the seasons");
-    check_winds(&display, &mut pipelines, &cells, &uniforms);
+    check_winds(&display, &mut pipelines, &mesh.winds);
 }

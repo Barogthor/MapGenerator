@@ -15,7 +15,7 @@ use crate::edges::EdgeLines;
 use crate::globe::{globe_colors, globe_mesh};
 use crate::relief::{relief_colors, relief_mesh};
 use crate::view::{boundary_color, volcano_color, Look, View};
-use crate::{VertexBreeze, VertexColor, VertexSeason, VertexWind};
+use crate::{VertexColor, VertexSeason, VertexWind};
 
 /// Height of the rivers and arrows, above the outlines.
 const OVERLAY_Z: f32 = 2.;
@@ -70,14 +70,17 @@ impl IndexedMesh {
     }
 }
 
-/// Trial: the ground under the arrows of the wind of a planet, on which the shader draws them.
-#[derive(Default)]
-pub struct Breezes {
+/// The ground around the arrows of the wind of a planet: the shader draws them on it, whichever
+/// way they point.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindMesh {
+    /// What the arrows show at each date, see `PlanetWinds::shown`.
     pub winds: PlanetWinds,
-    /// Direction of each arrow from the center of the planet.
+    /// Direction of each arrow from the center of the planet, as a unit vector.
     pub places: Vec<Vec3>,
-    /// Vertices of the ground around the places, and three indices per triangle.
-    pub vertices: Vec<VertexBreeze>,
+    /// Vertices of the ground around the places, and three indices per triangle: those around a
+    /// place are not shared with another one.
+    pub vertices: Vec<VertexWind>,
     pub indices: Vec<u32>,
 }
 
@@ -91,12 +94,9 @@ pub struct MapMesh {
     pub sites: Vec<VertexColor>,
     /// Lines: the frame of the map, then the edges of the regions.
     pub outlines: IndexedMesh,
-    /// Triangles of the arrows of the wind over a planet, in the order they cover each
-    /// other, those of the whole year together, the same in every `View`: none on a flat map,
-    /// nor without any wind.
-    pub winds: Vec<VertexWind>,
-    /// Trial: replaces `winds`.
-    pub breezes: Box<Breezes>,
+    /// Arrows of the wind over a planet, the same in every `View`: none on a flat map, nor
+    /// without any wind.
+    pub winds: Box<WindMesh>,
     /// What each vertex of the ground of a planet follows over the year, the same in every
     /// `View`: none on a flat map.
     pub seasons: Vec<VertexSeason>,
@@ -151,8 +151,7 @@ impl MapMesh {
             layers: view_layers(&edges, map, view),
             sites: region_sites(map.graph()),
             outlines: map_outlines(&edges, map),
-            winds: vec![],
-            breezes: Box::default(),
+            winds: Box::default(),
             seasons: vec![],
         }
     }

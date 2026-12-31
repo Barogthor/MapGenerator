@@ -238,7 +238,8 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
             let indices = [mesh.ground.indices.len(), mesh.outlines.indices.len()];
             let bytes = vertices.iter().sum::<usize>() * size_of::<VertexColor>()
                 + indices.iter().sum::<usize>() * size_of::<u32>()
-                + mesh.winds.len() * size_of::<VertexWind>()
+                + mesh.winds.vertices.len() * size_of::<VertexWind>()
+                + mesh.winds.indices.len() * size_of::<u32>()
                 + mesh.seasons.len() * size_of::<VertexSeason>();
             let start = Instant::now();
             pipelines.upload(display, &mesh);
@@ -290,7 +291,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
             println!(
                 "{name} {view:?}: mesh {built:.0?}, upload {uploaded:.0?} (view only: {colors_built:.0?} \
                  and {colors_uploaded:.0?}), frame {:.1?}; vertices: \
-                 ground {} (+{} indices), layers {}, sites {}, outlines {} (+{} indices), winds {}: {} MB",
+                 ground {} (+{} indices), layers {}, sites {}, outlines {} (+{} indices), winds {} (+{} indices): {} MB",
                 frames[frames.len() / 2],
                 vertices[0],
                 indices[0],
@@ -298,7 +299,8 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
                 vertices[2],
                 vertices[3],
                 indices[1],
-                mesh.winds.len(),
+                mesh.winds.vertices.len(),
+                mesh.winds.indices.len(),
                 bytes / 1_000_000,
             );
         }

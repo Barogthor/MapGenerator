@@ -30,8 +30,7 @@ pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
         layers: relief.drape(&view_layers(&edges, map, view)),
         sites: raise(region_sites(map.graph()), relief.site_heights()),
         outlines: relief.outlines(map_outlines(&edges, map)),
-        winds: vec![],
-        breezes: Default::default(),
+        winds: Box::default(),
         seasons: vec![],
     }
 }

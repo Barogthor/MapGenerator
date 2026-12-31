@@ -172,48 +172,17 @@ glium::implement_vertex!(
     winter normalize(true)
 );
 
-/// A vertex of an arrow of the wind of a planet, which is only there for a part of the year.
+/// A vertex of the ground around a place of a planet with an arrow of the wind, which the
+/// shader draws on it.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct VertexWind {
     position: [f32; 3],
-    /// From 0 to 255, the last channel being unused.
-    color: [u8; 4],
-    /// Values of the first number of `math::climate::sun_of` between which the arrow is there,
-    /// its end excluded.
-    span: [f32; 2],
-}
-
-impl VertexWind {
-    /// Returns the `VertexWind` of a `vertex: VertexColor` of an arrow, which is there during a
-    /// `span: [f32; 2]`.
-    pub fn new(vertex: VertexColor, span: [f32; 2]) -> Self {
-        let VertexColor { position, color } = vertex;
-        Self {
-            position,
-            color: bytes(color),
-            span,
-        }
-    }
-}
-
-glium::implement_vertex!(
-    VertexWind,
-    position normalize(false),
-    color normalize(true),
-    span normalize(false)
-);
-
-/// Trial: a vertex of the ground around a place with an arrow of the wind, which the shader draws
-/// on it.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct VertexBreeze {
-    position: [f32; 3],
-    /// Number of the place, among `Breezes::places`.
+    /// Number of the place, among `WindMesh::places`.
     place: u32,
 }
 
-impl VertexBreeze {
-    /// Returns the `VertexBreeze` of a `position: Vec3` around a `place: usize`.
+impl VertexWind {
+    /// Returns the `VertexWind` of a `position: Vec3` of the ground around a `place: usize`.
     pub fn new(position: math::glm::Vec3, place: usize) -> Self {
         Self {
             position: position.into(),
@@ -223,7 +192,7 @@ impl VertexBreeze {
 }
 
 glium::implement_vertex!(
-    VertexBreeze,
+    VertexWind,
     position normalize(false),
     place normalize(false)
 );
@@ -1568,12 +1537,9 @@ mod tests {
         let job = Job::next(&mut ticked, &planet, drawn);
         assert!(job.is_none(), "the worker is asked for the arrows");
         // The same ones in every view: switching it leaves them on the graphics card.
-        let arrows = |view| -> Vec<_> {
-            let winds = MapMesh::new(&planet, Look::new(view, false)).winds;
-            winds.iter().map(|v| (v.position, v.color)).collect()
-        };
+        let arrows = |view| MapMesh::new(&planet, Look::new(view, false)).winds;
         let biomes = arrows(View::Biomes);
-        assert!(!biomes.is_empty(), "no arrow");
+        assert!(!biomes.indices.is_empty(), "no arrow");
         for view in View::offered(MapShape::Planet) {
             assert!(arrows(view) == biomes, "other arrows in {view:?}");
         }
