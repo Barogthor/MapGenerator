@@ -108,7 +108,7 @@ impl VertexColor {
 
 glium::implement_vertex!(VertexColor, position, color);
 
-/// A color from 0 to 255 instead of 0 to 1, lighter on the graphics card: its last channel is unused.
+/// A color from 0 to 255 instead of 0 to 1, lighter on the graphics card: its last channel is full.
 fn bytes(color: [f32; 3]) -> [u8; 4] {
     let [r, g, b] = color.map(|channel| (255. * channel).round() as u8);
     [r, g, b, 255]
@@ -122,8 +122,8 @@ pub struct VertexSeason {
     waves: [f32; 3],
     /// Light on the ground, which multiplies its color.
     light: f32,
-    /// Colors of the ground while it is frozen, then thawed, without this light: from 0 to 255,
-    /// the last channel being unused.
+    /// Colors of the ground while it is frozen, then thawed, without this light: from 0 to 255.
+    /// The last channel of the first one is null on an `uncrossed` ground, the others are unused.
     frozen: [u8; 4],
     thawed: [u8; 4],
     /// What the rain makes of the thawed one at the summer solstice of the north, then at its
@@ -152,6 +152,13 @@ impl VertexSeason {
             summer,
             winter,
         }
+    }
+
+    /// The same vertex, on a ground that the limit of the frost does not cross: its colors at a
+    /// date, frozen or not, only fade from a vertex to another.
+    pub fn uncrossed(mut self) -> Self {
+        self.frozen[3] = 0;
+        self
     }
 }
 
