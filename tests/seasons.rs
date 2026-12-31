@@ -21,8 +21,18 @@ use MapGenerator::{draw_params, UniformStorage, VertexColor, VertexSeason, Verte
 const CELLS: usize = 32;
 const PIXELS: usize = 8;
 
-/// What a cell of the window is drawn from.
+/// How far the middle of the pixel read in a cell is from its left side to its right one.
+const MIDDLE: f32 = (PIXELS as f32 / 2. + 0.5) / PIXELS as f32;
+
+/// What a cell of the window is drawn from: what its left side then its right one follow, and
+/// whether the limit of the frost crosses it.
 struct Cell {
+    sides: [Side; 2],
+    crossed: bool,
+}
+
+/// What a side of a cell follows.
+struct Side {
     region: Region,
     light: f32,
     frozen: [f32; 3],
@@ -31,8 +41,8 @@ struct Cell {
     rains: [[f32; 3]; 2],
 }
 
-impl Cell {
-    /// Any cell: around the freezing point or all over the scale, and even beyond.
+impl Side {
+    /// Any side: around the freezing point or all over the scale, and even beyond.
     fn new(id: usize) -> Self {
         // Evenly spread, and different for each number.
         let share = |step: f32| (id as f32 * step).fract();
@@ -52,22 +62,64 @@ impl Cell {
         }
     }
 
-    /// Its color in a view at a date.
+    /// Its color once thawed, at a date.
+    fn ground(&self, date: f32) -> [f32; 3] {
+        // The whole color of a solstice on that day, none of it at the equinoxes.
+        let sun = -(std::f32::consts::TAU * date).cos();
+        let [summer, winter] = self.rains;
+        let rain = if sun > 0. { summer } else { winter };
+        mixed(self.thawed, rain, sun.abs())
+    }
+}
+
+/// Numbers between two others, `ratio` going from 0 to 1.
+fn mixed<const N: usize>(from: [f32; N], to: [f32; N], ratio: f32) -> [f32; N] {
+    std::array::from_fn(|i| from[i] + ratio * (to[i] - from[i]))
+}
+
+/// Color of a place at a temperature, from those it has frozen then thawed.
+fn melted(temperature: f32, frozen: [f32; 3], ground: [f32; 3]) -> [f32; 3] {
+    let thaw = ((temperature - FREEZING + MELTING) / (2. * MELTING)).clamp(0., 1.);
+    mixed(frozen, ground, thaw * thaw * (3. - 2. * thaw))
+}
+
+impl Cell {
+    /// Any cell: both sides of a third of them follow the same thing, and the limit of the frost
+    /// crosses three quarters of them.
+    fn new(id: usize) -> Self {
+        let other = if id.is_multiple_of(3) {
+            0
+        } else {
+            CELLS * CELLS
+        };
+        Self {
+            sides: [id, id + other].map(Side::new),
+            crossed: !id.is_multiple_of(4),
+        }
+    }
+
+    /// Its color in the middle, in a view at a date.
     fn color(&self, view: View, date: f32) -> [f32; 3] {
-        let temperature = self.region.temperature_at(date);
+        let [left, right] = &self.sides;
+        let temperatures = [left, right].map(|side| side.region.temperature_at(date));
+        let [temperature] = mixed([temperatures[0]], [temperatures[1]], MIDDLE);
         let color = if view == View::Temperature {
             temperature_color(temperature)
+        } else if self.crossed {
+            // The place itself freezes, whatever its sides do.
+            let frozen = mixed(left.frozen, right.frozen, MIDDLE);
+            let ground = mixed(left.ground(date), right.ground(date), MIDDLE);
+            melted(temperature, frozen, ground)
         } else {
-            let thaw = ((temperature - FREEZING + MELTING) / (2. * MELTING)).clamp(0., 1.);
-            let thaw = thaw * thaw * (3. - 2. * thaw);
-            // The whole color of a solstice on that day, none of it at the equinoxes.
-            let sun = -(std::f32::consts::TAU * date).cos();
-            let [summer, winter] = self.rains;
-            let rain = if sun > 0. { summer } else { winter };
-            let ground = |i: usize| self.thawed[i] + sun.abs() * (rain[i] - self.thawed[i]);
-            [0, 1, 2].map(|i| self.frozen[i] + thaw * (ground(i) - self.frozen[i]))
+            // The colors of both sides only fade into each other.
+            let [from, to] = [0, 1].map(|i| {
+                let side = &self.sides[i];
+                melted(temperatures[i], side.frozen, side.ground(date))
+            });
+            mixed(from, to, MIDDLE)
         };
-        color.map(|channel| (channel * self.light).min(1.))
+        let [light] = mixed([left.light], [right.light], MIDDLE);
+        color.map(|channel| (channel * light).min(1.))
     }
 }
 
@@ -119,7 +171,7 @@ fn check_winds(
         let from = 3. * (id as f32 * 0.618_034).fract() - 1.5;
         [from, from + 0.8]
     };
-    let vertices = ground(cells, |cell| cell.thawed);
+    let vertices = ground(cells, |cell| cell.sides[0].thawed);
     let winds = vertices.indices.iter().map(|&index| {
         let index = index as usize;
         VertexWind::new(vertices.vertices[index], span(index / 4))
@@ -150,7 +202,9 @@ fn check_winds(
                 continue;
             }
             let shown = from <= sun && sun < to;
-            let color = cell.thawed.map(|channel| (255. * channel).round() as u8);
+            let color = cell.sides[0]
+                .thawed
+                .map(|channel| (255. * channel).round() as u8);
             let expected = if shown { color } else { [0; 3] };
             let close = seen.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
             assert!(close, "{view:?}, {date}, cell {id}: {seen:?}, {expected:?}");
@@ -179,8 +233,16 @@ fn main() {
 
     let cells: Vec<_> = (1..=CELLS * CELLS).map(Cell::new).collect();
     let seasons = cells.iter().flat_map(|cell| {
-        let waves = cell.region.seasonal_waves();
-        [VertexSeason::new(waves, cell.light, cell.frozen, cell.thawed, cell.rains); 4]
+        let [left, right] = cell.sides.each_ref().map(|side| {
+            let waves = side.region.seasonal_waves();
+            let season = VertexSeason::new(waves, side.light, side.frozen, side.thawed, side.rains);
+            match cell.crossed {
+                true => season,
+                false => season.without_snow(),
+            }
+        });
+        // In the order of the vertices of `ground`.
+        [left, right, right, left]
     });
     let mut pipelines = MapPipelines::new(&display);
     // The colors of the ground come later, as those of another view.
