@@ -193,12 +193,16 @@ impl PlanetWinds {
         }
     }
 
-    /// Returns the winds blowing over a `site: Vec3` in turn as the sun comes north: a
-    /// `Vec<([f32; 2], Vec3)>` of the direction of each one, see `at`, and of the values of `sun`
-    /// between which it blows, see `under`, its end excluded. The wind only turns where the limit
-    /// of a band goes by: no place has more than two of them, unless the axis is very tilted.
-    /// The first one starts before any sun, and the last one ends after.
-    pub fn over_year(&self, site: Vec3) -> Vec<([f32; 2], Vec3)> {
+    /// Returns what the arrow of a `site: Vec3` shows under a `sun: f32`, see `under`: a `Vec3`
+    /// along the wind, whose length is the size of the arrow, 1 away from the limits of the bands.
+    /// The wind itself turns at once where a limit goes by; its arrow goes little by little from
+    /// the wind before to the wind after, through their mean: it turns between two that are close,
+    /// and shrinks away between two that face each other.
+    pub fn shown(&self, site: Vec3, sun: f32) -> Vec3 {
+        /// How far from a limit the arrow starts to change, as a value of `sun`: too little for
+        /// two limits to meet over a place, however tilted the axis.
+        const REACH: f32 = 0.25;
+
         let sin_latitude = site.normalize().z;
         let limits = [
             -WESTERLIES.end,
@@ -207,21 +211,17 @@ impl PlanetWinds {
             WESTERLIES.start,
             WESTERLIES.end,
         ];
-        // The sun that brings each limit there: the inverse of `band`. Without any tilt, it is
-        // infinite or not even a number, and no limit goes by.
+        // The sun that brings each limit there, even out of the year: the inverse of `band`.
+        // Without any tilt, it is infinite or not even a number, and no limit goes by.
         let turns = limits
             .map(|limit| (sin_latitude - limit) / (1. - limit * sin_latitude) / self.farthest);
-        let mut ends: Vec<_> = turns.into_iter().filter(|turn| turn.abs() < 1.).collect();
-        ends.extend([-1., 1.]);
-        ends.sort_by(f32::total_cmp);
-        let last = ends.len() - 2;
-        let spans = ends.windows(2).enumerate().map(|(i, span)| {
-            let wind = self.under((span[0] + span[1]) / 2.).at(site);
-            let from = if i == 0 { -2. } else { span[0] };
-            let to = if i == last { 2. } else { span[1] };
-            ([from, to], wind)
-        });
-        spans.collect()
+        let near = turns.into_iter().find(|turn| (turn - sun).abs() < REACH);
+        let Some(turn) = near else {
+            return self.under(sun).at(site);
+        };
+        let [before, after] = [turn - REACH, turn + REACH].map(|sun| self.under(sun).at(site));
+        let share = (sun - turn + REACH) / (2. * REACH);
+        before.lerp(&after, share * share * (3. - 2. * share))
     }
 
     /// Sine of the latitude whose wind blows over a place, from that of its own one: the poles
@@ -797,41 +797,133 @@ mod tests {
     }
 
     #[test]
-    fn a_place_has_a_few_winds_over_the_year() {
-        let mut most = 0;
-        for (tilt, count) in [(0., 6), (23., 0), (23., 6), (60., 12), (90., 0)] {
+    fn an_arrow_fades_between_two_winds() {
+        let winds = tilted(23.);
+        // At 30°, the limit goes by at the equinoxes: from the wind to the east and the pole to
+        // the opposite one. A smooth step a quarter of the way is 0.15625.
+        let [east, north, site] = frame(30., 77.);
+        let poleward = (east + north).normalize();
+        for (sun, along) in [
+            (-0.5, 1.),
+            (-0.25, 1.),
+            (-0.125, 0.6875),
+            (0., 0.),
+            (0.125, -0.6875),
+            (0.25, -1.),
+            (0.5, -1.),
+        ] {
+            let gap = winds.shown(site, sun) - along * poleward;
+            assert!(gap.norm() < 1e-4, "30°, sun {sun}: {gap:?}");
+        }
+        // On the equator, from the southwest to the northwest: it turns through the west.
+        let [east, north, site] = frame(0., 77.);
+        for (sun, to_the_north) in [(-0.25, -1.), (-0.125, -0.6875), (0., 0.), (0.25, 1.)] {
+            let expected = (to_the_north * north - east) / 2f32.sqrt();
+            let gap = winds.shown(site, sun) - expected;
+            assert!(gap.norm() < 1e-4, "equator, sun {sun}: {gap:?}");
+        }
+        // Next to the farthest place a limit goes to, it only starts to fade.
+        let [.., site] = frame(38.6, 77.);
+        let size = winds.shown(site, 1.).norm();
+        assert!((0.2..0.8).contains(&size), "{size} on the solstice");
+    }
+
+    #[test]
+    fn the_arrows_never_turn_at_once() {
+        /// Between two dates looked at, and the farthest an arrow changes meanwhile: the steepest
+        /// smooth step, over half a unit of `sun`, between two opposite winds.
+        const STEP: f32 = 0.005;
+        const MOST: f32 = 2. * 1.5 * STEP / 0.5 + 1e-3;
+
+        let (mut still, mut changing) = (0, 0);
+        for (tilt, count) in [(23., 0), (23., 6), (60., 12), (90., 6)] {
             let settings = MapSettings {
                 tilt,
                 ..with_local_winds(settings(4), count)
             };
             let winds = PlanetWinds::new(&settings);
             for (latitude, longitude) in
-                (-17..=17).flat_map(|i| (0..12).map(move |j| (5.1 * i as f32, 30. * j as f32)))
+                (-59..=59).flat_map(|i| (0..5).map(move |j| (1.5 * i as f32, 72. * j as f32)))
             {
                 let [_, _, site] = frame(latitude, longitude);
-                let turns = winds.over_year(site);
                 let case = format!("tilt {tilt}, {count} winds, {latitude}°, {longitude}°");
-                assert!(
-                    turns[0].0[0] < -1. && turns[turns.len() - 1].0[1] > 1.,
-                    "{case}"
-                );
-                assert!(turns.windows(2).all(|t| t[0].0[1] == t[1].0[0]), "{case}");
-                assert!(tilt > 0. || turns.len() == 1, "{case}: {turns:?}");
-                most = most.max(turns.len());
-                // Every day has the wind of its sun, apart from the very turns.
-                for sun in (-50..=50).map(|i| i as f32 / 50.) {
-                    let ends = turns.iter().flat_map(|(span, _)| span);
-                    if ends.into_iter().any(|end| (end - sun).abs() < 1e-3) {
-                        continue;
+                // The wind itself, from before the year to after it.
+                let blowing: Vec<_> = (-260..=260)
+                    .map(|i| winds.under(i as f32 * STEP).at(site))
+                    .collect();
+                let mut before: Option<Vec3> = None;
+                for i in -200i32..=200 {
+                    let sun = i as f32 * STEP;
+                    let shown = winds.shown(site, sun);
+                    assert!(shown.norm() < 1. + 1e-5, "{case}, sun {sun}: {shown:?}");
+                    assert!(
+                        shown.dot(&site).abs() < 1e-4,
+                        "{case}, sun {sun}: {shown:?}"
+                    );
+                    let change = before.map_or(0., |before| (shown - before).norm());
+                    assert!(change < MOST, "{case}, sun {sun}: {change} at once");
+                    before = Some(shown);
+                    // Exactly the wind, as long as it does not turn 0.25 around.
+                    let at = (i + 260) as usize;
+                    let wind = blowing[at];
+                    if blowing[at - 51..=at + 51]
+                        .iter()
+                        .all(|other| *other == wind)
+                    {
+                        assert_eq!(shown, wind, "{case}, sun {sun}");
+                        still += 1;
+                    } else if blowing[at - 45] != blowing[at + 45] {
+                        assert!(shown != wind, "{case}, sun {sun}: nothing fades");
+                        changing += 1;
                     }
-                    let mut there = turns.iter().filter(|(t, _)| t[0] <= sun && sun < t[1]);
-                    let (_, wind) = there.next().unwrap();
-                    assert!(there.next().is_none(), "{case}: two winds");
-                    assert_eq!(*wind, winds.under(sun).at(site), "{case}, sun {sun}");
                 }
             }
         }
-        assert!((3..=5).contains(&most), "{most} winds at most");
+        println!("{still} arrows with the wind, {changing} changing");
+        assert!(still > 100_000 && changing > 100_000, "{still}, {changing}");
+    }
+
+    #[test]
+    fn the_arrows_beside_each_other_change_together() {
+        /// Between two places looked at, in degrees.
+        const STEP: f32 = 0.005;
+
+        // The bands alone: the wind itself never jumps from a place to the next with local ones.
+        for tilt in [2f32, 5., 23., 60., 90.] {
+            let winds = tilted(tilt);
+            // Where the sun leads the bands, by the share of the design.
+            let farthest = (0.4 * tilt).to_radians().sin();
+            for sun in [-1., -0.3, 0., 0.1, 0.8, 1.] {
+                let mut south: Option<Vec3> = None;
+                for latitude in (-15_000..=15_000).map(|i| STEP * i as f32) {
+                    let shown = winds.shown(frame(latitude, 12.)[2], sun);
+                    let gap = south.map_or(0., |south| (shown - south).norm());
+                    // The steepest smooth step between two opposite winds, where a degree counts
+                    // for as much as on the map of Mercator.
+                    let step = STEP.to_radians() / latitude.to_radians().cos();
+                    let most = 2. * 1.5 * step / farthest / 0.5 + 1e-3;
+                    assert!(
+                        gap < most,
+                        "tilt {tilt}, sun {sun}, {latitude}°: {gap} at once"
+                    );
+                    south = Some(shown);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_arrows_stay_without_any_tilt() {
+        let winds = tilted(0.);
+        // The limits of the bands too.
+        for latitude in (-17..=17).map(|i| 5. * i as f32) {
+            let [_, _, site] = frame(latitude, 12.);
+            for sun in [-1., 0., 0.1, 1.] {
+                assert_eq!(winds.shown(site, sun), BANDS.at(site), "{latitude}°, {sun}");
+            }
+        }
+        let equator = vec3(PLANET_RADIUS, 0., 0.);
+        assert_eq!(winds.shown(equator, 0.), BANDS.at(equator));
     }
 
     #[test]

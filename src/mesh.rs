@@ -8,6 +8,7 @@ use math::color::PresetColors;
 use math::glm::{Vec2, Vec3};
 use math::graph::{MapGraph, Region};
 use math::map::{Map, MapShape};
+use math::wind::PlanetWinds;
 use math::Boundary;
 
 use crate::edges::EdgeLines;
@@ -69,6 +70,20 @@ impl IndexedMesh {
     }
 }
 
+/// The ground around the arrows of the wind of a planet: the shader draws them on it, whichever
+/// way they point.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindMesh {
+    /// What the arrows show at each date, see `PlanetWinds::shown`.
+    pub winds: PlanetWinds,
+    /// Direction of each arrow from the center of the planet, as a unit vector.
+    pub places: Vec<Vec3>,
+    /// Vertices of the ground around the places, and three indices per triangle: those around a
+    /// place are not shared with another one.
+    pub vertices: Vec<VertexWind>,
+    pub indices: Vec<u32>,
+}
+
 /// Everything drawn for a map, as vertices.
 pub struct MapMesh {
     /// Triangles filling the regions.
@@ -79,10 +94,9 @@ pub struct MapMesh {
     pub sites: Vec<VertexColor>,
     /// Lines: the frame of the map, then the edges of the regions.
     pub outlines: IndexedMesh,
-    /// Triangles of the arrows of the wind over a planet, in the order they cover each
-    /// other, those of the whole year together, the same in every `View`: none on a flat map,
-    /// nor without any wind.
-    pub winds: Vec<VertexWind>,
+    /// Arrows of the wind over a planet, the same in every `View`: none on a flat map, nor
+    /// without any wind. In a box, as the worker sends a mesh next to much smaller things.
+    pub winds: Box<WindMesh>,
     /// What each vertex of the ground of a planet follows over the year, the same in every
     /// `View`: none on a flat map.
     pub seasons: Vec<VertexSeason>,
@@ -137,7 +151,7 @@ impl MapMesh {
             layers: view_layers(&edges, map, view),
             sites: region_sites(map.graph()),
             outlines: map_outlines(&edges, map),
-            winds: vec![],
+            winds: Box::default(),
             seasons: vec![],
         }
     }

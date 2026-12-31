@@ -173,6 +173,7 @@ fn build(job: Job) -> Built {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::WindMesh;
     use crate::view::View;
     use math::glm::Vec2;
     use math::map::new_map;
@@ -560,21 +561,19 @@ mod tests {
             run(&mut worker, job)
         };
         let calm = generated(&map(), MapShape::Planet, 0.);
-        assert!(whole(&calm).winds.is_empty(), "arrows without a wind");
+        let none = WindMesh::default();
+        assert!(*whole(&calm).winds == none, "arrows without a wind");
         let windy = generated(&calm.map, MapShape::Planet, 0.01);
-        let places = |built: &Built| -> Vec<_> {
-            let winds = whole(built).winds.iter();
-            winds.map(|vertex| vertex.position).collect()
-        };
-        assert!(!places(&windy).is_empty(), "no arrow of a faint wind");
+        let arrows = &whole(&windy).winds;
+        assert!(!arrows.indices.is_empty(), "no arrow of a faint wind");
         // The same ones, whatever the share of the wind.
         let strong = generated(&windy.map, MapShape::Planet, 1.);
-        assert!(places(&strong) == places(&windy), "another length");
+        assert!(whole(&strong).winds == *arrows, "other arrows");
         let flat = generated(&strong.map, MapShape::Flat, 1.);
-        assert!(whole(&flat).winds.is_empty(), "arrows on a flat map");
+        assert!(*whole(&flat).winds == none, "arrows on a flat map");
         for in_relief in [false, true] {
             let mesh = MapMesh::new(&flat.map, Look::new(View::Biomes, in_relief));
-            assert!(mesh.winds.is_empty(), "arrows on a flat map");
+            assert!(*mesh.winds == none, "arrows on a flat map");
         }
 
         // The settings of the next map wait for it: nothing changes on the planet shown.
@@ -588,7 +587,7 @@ mod tests {
             };
             assert!(Job::next(&mut asked, shown, Look::new(View::Biomes, false)).is_none());
             let mesh = MapMesh::new(shown, Look::new(View::Plates, false));
-            assert_eq!(mesh.winds.is_empty(), wind == 1., "arrows of the settings");
+            assert_eq!(*mesh.winds == none, wind == 1., "arrows of the settings");
         }
     }
 

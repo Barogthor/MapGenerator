@@ -18,7 +18,7 @@ use math::wind::PlanetWinds;
 
 use crate::edges::EdgeLines;
 use crate::mesh::{
-    edge_corners, outlined_edges, river_width, FanMesh, IndexedMesh, MapColors, MapMesh,
+    edge_corners, outlined_edges, river_width, FanMesh, IndexedMesh, MapColors, MapMesh, WindMesh,
     ARROW_HALF_WIDTH, ARROW_LENGTH, BOUNDARY_WIDTH, MARK_RADIUS, MARK_SIDES, OUTLINED_MARK_RADIUS,
     STRIP_WIDTH,
 };
@@ -29,18 +29,19 @@ use crate::{VertexColor, VertexSeason, VertexWind};
 /// Number of places around a planet with an arrow of the wind.
 const WIND_ARROWS: u16 = 400;
 
-/// Sizes of an arrow of the wind, in map units: its whole length, that of its head, half the
-/// widths of its shaft and of the base of its head, and the width of the background around it.
-const LENGTH: f32 = 1.8;
-const HEAD: f32 = 0.75;
-const HALF_SHAFT: f32 = 0.09;
-const HALF_HEAD: f32 = 0.33;
-const MARGIN: f32 = 0.1;
+/// Sizes of an arrow of the wind or of a current, in map units: its whole length, that of its
+/// head, half the widths of its shaft and of the base of its head, and the width of the
+/// background around it.
+pub(crate) const LENGTH: f32 = 1.8;
+pub(crate) const HEAD: f32 = 0.75;
+pub(crate) const HALF_SHAFT: f32 = 0.09;
+pub(crate) const HALF_HEAD: f32 = 0.33;
+pub(crate) const MARGIN: f32 = 0.1;
 
-/// Color of the arrows over white, and under it.
+/// Color of the arrows of the currents, over white, and of what is under those of the wind.
 pub(crate) const DARK: [f32; 3] = [20. / 255., 20. / 255., 30. / 255.];
 
-/// A triangle of what the plates, the wind or the currents show, before it is laid on the ground: its three
+/// A triangle of what the plates or the currents show, before it is laid on the ground: its three
 /// points near the sphere, counterclockwise seen from the sky, and its color.
 type Facet = ([Vec3; 3], [f32; 3]);
 
@@ -67,8 +68,8 @@ pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
         sites: globe.sites(),
         outlines: globe.outlines(),
         winds: match map.settings().wind > 0. {
-            true => globe.winds(&PlanetWinds::new(map.settings())),
-            false => vec![],
+            true => Box::new(globe.winds(PlanetWinds::new(map.settings()))),
+            false => Box::default(),
         },
     }
 }
@@ -85,25 +86,23 @@ pub fn globe_colors(map: &Map, look: Look) -> MapColors {
     }
 }
 
-/// Draws the wind of a planet over the year: arrows of the same length, as `Facet`s, at
-/// `WIND_ARROWS` places, where each one points the way of the `PlanetWinds` as long as they blow
-/// that way, see `PlanetWinds::over_year`, whose span comes with it. White over a dark background.
-fn wind_arrows(winds: &PlanetWinds) -> Vec<([f32; 2], [Facet; 6])> {
-    let arrows = (0..WIND_ARROWS).flat_map(|i| {
+/// Places of the arrows of the wind, from the north pole to the south one: a unit `Vec3` each.
+fn wind_places() -> impl Iterator<Item = Vec3> {
+    (0..WIND_ARROWS).map(|i| {
         // A spiral from a pole to the other, whose places are as far from each other
         // everywhere: each one is a golden angle further around the axis.
         let height = 1. - f32::from(2 * i + 1) / f32::from(WIND_ARROWS);
         let (sin, cos) = (f32::from(i) * PI * (3. - 5f32.sqrt())).sin_cos();
         let radius = (1. - height * height).sqrt();
-        let up = Vec3::new(radius * cos, radius * sin, height);
-        // Around their places, the arrows of two winds facing each other do not meet.
-        let turns = winds.over_year(up).into_iter();
-        turns.map(move |(span, wind)| {
-            let colors = [PresetColors::WHITE.into(), DARK];
-            (span, arrow(up, wind, 1., colors))
-        })
-    });
-    arrows.collect()
+        Vec3::new(radius * cos, radius * sin, height)
+    })
+}
+
+/// How far past the tip of an arrow its background reaches, as a `f32` in map units: more than
+/// its margin, as its sides are parallel to those of the head.
+pub(crate) fn point() -> f32 {
+    let slope = HALF_HEAD / HEAD;
+    MARGIN * (1. + slope * slope).sqrt() / slope
 }
 
 /// An arrow over a planet in a direction `up: Vec3` from its center, pointing `along: Vec3`,
@@ -111,10 +110,7 @@ fn wind_arrows(winds: &PlanetWinds) -> Vec<([f32; 2], [Facet; 6])> {
 /// first, then that of a background a little wider, with which it shows on any other one. Its
 /// `size: f32` multiplies all its lengths.
 fn arrow(up: Vec3, along: Vec3, size: f32, [color, background]: [[f32; 3]; 2]) -> [Facet; 6] {
-    // The background reaches past the tip by more than its margin: its sides are parallel
-    // to those of the head.
     let slope = HALF_HEAD / HEAD;
-    let point = MARGIN * (1. + slope * slope).sqrt() / slope;
     let side = up.cross(&along);
     let at = |x: f32, y: f32| {
         up * PLANET_RADIUS + along * (size * (x - LENGTH / 2.)) + side * (size * y)
@@ -130,7 +126,7 @@ fn arrow(up: Vec3, along: Vec3, size: f32, [color, background]: [[f32; 3]; 2]) -
             facet([at(base, -head), at(tip, 0.), at(base, head)], color),
         ]
     };
-    let ([a, b, c], [d, e, f]) = (shape(MARGIN, point, background), shape(0., 0., color));
+    let ([a, b, c], [d, e, f]) = (shape(MARGIN, point(), background), shape(0., 0., color));
     [a, b, c, d, e, f]
 }
 
@@ -730,30 +726,58 @@ impl<'a> Globe<'a> {
         marks
     }
 
+    /// Triangles of the ground around the places of the wind, as a `WindMesh` of the
+    /// `PlanetWinds`: all those an arrow there can reach, whichever way it points.
+    fn winds(&self, winds: PlanetWinds) -> WindMesh {
+        /// More than what the roundness of the planet hides of a triangle, in map units.
+        const SPARE: f32 = 0.05;
+
+        // How far from its place an arrow reaches, with its background, seen from the center on
+        // a sphere of radius 1.
+        let arrow_reach = (LENGTH / 2. + point() + SPARE) / PLANET_RADIUS;
+        let places: Vec<_> = wind_places().collect();
+        let (mut vertices, mut indices) = (vec![], vec![]);
+        for (id, site) in self.sites.iter().enumerate() {
+            let points: Vec<_> = once(site).chain(self.outline(id)).copied().collect();
+            let seen: Vec<_> = points.iter().map(|point| point.normalize()).collect();
+            let reach = seen.iter().map(|point| (point - seen[0]).norm());
+            let reach = reach.fold(0., f32::max) + arrow_reach;
+            // The places go down from the north pole, evenly.
+            let count = f32::from(WIND_ARROWS);
+            let after = |height: f32| ((1. - height) * count / 2.).clamp(0., count) as usize;
+            for place in after(seen[0].z + reach)..after(seen[0].z - reach) + 1 {
+                let near = |up: &&Vec3| (*up - seen[0]).norm() < reach;
+                let Some(up) = places.get(place).filter(near) else {
+                    continue;
+                };
+                let first = vertices.len() as u32;
+                let before = indices.len();
+                for i in 1..points.len() {
+                    let next = i % (points.len() - 1) + 1;
+                    let middle = (seen[0] + seen[i] + seen[next]) / 3.;
+                    let around = [0, i, next].map(|i| (seen[i] - middle).norm());
+                    if (up - middle).norm() < arrow_reach + around.into_iter().fold(0., f32::max) {
+                        indices.extend([0, i, next].map(|i| first + i as u32));
+                    }
+                }
+                if indices.len() > before {
+                    vertices.extend(points.iter().map(|&point| VertexWind::new(point, place)));
+                }
+            }
+        }
+        WindMesh {
+            winds,
+            places,
+            vertices,
+            indices,
+        }
+    }
+
     /// Lays every `Facet` on the ground, seen from the center of the planet: cuts it along
     /// the triangles of the ground, so that no part of it runs under or over them. Returns
     /// the pieces in the order of their shapes, as a `Vec<VertexColor>` of triangles turned
     /// outwards.
     fn drape(&self, shapes: &[Facet]) -> Vec<VertexColor> {
-        let mut vertices = vec![];
-        self.drape_each(shapes, |_, triangle| vertices.extend(triangle));
-        vertices
-    }
-
-    /// Arrows of the `PlanetWinds` of the planet over the year, laid on the ground.
-    fn winds(&self, winds: &PlanetWinds) -> Vec<VertexWind> {
-        let (spans, arrows): (Vec<_>, Vec<_>) = wind_arrows(winds).into_iter().unzip();
-        let mut vertices = vec![];
-        self.drape_each(arrows.as_flattened(), |shape, triangle| {
-            let span = spans[shape / arrows[0].len()];
-            vertices.extend(triangle.map(|vertex| VertexWind::new(vertex, span)));
-        });
-        vertices
-    }
-
-    /// Lays every `Facet` on the ground, see `drape`, and gives each triangle to `lay`, with the
-    /// place of its shape among them.
-    fn drape_each(&self, shapes: &[Facet], mut lay: impl FnMut(usize, [VertexColor; 3])) {
         /// Side of a cube relative to the largest region: the fastest one measured.
         const CUBE_SIDE: f32 = 3.;
 
@@ -780,7 +804,8 @@ impl<'a> Globe<'a> {
 
         // Kept from one piece to the next: there are too many to allocate each.
         let (mut piece, mut spare) = (vec![], vec![]);
-        for (shape, &(points, color)) in shapes.iter().enumerate() {
+        let mut vertices = vec![];
+        for &(points, color) in shapes {
             let corners = points.map(seen);
             let middle = (corners[0] + corners[1] + corners[2]) / 3.;
             let around = corners.iter().map(|corner| (corner - middle).norm());
@@ -821,11 +846,12 @@ impl<'a> Globe<'a> {
                             let point = plane.ground_at(piece[i]);
                             VertexColor::new(point.x, point.y, point.z, color)
                         });
-                        lay(shape, triangle);
+                        vertices.extend(triangle);
                     }
                 }
             }
         }
+        vertices
     }
 
     /// Draws the rivers on the ground: a `Vec<VertexColor>` of triangles turned outwards,
@@ -930,7 +956,8 @@ impl Tangent {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+    use std::f32::consts::TAU;
     use std::sync::LazyLock;
 
     use math::biomes::{Biome, FRESH_WATER_COLOR};
@@ -951,7 +978,7 @@ pub(crate) mod tests {
     use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
     use crate::view::{boundary_color, temperature_color, volcano_color, Look, View};
-    use crate::{State, VertexColor, VertexSeason, VertexWind};
+    use crate::{State, VertexColor, VertexSeason};
 
     /// A planet raised by its plates, then worn by the water, without any volcano: their
     /// marks, which cover the plates, have their own tests on `volcanic_planet`.
@@ -2207,6 +2234,10 @@ pub(crate) mod tests {
         })
     });
 
+    /// How far from its place an arrow of the wind reaches, with its background: half its length,
+    /// then a margin of 0.1 around a head 0.75 long and 0.66 wide, up to its tip.
+    const ARROW_REACH: f32 = 1.15;
+
     /// An arrow as it is drawn: its background, then its shape over it, both as triangles, and
     /// where the shape starts and ends on the sphere of the planet.
     struct DrawnArrow<'a> {
@@ -2214,36 +2245,6 @@ pub(crate) mod tests {
         shape: &'a [VertexColor],
         tail: Vec3,
         tip: Vec3,
-    }
-
-    /// Vertices of the arrows of the wind that are there under a `sun: f32`, see
-    /// `PlanetWinds::under`.
-    fn winds_at(mesh: &MapMesh, sun: f32) -> Vec<VertexColor> {
-        let winds = mesh.winds.iter();
-        let there = winds.filter(|wind| wind.span[0] <= sun && sun < wind.span[1]);
-        there.map(uncovered).collect()
-    }
-
-    /// A vertex of an arrow of the wind, whenever it is there.
-    fn uncovered(wind: &VertexWind) -> VertexColor {
-        let [x, y, z] = wind.position;
-        let [r, g, b, _] = wind.color.map(|channel| f32::from(channel) / 255.);
-        VertexColor::new(x, y, z, [r, g, b])
-    }
-
-    /// Tells the arrows of the wind apart: each one is dark, then white over it.
-    fn wind_arrows<'a>(winds: &'a [VertexColor], name: &str) -> Vec<DrawnArrow<'a>> {
-        let white: [f32; 3] = PresetColors::WHITE.into();
-        let arrows = drawn_arrows(winds, name);
-        for DrawnArrow {
-            background, shape, ..
-        } in &arrows
-        {
-            assert!(shape[0].color == white, "{name}: {:?}", shape[0].color);
-            let dark = background[0].color.iter().all(|&channel| channel < 0.2);
-            assert!(dark, "{name}: {:?} under an arrow", background[0].color);
-        }
-        arrows
     }
 
     /// Tells arrows apart, whatever they show: each one is of two colors, one over the other.
@@ -2290,237 +2291,104 @@ pub(crate) mod tests {
         arrows.collect()
     }
 
-    /// Wind of the design at a place of a planet, apart from the code under test: to the
-    /// east and the pole between 30° and 60°, to the west and the equator elsewhere.
-    fn design_wind(place: Vec3) -> Vec3 {
-        let up = place.normalize();
-        let east = Vec3::new(-up.y, up.x, 0.).normalize();
-        let north = Vec3::new(-up.x * up.z, -up.y * up.z, 1. - up.z * up.z).normalize();
-        let wind = (east + north * up.z.signum()).normalize();
-        match (30. ..60.).contains(&up.z.asin().to_degrees().abs()) {
-            true => wind,
-            false => -wind,
-        }
-    }
-
     #[test]
-    fn the_arrows_follow_the_winds_of_a_planet() {
-        /// Length of every arrow, in map units.
-        const LENGTH: f32 = 1.8;
-
-        let (mut followed, mut between) = (0, 0);
+    fn the_arrows_of_the_wind_are_all_over_the_globe() {
         for (map, mesh) in WINDY.iter() {
             let name = name(map);
-            let winds = winds_at(mesh, 0.);
-            let arrows = wind_arrows(&winds, &name);
             // As many at every size.
+            assert_eq!(mesh.winds.places.len(), 400, "{name}");
             assert!(
-                (380..=420).contains(&arrows.len()),
-                "{name}: {} arrows",
-                arrows.len()
+                mesh.winds.winds == PlanetWinds::new(map.settings()),
+                "{name}"
             );
-            let middles: Vec<Vec3> = arrows.iter().map(|a| level(a.tail + a.tip)).collect();
-            for (arrow, &middle) in arrows.iter().zip(&middles) {
-                let along = arrow.tip - arrow.tail;
-                let length = along.norm();
-                assert!(
-                    (length - LENGTH).abs() < 0.03,
-                    "{name}: {length} long at {middle:?}"
-                );
-                // The wind turns at once where two bands meet: no telling on which side.
-                let latitude = middle.normalize().z.asin().to_degrees();
-                let limits = [-60f32, -30., 0., 30., 60.];
-                if limits.iter().any(|limit| (latitude - limit).abs() < 0.1) {
-                    between += 1;
-                    continue;
-                }
-                let off = along.normalize().dot(&design_wind(middle));
-                assert!(
-                    off > 0.999,
-                    "{name}: {along:?} at {latitude}°, {middle:?}: {off}"
-                );
-                followed += 1;
+            let places: Vec<Vec3> = mesh.winds.places.iter().copied().map(level).collect();
+            for (id, up) in mesh.winds.places.iter().enumerate() {
+                assert!((up.norm() - 1.).abs() < 1e-5, "{name}: {id} is {up:?}");
             }
-
-            // None touches another one, even where two winds blow against each other.
-            let on_arrow = |arrow: &DrawnArrow| {
-                let (tail, along) = (arrow.tail, arrow.tip - arrow.tail);
-                (0..=10).map(move |i| tail + along * (0.1 * i as f32))
-            };
-            for (id, arrow) in arrows.iter().enumerate() {
-                let others = arrows[..id].iter().zip(&middles);
-                for (other, _) in others.filter(|(_, m)| (*m - middles[id]).norm() < 5.) {
-                    let gaps =
-                        on_arrow(arrow).flat_map(|a| on_arrow(other).map(move |b| (a - b).norm()));
-                    let gap = gaps.fold(f32::MAX, f32::min);
-                    assert!(gap > 1., "{name}: {gap} between two arrows");
-                }
-            }
-
-            // Evenly all over the globe: never far from an arrow, the poles included, nor
-            // two of them on the same place.
+            // Evenly all over the globe: never far from an arrow, the poles included, nor two
+            // of them so close that they would touch each other, whichever way they point.
             let nearest = |place: Vec3, skipped: Option<usize>| {
-                let others = middles.iter().enumerate();
+                let others = places.iter().enumerate();
                 let others = others.filter(|(id, _)| Some(*id) != skipped);
                 others.fold(f32::MAX, |near, (_, m)| near.min((m - place).norm()))
             };
-            for (id, &middle) in middles.iter().enumerate() {
-                let gap = nearest(middle, Some(id));
+            for (id, &place) in places.iter().enumerate() {
+                let gap = nearest(place, Some(id));
                 assert!(
-                    (2.5..3.6).contains(&gap),
+                    (2. * ARROW_REACH + 0.2..3.6).contains(&gap),
                     "{name}: {gap} between two arrows"
                 );
             }
-            let places = map.graph().regions.iter().map(|region| region.site);
-            for place in places.chain([Vec3::z(), -Vec3::z()].map(level)) {
+            let sites = map.graph().regions.iter().map(|region| region.site);
+            for place in sites.chain([Vec3::z(), -Vec3::z()].map(level)) {
                 let gap = nearest(place, None);
                 assert!(gap < 2.6, "{name}: no arrow {gap} around {place:?}");
             }
         }
-        println!("{followed} arrows with the wind, {between} between two bands");
-        assert!(followed > 8000 && between < 100, "{followed}, {between}");
-    }
-
-    #[test]
-    fn the_arrows_follow_the_local_winds() {
-        for (seed, count) in [(1, 1), (1, 6), (4, 6), (7, 12)] {
-            let settings = MapSettings {
-                seed,
-                size: 64,
-                shape: MapShape::Planet,
-                local_wind_count: count,
-                ..State::default().settings
-            };
-            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
-            let map = new_map(boundary, settings);
-            let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
-            let name = format!("{}, {count} local winds", name(&map));
-            // Those which carry the rain of this planet.
-            let winds = PlanetWinds::new(&settings);
-            let drawn = winds_at(&mesh, 0.);
-            let arrows = wind_arrows(&drawn, &name);
-            assert_eq!(arrows.len(), 400, "{name}");
-            let mut turned = 0;
-            for arrow in &arrows {
-                let middle = level(arrow.tail + arrow.tip);
-                let latitude = middle.normalize().z.asin().to_degrees();
-                let limits = [-60f32, -30., 0., 30., 60.];
-                if limits.iter().any(|limit| (latitude - limit).abs() < 0.1) {
-                    continue;
-                }
-                let along = (arrow.tip - arrow.tail).normalize();
-                let off = along.dot(&winds.at(middle));
-                assert!(off > 0.999, "{name}: {off} at {middle:?}");
-                turned += usize::from(along.dot(&design_wind(middle)) < 0.9);
-            }
-            println!("{name}: {turned} arrows turned aside");
-            // A zone of 40° around each center is an eighth of the planet at most.
-            let most = count * arrows.len() / 8;
-            assert!((10..=most).contains(&turned), "{name}: {turned} turned");
-        }
-    }
-
-    #[test]
-    fn the_arrows_turn_with_the_seasons() {
-        for (seed, tilt, count) in [(1, 23., 0), (4, 23., 6), (7, 60., 6), (2, 0., 6)] {
-            let settings = MapSettings {
-                seed,
-                tilt,
-                size: 64,
-                shape: MapShape::Planet,
-                local_wind_count: count,
-                ..State::default().settings
-            };
-            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
-            let map = new_map(boundary, settings);
-            let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
-            let year = PlanetWinds::new(&settings);
-            for sun in [-1., -0.4, 0.7, 1.] {
-                let case = format!("{}, tilt {tilt}, sun {sun}", name(&map));
-                let winds = year.under(sun);
-                let drawn = winds_at(&mesh, sun);
-                let arrows = wind_arrows(&drawn, &case);
-                assert_eq!(arrows.len(), 400, "{case}");
-                let mut turned = 0;
-                for arrow in &arrows {
-                    let middle = level(arrow.tail + arrow.tip).normalize();
-                    let wind = winds.at(middle);
-                    // The wind turns at once where two bands meet: no telling on which side.
-                    let beside = [-0.002, 0.002].map(|z| winds.at(middle + z * Vec3::z()));
-                    if beside.iter().any(|other| other.dot(&wind) < 0.99) {
-                        continue;
-                    }
-                    let along = (arrow.tip - arrow.tail).normalize();
-                    assert!(along.dot(&wind) > 0.998, "{case}: {along:?}, not {wind:?}");
-                    turned += usize::from(along.dot(&year.at(middle)) < 0.9);
-                }
-                println!("{case}: {turned} arrows turned by the season");
-                match tilt == 0. {
-                    true => assert_eq!(turned, 0, "{case}"),
-                    false => assert!(turned > 20, "{case}: {turned}"),
-                }
-            }
-        }
+        // With their local winds.
+        let settings = MapSettings {
+            seed: 4,
+            size: 64,
+            shape: MapShape::Planet,
+            ..State::default().settings
+        };
+        assert_eq!(settings.local_wind_count, 6);
+        let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+        let map = new_map(boundary, settings);
+        let mesh = MapMesh::new(&map, Look::new(View::Biomes, true));
+        assert!(mesh.winds.winds == PlanetWinds::new(&settings));
     }
 
     #[test]
     fn the_arrows_of_the_wind_lie_on_the_ground() {
-        let white: [f32; 3] = PresetColors::WHITE.into();
         let (mut sea, mut plains, mut summits) = (0, 0, 0);
         for (map, mesh) in WINDY.iter() {
             let name = name(map);
-            let ground = Surface::new(&mesh.ground.unrolled());
-            // Those of the whole year.
-            let year: Vec<_> = mesh.winds.iter().map(uncovered).collect();
-            for triangle in year.chunks(3) {
-                let points = [0, 1, 2].map(|i| position(&triangle[i]));
-                ground.assert_holds(&points, &format!("{name}: arrow of the wind"));
-                let [a, b, c] = points;
-                let outwards = (b - a).cross(&(c - a)).dot(&(a + b + c).normalize()) / 2.;
-                assert!(
-                    outwards > -1e-5,
-                    "{name}: seen from inside the planet, {outwards} at {a:?}"
-                );
+            let bits = |points: [Vec3; 3]| points.map(|p| [p.x, p.y, p.z].map(f32::to_bits));
+            let ground = mesh.ground.unrolled();
+            let ground = ground.chunks(3);
+            let ground: HashSet<_> = ground
+                .map(|t| bits([0, 1, 2].map(|i| position(&t[i]))))
+                .collect();
+            // Triangles around each place.
+            let mut around = vec![vec![]; mesh.winds.places.len()];
+            assert_eq!(mesh.winds.indices.len() % 3, 0, "{name}");
+            for triangle in mesh.winds.indices.chunks(3) {
+                let vertices = [0, 1, 2].map(|i| &mesh.winds.vertices[triangle[i] as usize]);
+                let place = vertices[0].place;
+                assert!(vertices.iter().all(|v| v.place == place), "{name}");
+                let points = vertices.map(|v| Vec3::from(v.position));
+                // One of the ground, turned the same way.
+                assert!(ground.contains(&bits(points)), "{name}: {points:?}");
+                around[place as usize].push(points);
                 match points.iter().map(Vec3::norm).fold(0., f32::max) - PLANET_RADIUS {
                     height if height < 1e-3 => sea += 1,
                     height if height < 0.5 => plains += 1,
                     _ => summits += 1,
                 }
             }
-
-            let winds = winds_at(mesh, 0.);
-            let arrows = wind_arrows(&winds, &name);
-            assert!(!arrows.is_empty(), "{name}: no arrow of the wind");
-            for (id, arrow) in arrows.iter().enumerate() {
-                let both = [arrow.background, arrow.shape].concat();
-                let shown = |place: Vec3| shown_at(&both, level(place));
-                let along = arrow.tip - arrow.tail;
-                let aside = arrow.tail.normalize().cross(&along.normalize());
-                // White from an end to the other, whatever it runs over.
-                for share in [0.03, 0.2, 0.4, 0.6, 0.8, 0.95] {
-                    let color = shown(arrow.tail + along * share);
-                    assert_eq!(color, Some(white), "{name}: {id} cut at {share}");
-                }
-                // Dark all around: a white arrow would be lost on the ice and the snow.
-                let dark = Some(arrow.background[0].color);
-                let ends = [arrow.tail - along * 0.02, arrow.tip + along * 0.03];
-                for place in ends {
-                    assert_eq!(shown(place), dark, "{name}: {id} not ringed at an end");
-                }
-                for share in [0.1, 0.3, 0.5, 0.7, 0.9] {
-                    for side in [-1., 1.] {
-                        let at = |i: i32| {
-                            let step = 0.02 * i as f32;
-                            shown(arrow.tail + along * share + aside * side * step)
-                        };
-                        let edge = (1..30).find(|&i| at(i) != Some(white));
-                        let edge = edge.expect("an arrow without a side");
-                        assert_eq!(at(edge), dark, "{name}: {id} not ringed at {share}");
+            for (&up, triangles) in mesh.winds.places.iter().zip(&around) {
+                let once: HashSet<_> = triangles.iter().copied().map(bits).collect();
+                assert_eq!(once.len(), triangles.len(), "{name}: twice at {up:?}");
+                // No hole under the arrow, whichever way it points.
+                let drawn = triangles.iter().flatten();
+                let drawn: Vec<_> = drawn
+                    .map(|p| VertexColor::new(p.x, p.y, p.z, [1.; 3]))
+                    .collect();
+                let [side, other] = tangents(up);
+                for away in [0., 0.4, 0.8, ARROW_REACH] {
+                    for angle in (0..24).map(|i| i as f32 * TAU / 24.) {
+                        let aside = (side * angle.cos() + other * angle.sin()) * away;
+                        let place = level(up * PLANET_RADIUS + aside);
+                        assert!(
+                            shown_at(&drawn, place).is_some(),
+                            "{name}: hole at {place:?}"
+                        );
                     }
                 }
             }
         }
-        println!("pieces over the sea {sea}, the plains {plains}, the summits {summits}");
+        println!("triangles over the sea {sea}, the plains {plains}, the summits {summits}");
         assert!(
             sea > 1000 && plains > 1000 && summits > 1000,
             "{sea}, {plains}, {summits}"

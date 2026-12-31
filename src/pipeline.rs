@@ -9,9 +9,13 @@ use glium::{
     Display, DrawError, DrawParameters, Frame, IndexBuffer, Program, Surface, VertexBuffer,
 };
 use math::climate::{sun_of, FREEZING, MELTING, TEMPERATURE_SCALE};
+use math::glm::Vec3;
 use math::map::MapShape;
+use math::sphere::PLANET_RADIUS;
+use math::wind::PlanetWinds;
 
-use crate::mesh::{IndexedMesh, MapColors, MapMesh};
+use crate::globe;
+use crate::mesh::{IndexedMesh, MapColors, MapMesh, WindMesh};
 use crate::view::{temperature_gradient, View};
 use crate::{UniformStorage, VertexColor, VertexSeason, VertexWind};
 
@@ -291,10 +295,13 @@ impl SeasonPipeline {
     }
 }
 
-/// Draws the arrows of the wind of a planet that are there at a date of the year: the graphics card
-/// has those of the whole year, so that another date sends it nothing else.
+/// Draws the arrows of the wind of a planet at a date of the year, on the ground around their
+/// places: another date only sends the wind each of them shows.
 pub struct WindPipeline {
     vertexes: VertexBuffer<VertexWind>,
+    indexes: IndexBuffer<u32>,
+    winds: PlanetWinds,
+    places: Vec<Vec3>,
     program: Program,
 }
 
@@ -302,20 +309,29 @@ impl WindPipeline {
     /// Builds the pipeline of the wind, without any arrow yet.
     pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
         let vertex_src = include_str!("../resources/shaders/wind.vs.glsl");
-        let frag_src = include_str!("../resources/shaders/map.fs.glsl");
+        let frag_src = include_str!("../resources/shaders/wind.fs.glsl");
         Self {
             vertexes: VertexBuffer::empty(display, 0).expect("failed to build a vertex buffer"),
+            indexes: IndexBuffer::empty(display, PrimitiveType::TrianglesList, 0)
+                .expect("failed to build an index buffer"),
+            winds: PlanetWinds::default(),
+            places: vec![],
             program: Program::from_source(display, vertex_src, frag_src, None).unwrap(),
         }
     }
 
-    /// Replaces the arrows by `data: &[VertexWind]`, three vertices per triangle.
-    pub fn update_vertexes(
+    /// Replaces the arrows by those of `data: &WindMesh`.
+    pub fn update(
         &mut self,
         display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
-        data: &[VertexWind],
+        data: &WindMesh,
     ) {
-        self.vertexes = VertexBuffer::new(display, data).expect("failed to build a vertex buffer");
+        let indexes = IndexBuffer::new(display, PrimitiveType::TrianglesList, &data.indices);
+        self.vertexes =
+            VertexBuffer::new(display, &data.vertices).expect("failed to build a vertex buffer");
+        self.indexes = indexes.expect("failed to build an index buffer");
+        self.winds = data.winds.clone();
+        self.places = data.places.clone();
     }
 
     /// Draws the arrows of a planet on a `Frame`: those of a `date: f32` of the year in a `View`
@@ -327,15 +343,42 @@ impl WindPipeline {
         uniforms: &UniformStorage,
         draw_parameters: &DrawParameters<'_>,
     ) -> Result<(), DrawError> {
-        let sun = match view.follows_seasons(MapShape::Planet) {
-            true => sun_of(date)[0],
-            false => 0.,
-        };
+        if self.places.is_empty() {
+            return Ok(());
+        }
+        let sun = view
+            .follows_seasons(MapShape::Planet)
+            .then(|| sun_of(date)[0]);
+        let shown = self.places.iter().map(|&place| match sun {
+            Some(sun) => self.winds.shown(place, sun),
+            None => self.winds.at(place),
+        });
+        // The places, then what the arrow of each one shows.
+        let texels = self.places.iter().copied().chain(shown);
+        let arrows = Texture1d::with_format(
+            self.vertexes.get_context(),
+            texels.map(|v| (v.x, v.y, v.z)).collect::<Vec<_>>(),
+            UncompressedFloatFormat::F32F32F32,
+            MipmapsOption::NoMipmap,
+        );
+        let arrows = arrows.expect("failed to build the arrows of the wind");
         let mut uniforms = uniforms.clone();
-        uniforms.add("sun", UniformValue::Float(sun));
+        uniforms.add("arrows", UniformValue::Texture1d(&arrows, None));
+        uniforms.add("dark", UniformValue::Vec3(globe::DARK));
+        for (name, size) in [
+            ("radius", PLANET_RADIUS),
+            ("whole", globe::LENGTH),
+            ("head", globe::HEAD),
+            ("half_shaft", globe::HALF_SHAFT),
+            ("half_head", globe::HALF_HEAD),
+            ("margin", globe::MARGIN),
+            ("point", globe::point()),
+        ] {
+            uniforms.add(name, UniformValue::Float(size));
+        }
         frame.draw(
             &self.vertexes,
-            NoIndices(PrimitiveType::TrianglesList),
+            &self.indexes,
             &self.program,
             &uniforms,
             draw_parameters,
@@ -376,7 +419,7 @@ impl MapPipelines {
         self.layers.update_vertexes(display, &mesh.layers);
         self.sites.update_vertexes(display, &mesh.sites);
         self.outlines.update_indexed(display, &mesh.outlines);
-        self.winds.update_vertexes(display, &mesh.winds);
+        self.winds.update(display, &mesh.winds);
         self.seasons.update_vertexes(display, &mesh.seasons);
     }
 
