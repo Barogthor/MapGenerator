@@ -1761,9 +1761,10 @@ pub(crate) mod tests {
             }
             println!("{seed}, {size}: {shared:?} shared edges, {coasts} coasts, {crossed} corners");
             assert!(shared.iter().all(|&count| count > 1000), "{shared:?}");
+            println!("{rocks} rocks, {craters} edges between two cells of a volcano");
             assert!(
-                coasts > 100 && crossed > 1000 && rocks > 5,
-                "{coasts}, {crossed}, {rocks}"
+                coasts > 100 && crossed > 1000 && rocks > 5 && craters > 5,
+                "{coasts}, {crossed}, {rocks}, {craters}"
             );
         }
     }
