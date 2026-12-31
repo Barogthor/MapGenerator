@@ -372,6 +372,7 @@ impl WindPipeline {
             ("half_shaft", globe::HALF_SHAFT),
             ("half_head", globe::HALF_HEAD),
             ("margin", globe::MARGIN),
+            ("point", globe::point()),
         ] {
             uniforms.add(name, UniformValue::Float(size));
         }

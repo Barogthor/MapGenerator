@@ -173,16 +173,18 @@ fn tangents(up: Vec3) -> [Vec3; 2] {
 }
 
 /// Arrows of a planet with local winds, at a few places from the south to the north, the limits
-/// of the bands included: each one on a steep triangle wider than what is looked at.
-fn wind_mesh() -> WindMesh {
+/// of the bands included: each one on a steep triangle wider than what is looked at. Another
+/// `turn` around the planet, in degrees, gives other places and other winds.
+fn wind_mesh(turn: f32) -> WindMesh {
     let settings = MapSettings {
+        seed: turn as u64,
         shape: MapShape::Planet,
         tilt: 23.,
         local_wind_count: 6,
         ..MapSettings::default()
     };
     let places = (-11..=11).map(|i| {
-        let (latitude, longitude) = (7.5 * i as f32, 137.5 * i as f32);
+        let (latitude, longitude) = (7.5 * i as f32, 137.5 * i as f32 + turn);
         let (sin, cos) = latitude.to_radians().sin_cos();
         let (y, x) = longitude.to_radians().sin_cos();
         vec3(cos * x, cos * y, sin)
@@ -232,7 +234,7 @@ fn arrow_color(shown: Vec2, at: Vec2) -> [u8; 3] {
 
 /// Checks the arrows of a `WindMesh` in every kind of view, each one seen from the center of the
 /// planet, where the relief hides nothing of its shape.
-fn check_winds(display: &Display<WindowSurface>, pipelines: &mut MapPipelines, mesh: &WindMesh) {
+fn check_winds(display: &Display<WindowSurface>, pipelines: &MapPipelines, mesh: &WindMesh) {
     /// Half the side of what is looked at, in map units: more than an arrow reaches.
     const HALF_SIDE: f32 = 1.3;
 
@@ -242,7 +244,7 @@ fn check_winds(display: &Display<WindowSurface>, pipelines: &mut MapPipelines, m
         vec2(along(x), along(y))
     };
     let identity = [0, 1, 2, 3].map(|i| [0, 1, 2, 3].map(|j| if i == j { 1f32 } else { 0. }));
-    let seen = |pipelines: &MapPipelines, view, date, up: Vec3| {
+    let seen = |view, date, up: Vec3| {
         let [right, left] = tangents(up);
         let scale = PLANET_RADIUS / HALF_SIDE;
         let column = |i: usize| [scale * right[i], scale * left[i], 0., up[i]];
@@ -281,7 +283,7 @@ fn check_winds(display: &Display<WindowSurface>, pipelines: &mut MapPipelines, m
             }
             let [right, left] = tangents(up);
             let shown = vec2(wind.dot(&right), wind.dot(&left));
-            let image = seen(pipelines, view, date, up);
+            let image = seen(view, date, up);
             let mut checked = 0;
             for (id, actual) in image.iter().enumerate() {
                 let at = point(id % side, id / side);
@@ -310,10 +312,6 @@ fn check_winds(display: &Display<WindowSurface>, pipelines: &mut MapPipelines, m
             None => assert_eq!(whole, mesh.places.len()),
         }
     }
-    // None is left once a map without any wind comes.
-    pipelines.winds.update(display, &WindMesh::default());
-    let image = seen(pipelines, View::Biomes, 0., mesh.places[0]);
-    assert!(image.iter().all(|pixel| *pixel == [0; 3]));
     println!("the shader has the arrows of the wind");
 }
 
@@ -353,7 +351,7 @@ fn main() {
         layers: vec![],
         sites: vec![],
         outlines: IndexedMesh::default(),
-        winds: Box::new(wind_mesh()),
+        winds: Box::new(wind_mesh(50.)),
         seasons: seasons.collect(),
     };
     pipelines.upload(&display, &mesh);
@@ -416,5 +414,19 @@ fn main() {
         }
     }
     println!("the shader has the colors of the seasons");
-    check_winds(&display, &mut pipelines, &mesh.winds);
+    check_winds(&display, &pipelines, &mesh.winds);
+    // Another planet takes the place of the first one.
+    let other = wind_mesh(0.);
+    pipelines.winds.update(&display, &other);
+    check_winds(&display, &pipelines, &other);
+    // None is left once a map without any wind comes.
+    pipelines.winds.update(&display, &WindMesh::default());
+    let blank = drawn(&display, |frame| {
+        let seen = (View::Biomes, 0.);
+        pipelines
+            .winds
+            .draw(seen, frame, &uniforms, &draw_params())
+            .unwrap();
+    });
+    assert!(blank.iter().all(|color| *color == [0; 3]));
 }

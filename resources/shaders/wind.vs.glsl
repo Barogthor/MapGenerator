@@ -7,7 +7,7 @@ in vec3 position;
 in uint place;
 
 // Where the point is seen from the center of the planet, in the plane touching it at the middle of
-// the arrow: along it, then to its left, both in its own size, once divided by the last number.
+// the arrow: `x / z` along the arrow and `y / z` to its left, in map units for an arrow of size 1.
 out vec3 seen;
 
 uniform mat4 vp;

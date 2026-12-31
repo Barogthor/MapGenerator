@@ -38,7 +38,7 @@ pub(crate) const HALF_SHAFT: f32 = 0.09;
 pub(crate) const HALF_HEAD: f32 = 0.33;
 pub(crate) const MARGIN: f32 = 0.1;
 
-/// Color of the arrows over white, and under it.
+/// Color of the arrows of the currents, over white, and of what is under those of the wind.
 pub(crate) const DARK: [f32; 3] = [20. / 255., 20. / 255., 30. / 255.];
 
 /// A triangle of what the plates or the currents show, before it is laid on the ground: its three
@@ -98,15 +98,19 @@ fn wind_places() -> impl Iterator<Item = Vec3> {
     })
 }
 
+/// How far past the tip of an arrow its background reaches, as a `f32` in map units: more than
+/// its margin, as its sides are parallel to those of the head.
+pub(crate) fn point() -> f32 {
+    let slope = HALF_HEAD / HEAD;
+    MARGIN * (1. + slope * slope).sqrt() / slope
+}
+
 /// An arrow over a planet in a direction `up: Vec3` from its center, pointing `along: Vec3`,
 /// both unit vectors: `Facet`s in the plane touching the planet at its middle. Its color comes
 /// first, then that of a background a little wider, with which it shows on any other one. Its
 /// `size: f32` multiplies all its lengths.
 fn arrow(up: Vec3, along: Vec3, size: f32, [color, background]: [[f32; 3]; 2]) -> [Facet; 6] {
-    // The background reaches past the tip by more than its margin: its sides are parallel
-    // to those of the head.
     let slope = HALF_HEAD / HEAD;
-    let point = MARGIN * (1. + slope * slope).sqrt() / slope;
     let side = up.cross(&along);
     let at = |x: f32, y: f32| {
         up * PLANET_RADIUS + along * (size * (x - LENGTH / 2.)) + side * (size * y)
@@ -122,7 +126,7 @@ fn arrow(up: Vec3, along: Vec3, size: f32, [color, background]: [[f32; 3]; 2]) -
             facet([at(base, -head), at(tip, 0.), at(base, head)], color),
         ]
     };
-    let ([a, b, c], [d, e, f]) = (shape(MARGIN, point, background), shape(0., 0., color));
+    let ([a, b, c], [d, e, f]) = (shape(MARGIN, point(), background), shape(0., 0., color));
     [a, b, c, d, e, f]
 }
 
@@ -725,17 +729,19 @@ impl<'a> Globe<'a> {
     /// Triangles of the ground around the places of the wind, as a `WindMesh` of the
     /// `PlanetWinds`: all those an arrow there can reach, whichever way it points.
     fn winds(&self, winds: PlanetWinds) -> WindMesh {
-        /// How far from its place an arrow reaches, with its background, seen from the center
-        /// on a sphere of radius 1.
-        const REACH: f32 = 1.2 / PLANET_RADIUS;
+        /// More than what the roundness of the planet hides of a triangle, in map units.
+        const SPARE: f32 = 0.05;
 
+        // How far from its place an arrow reaches, with its background, seen from the center on
+        // a sphere of radius 1.
+        let arrow_reach = (LENGTH / 2. + point() + SPARE) / PLANET_RADIUS;
         let places: Vec<_> = wind_places().collect();
         let (mut vertices, mut indices) = (vec![], vec![]);
         for (id, site) in self.sites.iter().enumerate() {
             let points: Vec<_> = once(site).chain(self.outline(id)).copied().collect();
             let seen: Vec<_> = points.iter().map(|point| point.normalize()).collect();
             let reach = seen.iter().map(|point| (point - seen[0]).norm());
-            let reach = reach.fold(0., f32::max) + REACH;
+            let reach = reach.fold(0., f32::max) + arrow_reach;
             // The places go down from the north pole, evenly.
             let count = f32::from(WIND_ARROWS);
             let after = |height: f32| ((1. - height) * count / 2.).clamp(0., count) as usize;
@@ -750,7 +756,7 @@ impl<'a> Globe<'a> {
                     let next = i % (points.len() - 1) + 1;
                     let middle = (seen[0] + seen[i] + seen[next]) / 3.;
                     let around = [0, i, next].map(|i| (seen[i] - middle).norm());
-                    if (up - middle).norm() < REACH + around.into_iter().fold(0., f32::max) {
+                    if (up - middle).norm() < arrow_reach + around.into_iter().fold(0., f32::max) {
                         indices.extend([0, i, next].map(|i| first + i as u32));
                     }
                 }

@@ -95,7 +95,7 @@ pub struct MapMesh {
     /// Lines: the frame of the map, then the edges of the regions.
     pub outlines: IndexedMesh,
     /// Arrows of the wind over a planet, the same in every `View`: none on a flat map, nor
-    /// without any wind.
+    /// without any wind. In a box, as the worker sends a mesh next to much smaller things.
     pub winds: Box<WindMesh>,
     /// What each vertex of the ground of a planet follows over the year, the same in every
     /// `View`: none on a flat map.

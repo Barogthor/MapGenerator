@@ -885,15 +885,29 @@ mod tests {
 
     #[test]
     fn the_arrows_beside_each_other_change_together() {
-        // The bands alone: a local wind may turn aside the wind of close places.
-        let winds = tilted(23.);
-        for sun in [-1., -0.3, 0., 0.1, 0.8] {
-            let mut south: Option<Vec3> = None;
-            for latitude in (-1400..=1400).map(|i| 0.05 * i as f32) {
-                let shown = winds.shown(frame(latitude, 12.)[2], sun);
-                let gap = south.map_or(0., |south| (shown - south).norm());
-                assert!(gap < 0.1, "sun {sun}, {latitude}°: {gap} at once");
-                south = Some(shown);
+        /// Between two places looked at, in degrees.
+        const STEP: f32 = 0.005;
+
+        // The bands alone: the wind itself never jumps from a place to the next with local ones.
+        for tilt in [2f32, 5., 23., 60., 90.] {
+            let winds = tilted(tilt);
+            // Where the sun leads the bands, by the share of the design.
+            let farthest = (0.4 * tilt).to_radians().sin();
+            for sun in [-1., -0.3, 0., 0.1, 0.8, 1.] {
+                let mut south: Option<Vec3> = None;
+                for latitude in (-15_000..=15_000).map(|i| STEP * i as f32) {
+                    let shown = winds.shown(frame(latitude, 12.)[2], sun);
+                    let gap = south.map_or(0., |south| (shown - south).norm());
+                    // The steepest smooth step between two opposite winds, where a degree counts
+                    // for as much as on the map of Mercator.
+                    let step = STEP.to_radians() / latitude.to_radians().cos();
+                    let most = 2. * 1.5 * step / farthest / 0.5 + 1e-3;
+                    assert!(
+                        gap < most,
+                        "tilt {tilt}, sun {sun}, {latitude}°: {gap} at once"
+                    );
+                    south = Some(shown);
+                }
             }
         }
     }
