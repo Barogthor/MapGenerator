@@ -354,6 +354,7 @@ fn main() {
         winds: Box::new(wind_mesh(50.)),
         seasons: seasons.collect(),
         rivers: vec![],
+        banks: vec![],
     };
     pipelines.upload(&display, &mesh);
 

@@ -24,7 +24,7 @@ use crate::mesh::{
 };
 use crate::relief::{clip, height_above_sea, light_on, lit_by, LIGHT, MAX_HEIGHT};
 use crate::view::{boundary_color, volcano_color, Look, View};
-use crate::{VertexColor, VertexSeason, VertexWind};
+use crate::{VertexBank, VertexColor, VertexSeason, VertexWind};
 
 /// Number of places around a planet with an arrow of the wind.
 const WIND_ARROWS: u16 = 400;
@@ -65,6 +65,7 @@ pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
     MapMesh {
         ground: globe.ground(&lights, |region| look.view.color(region, map.settings())),
         rivers: globe.river_seasons(&seasons, map.cell_side(), RiverLook::default()),
+        banks: globe.river_banks(map.cell_side(), RiverLook::default()),
         seasons,
         layers: globe.layers(look.view, map.cell_side()),
         sites: globe.sites(),
@@ -93,22 +94,31 @@ pub fn globe_colors(map: &Map, look: Look) -> MapColors {
 pub struct RiverLook {
     /// Color of their ice, from 0 to 1, away from the lakes and from the sea, whose ice it joins.
     pub ice: [f32; 3],
+    /// Their colors at the driest and at the wettest, if the rain changes them.
+    pub colors: Option<[[f32; 3]; 2]>,
+    /// What multiplies their width at the driest and at the wettest.
+    pub widths: [f32; 2],
 }
 
 impl Default for RiverLook {
     fn default() -> Self {
         Self {
             ice: Biome::Ice.color().into(),
+            colors: None,
+            widths: [1.; 2],
         }
     }
 }
 
 /// Builds what the rivers of a planet follow over the year with a `RiverLook`, in the order of
 /// its first layers.
-pub fn river_seasons(map: &Map, look: RiverLook) -> Vec<VertexSeason> {
+pub fn river_seasons(map: &Map, look: RiverLook) -> (Vec<VertexSeason>, Vec<VertexBank>) {
     let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
     let seasons = globe.seasons(&globe.lights(), map);
-    globe.river_seasons(&seasons, map.cell_side(), look)
+    (
+        globe.river_seasons(&seasons, map.cell_side(), look),
+        globe.river_banks(map.cell_side(), look),
+    )
 }
 
 /// Places of the arrows of the wind, from the north pole to the south one: a unit `Vec3` each.
@@ -922,10 +932,6 @@ impl<'a> Globe<'a> {
     ) -> Vec<VertexSeason> {
         let (sea_ice, water): ([f32; 3], [f32; 3]) =
             (Biome::Ice.color().into(), FRESH_WATER_COLOR.into());
-        let by_water = |corner: usize| {
-            let mut touches = self.graph.corners[corner].touches.iter();
-            touches.any(|&region| self.graph.regions[region].water)
-        };
         let points = self.river_points(cell_side).into_iter();
         let rivers = points.map(|point| {
             let first = self.starts[point.region] + point.region;
@@ -936,7 +942,7 @@ impl<'a> Globe<'a> {
             let ice = match self.graph.regions[point.region].water {
                 true => sea_ice,
                 false => {
-                    let [[from], [to]] = point.ends.map(|corner| match by_water(corner) {
+                    let [[from], [to]] = point.ends.map(|corner| match self.by_water(corner) {
                         true => [sea_ice],
                         false => [look.ice],
                     });
@@ -944,10 +950,58 @@ impl<'a> Globe<'a> {
                     lit_by(ice, light)
                 }
             };
+            let gap = self.flow_gap(&point);
+            let rains = [gap, -gap].map(|gap| {
+                let Some([dry, wet]) = look.colors else {
+                    return water;
+                };
+                let most = if gap < 0. { dry } else { wet };
+                [0, 1, 2].map(|i| mix(water[i], most[i], gap.abs()))
+            });
             // The water is not lit.
-            VertexSeason::new(waves, 1., ice, water, [water; 2])
+            VertexSeason::new(waves, 1., ice, water, rains)
         });
         rivers.collect()
+    }
+
+    /// How the width of the `rivers` changes at every vertex, in their order.
+    fn river_banks(&self, cell_side: f32, look: RiverLook) -> Vec<VertexBank> {
+        let points = self.river_points(cell_side).into_iter();
+        let banks = points.map(|point| {
+            let gap = self.flow_gap(&point);
+            // Never past the site: the river would leave its triangle of the ground.
+            let most = 1. / point.ratio.max(f32::MIN_POSITIVE);
+            let widths = [gap, -gap].map(|gap| {
+                let [dry, wet] = look.widths;
+                let width = if gap < 0. { dry } else { wet };
+                (1. + (width - 1.) * gap.abs()).min(most)
+            });
+            VertexBank::new(self.place(point.region, point.from), widths)
+        });
+        banks.collect()
+    }
+
+    /// How far a point of a river goes towards its wettest look in the northern summer, from -1
+    /// to 1: null in a lake and where it meets one or the sea, which have no season of the rain.
+    fn flow_gap(&self, point: &BankPoint) -> f32 {
+        /// Change of the water, as a share of that of both solstices, from which it goes all
+        /// the way: three times as much water in the wet season as in the dry one.
+        const FULL: f32 = 0.5;
+
+        if self.graph.regions[point.region].water {
+            return 0.;
+        }
+        let [from, to] = point.ends.map(|corner| match self.by_water(corner) {
+            true => 0.,
+            false => (self.graph.corners[corner].flow_gap / FULL).clamp(-1., 1.),
+        });
+        from + (to - from) * point.along
+    }
+
+    /// Whether a corner touches a lake or the sea.
+    fn by_water(&self, corner: usize) -> bool {
+        let mut touches = self.graph.corners[corner].touches.iter();
+        touches.any(|&region| self.graph.regions[region].water)
     }
 
     /// Place of a vertex of the ground of a region: its site, then the points around it.

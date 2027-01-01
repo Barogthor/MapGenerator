@@ -172,6 +172,31 @@ glium::implement_vertex!(
     winter normalize(true)
 );
 
+/// How a vertex of a river of a planet moves with its width over the year.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct VertexBank {
+    /// Point of the middle of the river it moves away from.
+    middle: [f32; 3],
+    /// What multiplies its distance at the summer solstice of the north, then at its winter one.
+    widths: [f32; 2],
+}
+
+impl VertexBank {
+    /// Returns the `VertexBank` of a vertex from the `middle: Vec3` of its river.
+    pub fn new(middle: math::glm::Vec3, widths: [f32; 2]) -> Self {
+        Self {
+            middle: middle.into(),
+            widths,
+        }
+    }
+}
+
+glium::implement_vertex!(
+    VertexBank,
+    middle normalize(false),
+    widths normalize(false)
+);
+
 /// A vertex of the ground around a place of a planet with an arrow of the wind, which the
 /// shader draws on it.
 #[derive(Copy, Clone, Debug, PartialEq)]

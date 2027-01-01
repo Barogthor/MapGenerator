@@ -8,6 +8,7 @@ use crate::climate::FREEZING;
 use crate::color::RGB;
 use crate::graph::{MapGraph, Region};
 use crate::map::{MapSettings, MapShape};
+use crate::rivers::assign_flow_gaps;
 use crate::wind::{rainfall, seasonal_rainfall};
 
 /// Kind of terrain of a region.
@@ -277,6 +278,9 @@ pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
     if settings.shape == MapShape::Planet {
         let land = Cells::new(graph, settings.cell_side(), Region::is_land);
         smooth_moisture(graph, &land);
+        if let Some(solstices) = &solstices {
+            assign_flow_gaps(graph, solstices);
+        }
         assign_rain_gap(graph, &land, &year, solstices, settings);
     }
     for (corner, moisture) in graph.corners.iter_mut().zip(moisture) {

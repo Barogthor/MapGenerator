@@ -124,6 +124,10 @@ pub struct Corner {
     pub downhill: Option<usize>,
     /// Number of rivers flowing through this corner.
     pub river_flow: u32,
+    /// On a planet, what the northern summer adds to the water coming from upstream, as a share
+    /// of it: from -1, where all its rain falls in the northern winter, to 1. Null without
+    /// seasons of the rain.
+    pub flow_gap: f32,
     /// For a corner of the land, its rank from the driest (0) to the wettest (1).
     /// Elsewhere, 1 on fresh water and less with each step away from it. Always 0
     /// on a map without fresh water or rain.

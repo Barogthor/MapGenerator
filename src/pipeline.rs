@@ -17,7 +17,7 @@ use math::wind::PlanetWinds;
 use crate::globe;
 use crate::mesh::{IndexedMesh, MapColors, MapMesh, WindMesh};
 use crate::view::{temperature_gradient, View};
-use crate::{UniformStorage, VertexColor, VertexSeason, VertexWind};
+use crate::{UniformStorage, VertexBank, VertexColor, VertexSeason, VertexWind};
 
 /// Vertices on the graphics card, with the indices of the shapes drawn from them when
 /// they share their vertices.
@@ -329,6 +329,66 @@ impl SeasonPipeline {
     }
 }
 
+/// Trial: draws the rivers of a planet at a date of the year, whose width may change.
+pub struct RiverPipeline {
+    seasons: SeasonPipeline,
+    banks: VertexBuffer<VertexBank>,
+    wide: Program,
+    /// Whether the width changes.
+    pub moving: bool,
+}
+
+impl RiverPipeline {
+    /// Builds the pipeline of the rivers, without any vertex yet.
+    pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
+        let vertex_src = include_str!("../resources/shaders/river.vs.glsl");
+        let frag_src = include_str!("../resources/shaders/season.fs.glsl");
+        Self {
+            seasons: SeasonPipeline::new(display),
+            banks: VertexBuffer::empty(display, 0).expect("failed to build a vertex buffer"),
+            wide: Program::from_source(display, vertex_src, frag_src, None).unwrap(),
+            moving: false,
+        }
+    }
+
+    /// Replaces what the rivers follow, one of each per vertex.
+    pub fn update(
+        &mut self,
+        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
+        seasons: &[VertexSeason],
+        banks: &[VertexBank],
+    ) {
+        self.seasons.update_vertexes(display, seasons);
+        self.banks = VertexBuffer::new(display, banks).expect("failed to build a vertex buffer");
+    }
+
+    /// Draws the rivers, the first triangles of the `layers: &RegionPipeline`, on a `Frame`, in
+    /// the colors of the biomes at a `date: f32` of the year.
+    pub fn draw(
+        &self,
+        layers: &RegionPipeline,
+        date: f32,
+        frame: &mut Frame,
+        uniforms: &UniformStorage,
+        draw_parameters: &DrawParameters<'_>,
+    ) -> Result<(), DrawError> {
+        if !self.moving {
+            let seasons = &self.seasons;
+            return seasons.draw_first(layers, date, frame, uniforms, draw_parameters);
+        }
+        let Some(first) = layers.0.vertexes.slice(0..self.banks.len()) else {
+            panic!("fewer layers than what follows the seasons");
+        };
+        frame.draw(
+            (first, &self.seasons.vertexes, &self.banks),
+            layers.0.indices(),
+            &self.wide,
+            &self.seasons.uniforms((View::Biomes, date), uniforms),
+            draw_parameters,
+        )
+    }
+}
+
 /// Draws the arrows of the wind of a planet at a date of the year, on the ground around their
 /// places: another date only sends the wind each of them shows.
 pub struct WindPipeline {
@@ -426,7 +486,7 @@ pub struct MapPipelines {
     pub seasons: SeasonPipeline,
     pub layers: RegionPipeline,
     /// What the rivers follow over the year: they are the first layers.
-    pub rivers: SeasonPipeline,
+    pub rivers: RiverPipeline,
     pub sites: SitePipeline,
     pub outlines: WirePipeline,
     pub winds: WindPipeline,
@@ -439,7 +499,7 @@ impl MapPipelines {
             ground: RegionPipeline::new(display),
             seasons: SeasonPipeline::new(display),
             layers: RegionPipeline::new(display),
-            rivers: SeasonPipeline::new(display),
+            rivers: RiverPipeline::new(display),
             sites: SitePipeline::new(display),
             outlines: WirePipeline::new(display),
             winds: WindPipeline::new(display),
@@ -458,7 +518,7 @@ impl MapPipelines {
         self.outlines.update_indexed(display, &mesh.outlines);
         self.winds.update(display, &mesh.winds);
         self.seasons.update_vertexes(display, &mesh.seasons);
-        self.rivers.update_vertexes(display, &mesh.rivers);
+        self.rivers.update(display, &mesh.rivers, &mesh.banks);
     }
 
     /// Sends what another view changes in the `MapMesh` already there: the rest stays
@@ -506,7 +566,7 @@ impl MapPipelines {
             true => {
                 let layers = &self.layers;
                 self.rivers
-                    .draw_first(layers, date, frame, uniforms, draw_parameters)
+                    .draw(layers, date, frame, uniforms, draw_parameters)
             }
             false => self.layers.draw(frame, uniforms, draw_parameters),
         }

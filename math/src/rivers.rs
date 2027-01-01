@@ -30,6 +30,42 @@ pub fn assign_rivers(graph: &mut MapGraph, seed: u64, count: usize) {
     }
 }
 
+/// Sets the `flow_gap` of every corner of a planet whose rivers are assigned, from the rain on
+/// the regions at both solstices, the summer one of the north first: all the land whose water
+/// goes through a corner counts, so that a river crossing a desert follows the rain of its
+/// mountains, and only changes little by little on its way down.
+pub(crate) fn assign_flow_gaps(graph: &mut MapGraph, solstices: &[Vec<f32>; 2]) {
+    let count = graph.corners.len();
+    // Water of both solstices from upstream, and number of corners still to flow into each one.
+    let (mut water, mut missing) = (vec![[0f32; 2]; count], vec![0u8; count]);
+    for (c, corner) in graph.corners.iter().enumerate() {
+        water[c] = [0, 1].map(|i| corner.touches.iter().map(|&r| solstices[i][r]).sum());
+        if let Some(next) = corner.downhill {
+            missing[next] += 1;
+        }
+    }
+    let mut ready: Vec<_> = (0..count).filter(|&c| missing[c] == 0).collect();
+    while let Some(c) = ready.pop() {
+        let Some(next) = graph.corners[c].downhill else {
+            continue;
+        };
+        for i in [0, 1] {
+            water[next][i] += water[c][i];
+        }
+        missing[next] -= 1;
+        if missing[next] == 0 {
+            ready.push(next);
+        }
+    }
+    for (corner, [summer, winter]) in graph.corners.iter_mut().zip(water) {
+        let both = summer + winter;
+        corner.flow_gap = match both > 0. {
+            true => (summer - winter) / both,
+            false => 0.,
+        };
+    }
+}
+
 /// How the water of every corner flows to the ocean.
 pub(crate) struct Drainage {
     /// Next corner on the way to the ocean, see `Corner::downhill`, and how far it is.
