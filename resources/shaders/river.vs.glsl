@@ -16,6 +16,7 @@ out float oTemperature;
 out float oLight;
 out vec3 oFrozen;
 out vec3 oGround;
+out vec3 oPlace;
 
 uniform mat4 vp;
 uniform mat4 model;
@@ -27,7 +28,8 @@ uniform vec3 water;
 
 void main() {
     float width = mix(1.0, sun.x > 0.0 ? widths.x : widths.y, abs(sun.x));
-    gl_Position = vp * model * vec4(mix(middle, position, width), 1.0);
+    oPlace = mix(middle, position, width);
+    gl_Position = vp * model * vec4(oPlace, 1.0);
 
     oTemperature = waves.x + dot(waves.yz, sun);
     oLight = 1.0;

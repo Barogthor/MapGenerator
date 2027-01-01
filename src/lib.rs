@@ -1,4 +1,5 @@
 use background::Work;
+use daylight::{Daylight, FollowingSun, Night, SunPath};
 use egui::{
     Color32, Context, Grid, Layout, Rect, ScrollArea, SidePanel, TopBottomPanel, Ui, Widget,
 };
@@ -28,6 +29,7 @@ use view::{
 
 pub mod background;
 pub mod camera;
+pub mod daylight;
 pub mod edges;
 pub mod globe;
 pub mod mesh;
@@ -264,6 +266,12 @@ pub struct State {
     /// Whether the arrows of the wind are drawn over a planet: kept while a flat map, which
     /// has none, is shown.
     pub show_winds: bool,
+    /// Whether the night falls on a planet, in the view of the biomes: the legends of the others tell
+    /// their colors.
+    pub show_night: bool,
+    /// Trial of the night: which way the star goes, and how dark it gets.
+    pub sun_path: SunPath,
+    pub night: Night,
     /// What the colors of the map stand for.
     pub view: View,
     /// Whether the map is shown in relief (3D) or from above (2D).
@@ -295,6 +303,9 @@ impl Default for State {
             show_sites: false,
             show_outlines: true,
             show_winds: false,
+            show_night: true,
+            sun_path: SunPath::default(),
+            night: Night::default(),
             view: View::default(),
             in_relief: false,
             date: 0.,
@@ -330,6 +341,20 @@ impl State {
     /// the default one.
     pub fn look(&self, shape: MapShape) -> Look {
         Look::new(self.view.on(shape), self.in_relief)
+    }
+
+    /// Tells whether the night may fall on the map on display in a `View`, as a `bool`: only on a
+    /// planet, in that of the biomes.
+    fn offers_night(&self, view: View) -> bool {
+        self.shown == MapShape::Planet && view == View::Biomes
+    }
+
+    /// Returns the `Daylight` of the map on display, generated with a `tilt: f32` and `drawn: View`,
+    /// from the star that follows the camera: `None` where the night does not fall.
+    pub fn daylight(&self, drawn: View, following: FollowingSun, tilt: f32) -> Option<Daylight> {
+        let sun = (self.sun_path, following);
+        (self.show_night && self.offers_night(drawn))
+            .then(|| Daylight::new(sun, self.night, self.date, tilt))
     }
 
     /// Lets the year go by for `seconds: f32` when it is played, and starts another one at its
@@ -564,6 +589,9 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         ui.checkbox(&mut state.show_outlines, "Outlines");
         if state.shown == MapShape::Planet {
             ui.checkbox(&mut state.show_winds, "Winds");
+        }
+        if state.offers_night(state.view) {
+            ui.checkbox(&mut state.show_night, "Night");
         }
     });
     ui.end_row();
@@ -841,6 +869,18 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
             }
             ui.add(label("Seed"));
             ui.add(egui::Slider::new(&mut state.settings.seed, 1..=2u64.pow(16)).logarithmic(true));
+            // Trial: where no row is missing.
+            if state.show_night && state.offers_night(state.view) {
+                ui.separator();
+                ui.add(label("Sun"));
+                for path in [SunPath::Fixed, SunPath::Follows, SunPath::Turns] {
+                    ui.selectable_value(&mut state.sun_path, path, format!("{path:?}"));
+                }
+                ui.add(label("Darkness"));
+                for night in [Night::Light, Night::Dark] {
+                    ui.selectable_value(&mut state.night, night, format!("{night:?}"));
+                }
+            }
             if let Some(text) = work_label(state.work) {
                 ui.spinner();
                 ui.label(text);

@@ -8,6 +8,8 @@ in float oLight;
 in vec3 oFrozen;
 // Its color once thawed.
 in vec3 oGround;
+// Where it is, from the center of the planet.
+in vec3 oPlace;
 
 out vec4 FragColor;
 
@@ -19,6 +21,15 @@ uniform bool temperatures;
 // Colors of the temperatures, evenly spread over the `scale`.
 uniform sampler1D gradient;
 uniform vec2 scale;
+// Whether the night falls on the side away from the `star`, whose direction comes from the center of
+// the planet, and what the night leaves of the colors, see `Daylight`.
+uniform bool night_falls;
+uniform vec3 star;
+uniform vec3 night;
+
+// Height of the star, as the sine of its angle over the horizon, from which the day is whole. The
+// night is, as far under it.
+const float TWILIGHT = 0.22;
 
 void main() {
     vec3 color;
@@ -31,5 +42,10 @@ void main() {
         float thaw = smoothstep(freezing - melting, freezing + melting, oTemperature);
         color = mix(oFrozen, oGround, thaw);
     }
-    FragColor = vec4(min(color * oLight, 1.0), 1.0);
+    color = min(color * oLight, 1.0);
+    if (night_falls) {
+        float day = smoothstep(-TWILIGHT, TWILIGHT, dot(normalize(oPlace), star));
+        color *= mix(night, vec3(1.0), day);
+    }
+    FragColor = vec4(color, 1.0);
 }

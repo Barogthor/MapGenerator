@@ -427,6 +427,13 @@ impl PlanetCamera {
         }
     }
 
+    /// Returns the direction, from the center of the planet, of what is `angle: f32` radians to the
+    /// left of the middle of the view, as a `Vec3` of length 1.
+    pub fn aside(&self, angle: f32) -> Vec3 {
+        let left = self.towards_eye.cross(&self.up);
+        self.towards_eye * angle.cos() + left * angle.sin()
+    }
+
     /// Returns the view and projection matrix, as a `RawMat4`.
     pub fn view_projection(&self) -> RawMat4 {
         // Slides the image to the free area, without changing the perspective.

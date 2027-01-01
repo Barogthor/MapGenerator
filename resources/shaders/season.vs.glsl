@@ -18,6 +18,7 @@ out float oTemperature;
 out float oLight;
 out vec3 oFrozen;
 out vec3 oGround;
+out vec3 oPlace;
 
 uniform mat4 vp;
 uniform mat4 model;
@@ -30,6 +31,7 @@ uniform float melting;
 
 void main() {
     gl_Position = vp * model * vec4(position, 1.0);
+    oPlace = position;
 
     oTemperature = waves.x + dot(waves.yz, sun);
     oLight = light;

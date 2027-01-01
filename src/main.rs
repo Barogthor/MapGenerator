@@ -17,6 +17,7 @@ use std::sync::Arc;
 use ui::{Binding, Gesture, Input};
 use MapGenerator::background::{Built, Drawing, Job, Work, Worker};
 use MapGenerator::camera::{MapCamera, OrbitCamera, PlanetCamera};
+use MapGenerator::daylight::{Daylight, FollowingSun, ASIDE};
 use MapGenerator::mesh::MapMesh;
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::tick::{
@@ -80,6 +81,7 @@ fn main() {
         camera,
         orbit: OrbitCamera::default(),
         planet: PlanetCamera::default(),
+        sun: FollowingSun::default(),
         turning: None,
         drawn: look,
         ui_state: state,
@@ -110,6 +112,8 @@ struct AppContext {
     orbit: OrbitCamera,
     /// Camera of a planet, always shown as a globe.
     planet: PlanetCamera,
+    /// Star of the planet, when it follows the camera.
+    sun: FollowingSun,
     /// While the button turning the 3D view is held: whether it was pressed over the map.
     turning: Option<bool>,
     ui_state: State,
@@ -162,6 +166,8 @@ impl App {
             show_compass(egui_ctx, free, heading, drawn, next);
         });
 
+        self.move_sun();
+
         let mut frame = self.display.draw();
         let bgc = {
             let c = &self.context.ui_state.background_color;
@@ -182,6 +188,13 @@ impl App {
         let mut uniforms = UniformStorage::default();
         uniforms.add("vp", vp.as_uniform_value());
         uniforms.add("model", model.as_uniform_value());
+        let context = &self.context;
+        let tilt = context.map.settings().tilt;
+        // The view on display, not one the worker has yet to draw.
+        let daylight = context
+            .ui_state
+            .daylight(context.drawn.view, context.sun, tilt);
+        Daylight::add_to(daylight, &mut uniforms);
 
         if in_relief {
             self.draw_relief(&mut frame, &uniforms);
@@ -199,6 +212,17 @@ impl App {
         self.context.frame_diagnostic.end_tick(TICK_RENDER_ID);
         // The sign that the worker is busy keeps turning.
         if self.context.ui_state.work != Work::Idle {
+            self.window.request_redraw();
+        }
+    }
+
+    /// Brings the star of the planet beside the camera, by the time elapsed since the previous frame.
+    fn move_sun(&mut self) {
+        let context = &mut self.context;
+        let elapsed = context.frame_diagnostic.duration_since_frame_start();
+        let elapsed = elapsed.unwrap_or_default().min(LONGEST_STEP) as f32;
+        let late = context.sun.follow(context.planet.aside(ASIDE), elapsed);
+        if late && context.on_globe() {
             self.window.request_redraw();
         }
     }
