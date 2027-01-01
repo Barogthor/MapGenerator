@@ -1,6 +1,6 @@
 //! River pass: routes every corner to the ocean, then lets rivers flow from the highlands.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
@@ -13,10 +13,10 @@ use crate::graph::MapGraph;
 /// close to the ocean, see `long_ways`.
 pub fn assign_rivers(graph: &mut MapGraph, seed: u64, count: usize) {
     let elevations: Vec<_> = graph.corners.iter().map(|c| c.elevation).collect();
-    let drainage = Drainage::new(graph, &elevations);
-    let lengths = drainage.lengths(graph);
+    let drainage = Basin::new(graph).drain(&elevations);
+    let lengths = drainage.lengths();
     for (corner, downhill) in graph.corners.iter_mut().zip(drainage.downhill) {
-        corner.downhill = downhill;
+        corner.downhill = downhill.map(|(next, _)| next);
         corner.river_flow = 0;
     }
     let mut sources = long_ways(highlands(graph), &lengths);
@@ -32,58 +32,94 @@ pub fn assign_rivers(graph: &mut MapGraph, seed: u64, count: usize) {
 
 /// How the water of every corner flows to the ocean.
 pub(crate) struct Drainage {
-    /// Next corner on the way to the ocean, see `Corner::downhill`.
-    pub(crate) downhill: Vec<Option<usize>>,
+    /// Next corner on the way to the ocean, see `Corner::downhill`, and how far it is.
+    pub(crate) downhill: Vec<Option<(usize, f32)>>,
     /// Ids of the corners with a `downhill`, each one after it, and of those of the ocean
     /// they flow to.
     pub(crate) order: Vec<usize>,
 }
 
-impl Drainage {
-    /// Priority flood of a `MapGraph` whose water is assigned, over the
-    /// `heights: &[f32]` of its corners: starting from the ocean, the lowest corner
-    /// reached so far always spreads first. Each corner then drains into the neighbor
-    /// that reached it first: the lowest one, unless that one lies in a pit flooded
+/// What the water finds in a `MapGraph` whatever the heights of its corners, side by side in
+/// memory: the erosion goes over the same corners many times.
+pub(crate) struct Basin {
+    /// Links of all the corners, one corner after the other: the id of the other end, and how
+    /// far it is, in map units.
+    links: Vec<(u32, f32)>,
+    /// Place in `links` of the first link of every corner, then the end of the last ones.
+    starts: Vec<u32>,
+    /// Corners that the flood never enters: those of the ghosts and of the ocean.
+    outside: Vec<bool>,
+    /// Corners of the ocean it starts from.
+    mouths: Vec<usize>,
+}
+
+impl Basin {
+    /// Reads a `MapGraph` whose water is assigned.
+    pub(crate) fn new(graph: &MapGraph) -> Self {
+        let corners = 0..graph.corners.len();
+        let (mut links, mut starts) = (vec![], vec![0]);
+        for corner in &graph.corners {
+            links.extend(corner.adjacent.iter().map(|&next| {
+                let length = (corner.pos - graph.corners[next].pos).norm();
+                (next as u32, length)
+            }));
+            starts.push(links.len() as u32);
+        }
+        let in_ghosts = |&c: &usize| graph.touches(c, |r| !r.in_map);
+        let is_outside = |c| in_ghosts(&c) || graph.touches(c, |r| r.ocean);
+        let outside: Vec<_> = corners.clone().map(is_outside).collect();
+        // Most of the ocean is far from the land: nothing flows there.
+        let by_land = |&c: &usize| graph.corners[c].adjacent.iter().any(|&next| !outside[next]);
+        let mouths = corners.filter(|c| outside[*c] && !in_ghosts(c) && by_land(c));
+        let mouths = mouths.collect();
+        Self {
+            links,
+            starts,
+            outside,
+            mouths,
+        }
+    }
+
+    /// Ids of the corners linked to a `corner: usize`, and how far they are, in map units.
+    pub(crate) fn around(&self, corner: usize) -> &[(u32, f32)] {
+        &self.links[self.starts[corner] as usize..self.starts[corner + 1] as usize]
+    }
+
+    /// Priority flood over the `heights: &[f32]` of the corners: starting from the ocean, the
+    /// lowest corner reached so far always spreads first. Each corner then drains into the
+    /// neighbor that reached it first: the lowest one, unless that one lies in a pit flooded
     /// later. A pit is left by its lowest pass, so a river may climb out of it. Ghost
     /// cells are never crossed.
-    pub(crate) fn new(graph: &MapGraph, heights: &[f32]) -> Self {
+    pub(crate) fn drain(&self, heights: &[f32]) -> Drainage {
         let mut downhill = vec![None; heights.len()];
         let mut order = Vec::with_capacity(heights.len());
-        // Marking the ghosts as reached keeps the flood out of them.
-        let mut reached: Vec<_> = (0..heights.len())
-            .map(|c| graph.touches(c, |r| !r.in_map))
-            .collect();
-        let at = |corner: usize| Reached {
-            elevation: heights[corner],
-            corner,
-        };
-        let mouths = (0..heights.len()).filter(|&c| !reached[c] && graph.touches(c, |r| r.ocean));
-        let mut mouths: Vec<_> = mouths.collect();
-        mouths.iter().for_each(|&c| reached[c] = true);
-        // Most of the ocean is far from the land: nothing flows there.
-        mouths.retain(|&c| graph.corners[c].adjacent.iter().any(|&next| !reached[next]));
-        let mut queue: BinaryHeap<_> = mouths.into_iter().map(at).collect();
-        while let Some(Reached { corner: c, .. }) = queue.pop() {
+        let mut reached = self.outside.clone();
+        let at = |corner: usize| Reached::new(heights[corner], corner);
+        let mut queue: BinaryHeap<_> = self.mouths.iter().copied().map(at).collect();
+        while let Some(lowest) = queue.pop() {
+            let c = lowest.corner();
             order.push(c);
-            for &next in &graph.corners[c].adjacent {
+            for &(next, length) in self.around(c) {
+                let next = next as usize;
                 if !reached[next] {
                     reached[next] = true;
-                    downhill[next] = Some(c);
+                    downhill[next] = Some((c, length));
                     queue.push(at(next));
                 }
             }
         }
-        Self { downhill, order }
+        Drainage { downhill, order }
     }
+}
 
-    /// Length of the way of the water from every corner of the `MapGraph` down to the
-    /// ocean, in map units: a `f32` each.
-    fn lengths(&self, graph: &MapGraph) -> Vec<f32> {
+impl Drainage {
+    /// Length of the way of the water from every corner down to the ocean, in map units: a
+    /// `f32` each.
+    fn lengths(&self) -> Vec<f32> {
         let mut lengths = vec![0.; self.downhill.len()];
         for &c in &self.order {
-            if let Some(next) = self.downhill[c] {
-                let step = graph.corners[c].pos - graph.corners[next].pos;
-                lengths[c] = lengths[next] + step.norm();
+            if let Some((next, step)) = self.downhill[c] {
+                lengths[c] = lengths[next] + step;
             }
         }
         lengths
@@ -118,33 +154,36 @@ fn highlands(graph: &MapGraph) -> Vec<usize> {
     land
 }
 
-/// A corner reached by the flood; the lowest is the greatest, as `BinaryHeap`
-/// pops the greatest first.
-pub(crate) struct Reached {
-    pub(crate) elevation: f32,
-    pub(crate) corner: usize,
-}
+/// A corner reached by the flood; the lowest is the greatest, then the one with the lowest id,
+/// as `BinaryHeap` pops the greatest first. A single number, a third quicker to sort than two:
+/// the rank of its elevation in the upper 32 bits, its id in the lower ones.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Reached(Reverse<i64>);
 
-impl Ord for Reached {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let by_elevation = other.elevation.total_cmp(&self.elevation);
-        by_elevation.then(other.corner.cmp(&self.corner))
+impl Reached {
+    /// The `corner: usize` reached at an `elevation: f32`, whatever its unit.
+    pub(crate) fn new(elevation: f32, corner: usize) -> Self {
+        let rank = rank(elevation.to_bits() as i32);
+        Self(Reverse(i64::from(rank) << 32 | corner as i64))
+    }
+
+    /// Elevation of the corner, the same `f32` to the bit.
+    pub(crate) fn elevation(&self) -> f32 {
+        f32::from_bits(rank((self.0 .0 >> 32) as i32) as u32)
+    }
+
+    /// Id of the corner, as a `usize`.
+    pub(crate) fn corner(&self) -> usize {
+        self.0 .0 as u32 as usize
     }
 }
 
-impl PartialOrd for Reached {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+/// Turns the `bits: i32` of a `f32` into an `i32` sorted as `f32::total_cmp` does, and back: a
+/// second call gives the bits again. The negative numbers have all their bits turned over, but
+/// that of the sign.
+fn rank(bits: i32) -> i32 {
+    bits ^ ((bits >> 31) & i32::MAX)
 }
-
-impl PartialEq for Reached {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for Reached {}
 
 #[cfg(test)]
 mod tests {
@@ -320,6 +359,32 @@ mod tests {
                 let (arrived, _) = follow_rivers(&graph, &format!("seed {seed}"));
                 assert_eq!(arrived as usize, river_count, "seed {seed}");
             }
+        }
+    }
+
+    #[test]
+    fn the_lowest_corner_spreads_first() {
+        // In this order, the id only telling apart the corners as high as each other.
+        let corners = [
+            (f32::NEG_INFINITY, 9),
+            (f32::MIN, 1),
+            (-2.5, 8),
+            (-2., 3),
+            (-f32::MIN_POSITIVE, 7),
+            (-0., 6),
+            (0., 2),
+            (0., 5),
+            (0.1, 4),
+            (1., 0),
+            (1., 1_000_000),
+            (f32::MAX, 10),
+        ];
+        let reached = corners.iter().rev().map(|&(e, c)| Reached::new(e, c));
+        let mut queue: BinaryHeap<_> = reached.collect();
+        for (elevation, corner) in corners {
+            let lowest = queue.pop().unwrap();
+            assert_eq!(lowest.corner(), corner);
+            assert_eq!(lowest.elevation().to_bits(), elevation.to_bits());
         }
     }
 

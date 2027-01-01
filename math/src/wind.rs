@@ -377,34 +377,47 @@ fn air_after((crossings, links): &Crossings, mut air: Vec<f32>, passes: usize) -
 /// still change the air it found, the air is that of the usual passes.
 fn settled_air(around: &Crossings, first: &[f32]) -> Vec<f32> {
     let (crossings, links) = around;
-    // The shares of the upwind neighbors add up to 1 again in double precision: over the ice,
-    // the error of the single one would count as a leak.
-    let mut links: Vec<_> = links.iter().map(|&(n, w)| (n, f64::from(w))).collect();
+    // Only what a pass reads, side by side in memory: for each crossing its region, the end of
+    // its upwind neighbors, what it keeps and gains, then apart the ids of these neighbors.
+    let mut steps = Vec::with_capacity(crossings.len());
+    let mut upwind = Vec::with_capacity(links.len());
+    // Their shares add up to 1 again in double precision: over the ice, the error of the single
+    // one would count as a leak.
+    let mut shares = Vec::with_capacity(links.len());
     for crossing in crossings {
-        let upwind = &mut links[crossing.upwind.clone()];
-        let sum: f64 = upwind.iter().map(|(_, weight)| weight).sum();
-        for (_, weight) in upwind {
-            *weight /= sum;
-        }
+        let links = &links[crossing.upwind.clone()];
+        let sum: f64 = links.iter().map(|&(_, weight)| f64::from(weight)).sum();
+        upwind.extend(links.iter().map(|&(n, _)| n as u32));
+        shares.extend(links.iter().map(|&(_, weight)| f64::from(weight) / sum));
+        let end = upwind.len() as u32;
+        steps.push((crossing.region as u32, end, crossing.kept, crossing.gained));
     }
     // What a pass adds to some air, the water giving its moisture or not: left in `change`.
     let pass = |air: &[f64], evaporation: f64, change: &mut [f64]| {
-        change.clone_from_slice(air);
-        for crossing in crossings {
-            let upwind = links[crossing.upwind.clone()].iter();
-            let air_in: f64 = upwind.map(|&(n, weight)| weight * change[n]).sum();
-            change[crossing.region] =
-                evaporation * f64::from(crossing.gained) + f64::from(crossing.kept) * air_in;
+        change.copy_from_slice(air);
+        let mut start = 0;
+        for &(region, end, kept, gained) in &steps {
+            let links = start..end as usize;
+            start = links.end;
+            let links = upwind[links.clone()].iter().zip(&shares[links]);
+            let air_in: f64 = links.map(|(&n, share)| share * change[n as usize]).sum();
+            change[region as usize] = evaporation * f64::from(gained) + f64::from(kept) * air_in;
         }
         for (change, air) in change.iter_mut().zip(air) {
             *change -= air;
         }
     };
-    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
-
-    // Whether the method cannot divide by the product of two vectors.
-    let null = |product: f64, a: &[f64], b: &[f64]| {
-        !product.is_normal() || product.abs() < BREAKDOWN * (dot(a, a) * dot(b, b)).sqrt()
+    // Products of a vector with another one and with itself, in the order of the regions: both
+    // at once take no longer than one. In another order, their rounding would change, and a few
+    // biomes with it, where the air hardly leaves the ice.
+    let products = |a: &[f64], b: &[f64]| {
+        let both = a.iter().zip(b).map(|(a, b)| (a * b, a * a));
+        both.fold((-0., -0.), |sum, both| (sum.0 + both.0, sum.1 + both.1))
+    };
+    // Whether the method cannot divide by the product of two vectors, given those of each one
+    // with itself.
+    let null = |product: f64, a: f64, b: f64| {
+        !product.is_normal() || product.abs() < BREAKDOWN * (a * b).sqrt()
     };
 
     let mut air: Vec<_> = first.iter().map(|&air| f64::from(air)).collect();
@@ -414,18 +427,20 @@ fn settled_air(around: &Crossings, first: &[f32]) -> Vec<f32> {
     let (mut along, mut across) = (vec![0.; air.len()], vec![0.; air.len()]);
     let mut shadow = left.clone();
     let mut direction = left.clone();
-    let mut rho = dot(&shadow, &left);
+    let (mut rho, mut left_squared) = products(&left, &shadow);
+    let mut shadow_squared = left_squared;
     for _ in 0..MAX_STEPS {
         if left.iter().all(|left| left.abs() < SETTLED) {
             break;
         }
         pass(&direction, 0., &mut along);
-        let pivot = dot(&shadow, &along);
-        if null(rho, &shadow, &left) || null(pivot, &shadow, &along) {
+        let (pivot, along_squared) = products(&along, &shadow);
+        if null(rho, shadow_squared, left_squared) || null(pivot, shadow_squared, along_squared) {
             // The method broke down: it starts again from the air it reached.
             shadow.clone_from(&left);
             direction.clone_from(&left);
-            rho = dot(&left, &left);
+            rho = left_squared;
+            shadow_squared = left_squared;
             if !rho.is_normal() {
                 break;
             }
@@ -436,12 +451,14 @@ fn settled_air(around: &Crossings, first: &[f32]) -> Vec<f32> {
             *left += alpha * along;
         }
         pass(&left, 0., &mut across);
-        let omega = -dot(&across, &left) / dot(&across, &across).max(f64::MIN_POSITIVE);
+        let (slope, across_squared) = products(&across, &left);
+        let omega = -slope / across_squared.max(f64::MIN_POSITIVE);
         for (i, air) in air.iter_mut().enumerate() {
             *air += alpha * direction[i] + omega * left[i];
             left[i] += omega * across[i];
         }
-        let next = dot(&shadow, &left);
+        let next;
+        (next, left_squared) = products(&left, &shadow);
         let beta = next / rho * alpha / omega;
         rho = next;
         for (i, direction) in direction.iter_mut().enumerate() {
