@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 
 use crate::graph::MapGraph;
 use crate::map::{average_elevation, fractal_noise, MapSettings, MapShape, MAP_HALF_EXTENT};
-use crate::rivers::{Drainage, Reached};
+use crate::rivers::{Basin, Drainage, Reached};
 use crate::tectonics::{to_elevation, to_height};
 use bracket_noise::prelude::FastNoise;
 use nalgebra_glm::Vec3;
@@ -56,9 +56,10 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
             *height += if on_volcano { -rise.abs() } else { rise };
         }
     }
+    let basin = Basin::new(graph);
     for _ in 0..PASSES {
         let strength = settings.erosion / PASSES as f32;
-        carve(graph, &mut heights, strength, settings.cell_side());
+        carve(&basin, &mut heights, strength, settings.cell_side());
     }
     // Like the roughness, hardly there when the erosion is light.
     collapse(graph, &mut heights, STEEPEST / rough);
@@ -91,31 +92,32 @@ fn roughness(shape: MapShape, pos: Vec3, height: f32, noise: &FastNoise) -> f32 
     ROUGHNESS * noise * (height / FULL_HEIGHT).min(1.)
 }
 
-/// One pass: every corner linked to the ocean gets closer to the next one downhill, the
-/// more so as the area it drains is large. `heights: &mut [f32]` are those of the corners
-/// above the sea, in km. Never digs below the sea, nor below the next corner.
-fn carve(graph: &MapGraph, heights: &mut [f32], strength: f32, cell_side: f32) {
+/// One pass over the `Basin` of a map: every corner linked to the ocean gets closer to the next
+/// one downhill, the more so as the area it drains is large. `heights: &mut [f32]` are those of
+/// the corners above the sea, in km. Never digs below the sea, nor below the next corner.
+fn carve(basin: &Basin, heights: &mut [f32], strength: f32, cell_side: f32) {
     /// Least area drained by a corner, in square map units: without it, the smaller the
     /// cells, the less they would erode.
     const MIN_AREA: f32 = 0.5;
 
-    let Drainage { downhill, order } = Drainage::new(graph, heights);
+    let Drainage { downhill, order } = basin.drain(heights);
     // There are two corners per cell.
     let mut areas = vec![cell_side.powi(2) / 2.; heights.len()];
     for &c in order.iter().rev() {
-        if let Some(next) = downhill[c] {
+        if let Some((next, _)) = downhill[c] {
             areas[next] += areas[c];
         }
     }
     // From the ocean up: the next corner already has its new height, so that no strength
     // is too much.
     for c in order {
-        let Some(next) = downhill[c] else { continue };
+        let Some((next, length)) = downhill[c] else {
+            continue;
+        };
         // The mouths touch the ocean: the valleys start from the sea.
         let is_mouth = downhill[next].is_none();
         let base = if is_mouth { 0. } else { heights[next].max(0.) };
         if heights[c] > base {
-            let length = (graph.corners[c].pos - graph.corners[next].pos).norm();
             // Some corners nearly coincide.
             let length = length.max(0.2 * cell_side);
             let factor = strength * areas[c].max(MIN_AREA).sqrt() / length;
@@ -142,13 +144,12 @@ fn drawn_height(graph: &MapGraph, corner: usize, height: f32) -> f32 {
 /// screes: the foot of a slope stays, its top is lowered. `heights: &mut [f32]` are those of
 /// the corners above the sea, in km. As drawn in relief, no corner becomes a pit.
 fn collapse(graph: &MapGraph, heights: &mut [f32], steepest: f32) {
-    let reached = |(corner, &height): (usize, &f32)| Reached {
-        elevation: drawn_height(graph, corner, height),
-        corner,
-    };
+    let reached = |corner, height| Reached::new(drawn_height(graph, corner, height), corner);
     // From the lowest corner up: once out of the queue, a corner is never lowered again.
-    let mut queue: BinaryHeap<_> = heights.iter().enumerate().map(reached).collect();
-    while let Some(Reached { elevation, corner }) = queue.pop() {
+    let corners = heights.iter().enumerate();
+    let mut queue: BinaryHeap<_> = corners.map(|(c, &height)| reached(c, height)).collect();
+    while let Some(lowest) = queue.pop() {
+        let (elevation, corner) = (lowest.elevation(), lowest.corner());
         if elevation > drawn_height(graph, corner, heights[corner]) {
             continue;
         }
@@ -157,7 +158,7 @@ fn collapse(graph: &MapGraph, heights: &mut [f32], steepest: f32) {
             let highest = elevation + steepest * length;
             if heights[next] > highest {
                 heights[next] = highest;
-                queue.push(reached((next, &highest)));
+                queue.push(reached(next, highest));
             }
         }
     }
@@ -567,15 +568,16 @@ mod tests {
             let sea = to_height(settings.sea_level);
             let corners = graph.corners.iter();
             let before: Vec<_> = corners.map(|c| to_height(c.elevation) - sea).collect();
-            let downhill = Drainage::new(&graph, &before).downhill;
+            let basin = Basin::new(&graph);
+            let downhill = basin.drain(&before).downhill;
             for strength in [0.1, 1., 1e6] {
                 let mut after = before.clone();
-                carve(&graph, &mut after, strength, settings.cell_side());
+                carve(&basin, &mut after, strength, settings.cell_side());
                 let mut carved = 0;
                 for (c, next) in downhill.iter().enumerate() {
                     let case = format!("{strength}, {:?}", graph.corners[c].pos);
                     assert!(after[c] <= before[c], "{case}: raised");
-                    let Some(next) = *next else { continue };
+                    let Some((next, _)) = *next else { continue };
                     if downhill[next].is_none() && after[c] >= 0. {
                         assert!(after[next] <= after[c], "{case}: a cliff at the mouth");
                     }
