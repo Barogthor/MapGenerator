@@ -62,7 +62,7 @@ pub(crate) fn erode(graph: &mut MapGraph, heights: Vec<f32>, settings: &MapSetti
         carve(&basin, &mut heights, strength, settings.cell_side());
     }
     // Like the roughness, hardly there when the erosion is light.
-    collapse(graph, &mut heights, STEEPEST / rough);
+    collapse(graph, &basin, &mut heights, STEEPEST / rough);
     cut_peaks(graph, &mut heights, SHARPEST / rough);
     for (corner, height) in graph.corners.iter_mut().zip(heights) {
         if is_land(corner.elevation) {
@@ -142,8 +142,9 @@ fn drawn_height(graph: &MapGraph, corner: usize, height: f32) -> f32 {
 
 /// Brings down the rocks of the slopes over the `steepest: f32`, in km per map unit, like
 /// screes: the foot of a slope stays, its top is lowered. `heights: &mut [f32]` are those of
-/// the corners above the sea, in km. As drawn in relief, no corner becomes a pit.
-fn collapse(graph: &MapGraph, heights: &mut [f32], steepest: f32) {
+/// the corners above the sea, in km, and the `Basin` that of the same map. As drawn in relief,
+/// no corner becomes a pit.
+fn collapse(graph: &MapGraph, basin: &Basin, heights: &mut [f32], steepest: f32) {
     let reached = |corner, height| Reached::new(drawn_height(graph, corner, height), corner);
     // From the lowest corner up: once out of the queue, a corner is never lowered again.
     let corners = heights.iter().enumerate();
@@ -153,8 +154,8 @@ fn collapse(graph: &MapGraph, heights: &mut [f32], steepest: f32) {
         if elevation > drawn_height(graph, corner, heights[corner]) {
             continue;
         }
-        for &next in &graph.corners[corner].adjacent {
-            let length = (graph.corners[corner].pos - graph.corners[next].pos).norm();
+        for &(next, length) in basin.around(corner) {
+            let next = next as usize;
             let highest = elevation + steepest * length;
             if heights[next] > highest {
                 heights[next] = highest;

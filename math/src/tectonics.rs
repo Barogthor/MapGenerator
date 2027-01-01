@@ -153,11 +153,11 @@ fn grow(graph: &MapGraph, thicknesses: &mut [f32], normal: &[f32], growths: &[f3
 /// room left, through the full ones. Returns `true` when these may now exceed it too.
 /// Lost where the whole continent is full, and on the arcs, whose lava ends in the sea.
 fn spread_excess(graph: &MapGraph, thicknesses: &mut [f32]) -> bool {
-    let is_full = |&id: &usize| thicknesses[id] >= MAX_THICKNESS;
-    let full: Vec<_> = (0..thicknesses.len()).filter(is_full).collect();
-    if full.iter().all(|&id| thicknesses[id] == MAX_THICKNESS) {
+    if !thicknesses.iter().any(|&t| t > MAX_THICKNESS) {
         return false;
     }
+    let is_full = |&id: &usize| thicknesses[id] >= MAX_THICKNESS;
+    let full: Vec<_> = (0..thicknesses.len()).filter(is_full).collect();
     let land = |id: usize| graph.regions[id].neighbors.iter().copied();
     let land = |id| land(id).filter(|&j| graph.regions[j].continental);
     // Steps to the nearest room, the cells being queued from the nearest to the farthest.
@@ -230,8 +230,8 @@ fn near_fronts(
         ids.iter().map(result).collect::<Vec<_>>()
     };
     let threads = thread::available_parallelism().map_or(1, usize::from);
-    // Each thread takes the next tile once done with its own: neither the tiles nor the cores
-    // of a machine are alike.
+    // Each thread takes the next tile once done with its own: some tiles take longer, and some
+    // cores are slower.
     let tiles = Mutex::new(tiles.iter());
     let work = || {
         let next = || tiles.lock().unwrap().next();

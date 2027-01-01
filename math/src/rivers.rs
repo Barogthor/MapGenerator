@@ -39,12 +39,13 @@ pub(crate) struct Drainage {
     pub(crate) order: Vec<usize>,
 }
 
-/// What the flood of a `MapGraph` finds whatever the heights of its corners, side by side in
-/// memory: the erosion floods the same corners many times.
+/// What the water finds in a `MapGraph` whatever the heights of its corners, side by side in
+/// memory: the erosion goes over the same corners many times.
 pub(crate) struct Basin {
-    /// Corners linked to every corner, those of the corner 0 first, and how far they are.
+    /// Links of all the corners, one corner after the other: the id of the other end, and how
+    /// far it is, in map units.
     links: Vec<(u32, f32)>,
-    /// Where the links of every corner start, then where the last ones end.
+    /// Place in `links` of the first link of every corner, then the end of the last ones.
     starts: Vec<u32>,
     /// Corners that the flood never enters: those of the ghosts and of the ocean.
     outside: Vec<bool>,
@@ -65,8 +66,8 @@ impl Basin {
             starts.push(links.len() as u32);
         }
         let in_ghosts = |&c: &usize| graph.touches(c, |r| !r.in_map);
-        let outside = |c| in_ghosts(&c) || graph.touches(c, |r| r.ocean);
-        let outside: Vec<_> = corners.clone().map(outside).collect();
+        let is_outside = |c| in_ghosts(&c) || graph.touches(c, |r| r.ocean);
+        let outside: Vec<_> = corners.clone().map(is_outside).collect();
         // Most of the ocean is far from the land: nothing flows there.
         let by_land = |&c: &usize| graph.corners[c].adjacent.iter().any(|&next| !outside[next]);
         let mouths = corners.filter(|c| outside[*c] && !in_ghosts(c) && by_land(c));
@@ -79,8 +80,8 @@ impl Basin {
         }
     }
 
-    /// Corners linked to a `corner: usize`, and how far they are, in map units.
-    fn around(&self, corner: usize) -> &[(u32, f32)] {
+    /// Ids of the corners linked to a `corner: usize`, and how far they are, in map units.
+    pub(crate) fn around(&self, corner: usize) -> &[(u32, f32)] {
         &self.links[self.starts[corner] as usize..self.starts[corner + 1] as usize]
     }
 
@@ -155,27 +156,31 @@ fn highlands(graph: &MapGraph) -> Vec<usize> {
 
 /// A corner reached by the flood; the lowest is the greatest, then the one with the lowest id,
 /// as `BinaryHeap` pops the greatest first. A single number, a third quicker to sort than two:
-/// the rank of its elevation in the upper half, then its id.
+/// the rank of its elevation in the upper 32 bits, its id in the lower ones.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Reached(Reverse<i64>);
 
 impl Reached {
+    /// The `corner: usize` reached at an `elevation: f32`, whatever its unit.
     pub(crate) fn new(elevation: f32, corner: usize) -> Self {
         let rank = rank(elevation.to_bits() as i32);
         Self(Reverse(i64::from(rank) << 32 | corner as i64))
     }
 
+    /// Elevation of the corner, the same `f32` to the bit.
     pub(crate) fn elevation(&self) -> f32 {
         f32::from_bits(rank((self.0 .0 >> 32) as i32) as u32)
     }
 
+    /// Id of the corner, as a `usize`.
     pub(crate) fn corner(&self) -> usize {
         self.0 .0 as u32 as usize
     }
 }
 
-/// Rank of a `f32` in the order of `f32::total_cmp`, from its `bits: i32`, or these bits from
-/// the rank: the negative numbers have all their bits turned over, but that of the sign.
+/// Turns the `bits: i32` of a `f32` into an `i32` sorted as `f32::total_cmp` does, and back: a
+/// second call gives the bits again. The negative numbers have all their bits turned over, but
+/// that of the sign.
 fn rank(bits: i32) -> i32 {
     bits ^ ((bits >> 31) & i32::MAX)
 }

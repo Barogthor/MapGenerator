@@ -412,7 +412,7 @@ fn settled_air(around: &Crossings, first: &[f32]) -> Vec<f32> {
     // biomes with it, where the air hardly leaves the ice.
     let products = |a: &[f64], b: &[f64]| {
         let both = a.iter().zip(b).map(|(a, b)| (a * b, a * a));
-        both.fold((0., 0.), |sum, both| (sum.0 + both.0, sum.1 + both.1))
+        both.fold((-0., -0.), |sum, both| (sum.0 + both.0, sum.1 + both.1))
     };
     // Whether the method cannot divide by the product of two vectors, given those of each one
     // with itself.
