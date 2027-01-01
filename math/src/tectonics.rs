@@ -1,6 +1,6 @@
 //! Relief of the plates: growth of their crust over the epochs, then elevation.
 
-use std::{collections::BTreeMap, ops::RangeInclusive, thread};
+use std::{collections::BTreeMap, iter, ops::RangeInclusive, sync::Mutex, thread};
 
 use bracket_noise::prelude::FastNoise;
 use nalgebra_glm::{vec3, Vec3};
@@ -230,14 +230,19 @@ fn near_fronts(
         ids.iter().map(result).collect::<Vec<_>>()
     };
     let threads = thread::available_parallelism().map_or(1, usize::from);
-    let work = |first| {
-        let tiles = tiles.iter().skip(first).step_by(threads);
-        tiles.flat_map(compute_tile).collect::<Vec<_>>()
+    // Each thread takes the next tile once done with its own: neither the tiles nor the cores
+    // of a machine are alike.
+    let tiles = Mutex::new(tiles.iter());
+    let work = || {
+        let next = || tiles.lock().unwrap().next();
+        iter::from_fn(next)
+            .flat_map(compute_tile)
+            .collect::<Vec<_>>()
     };
     let mut results = vec![0.; graph.regions.len()];
     thread::scope(|scope| {
         let work = &work;
-        let workers = (0..threads).map(|first| scope.spawn(move || work(first)));
+        let workers = (0..threads).map(|_| scope.spawn(work));
         let workers: Vec<_> = workers.collect();
         for (id, result) in workers.into_iter().flat_map(|w| w.join().unwrap()) {
             results[id] = result;
