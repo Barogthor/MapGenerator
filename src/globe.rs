@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::iter::once;
+use std::ops::RangeInclusive;
 
 use math::biomes::{Biome, FRESH_WATER_COLOR};
 use math::color::PresetColors;
@@ -24,7 +25,7 @@ use crate::mesh::{
 };
 use crate::relief::{clip, height_above_sea, light_on, lit_by, LIGHT, MAX_HEIGHT};
 use crate::view::{boundary_color, volcano_color, Look, View};
-use crate::{VertexBank, VertexColor, VertexSeason, VertexWind};
+use crate::{VertexColor, VertexRiver, VertexSeason, VertexWind};
 
 /// Number of places around a planet with an arrow of the wind.
 const WIND_ARROWS: u16 = 400;
@@ -64,8 +65,7 @@ pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
     let seasons = globe.seasons(&lights, map);
     MapMesh {
         ground: globe.ground(&lights, |region| look.view.color(region, map.settings())),
-        rivers: globe.river_seasons(&seasons, map.cell_side(), RiverLook::default()),
-        banks: globe.river_banks(map.cell_side(), RiverLook::default()),
+        rivers: globe.river_seasons(&seasons, map.cell_side()),
         seasons,
         layers: globe.layers(look.view, map.cell_side()),
         sites: globe.sites(),
@@ -87,38 +87,6 @@ pub fn globe_colors(map: &Map, look: Look) -> MapColors {
         ground: ground.vertices,
         layers: globe.layers(look.view, map.cell_side()),
     }
-}
-
-/// How the rivers of a planet follow its seasons.
-#[derive(Clone, Copy, Debug)]
-pub struct RiverLook {
-    /// Color of their ice, from 0 to 1, away from the lakes and from the sea, whose ice it joins.
-    pub ice: [f32; 3],
-    /// Their colors at the driest and at the wettest, if the rain changes them.
-    pub colors: Option<[[f32; 3]; 2]>,
-    /// What multiplies their width at the driest and at the wettest.
-    pub widths: [f32; 2],
-}
-
-impl Default for RiverLook {
-    fn default() -> Self {
-        Self {
-            ice: Biome::Ice.color().into(),
-            colors: None,
-            widths: [1.; 2],
-        }
-    }
-}
-
-/// Builds what the rivers of a planet follow over the year with a `RiverLook`, in the order of
-/// its first layers.
-pub fn river_seasons(map: &Map, look: RiverLook) -> (Vec<VertexSeason>, Vec<VertexBank>) {
-    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
-    let seasons = globe.seasons(&globe.lights(), map);
-    (
-        globe.river_seasons(&seasons, map.cell_side(), look),
-        globe.river_banks(map.cell_side(), look),
-    )
 }
 
 /// Places of the arrows of the wind, from the north pole to the south one: a unit `Vec3` each.
@@ -335,9 +303,13 @@ fn is_volcanic(region: &Region) -> bool {
     matches!(region.biome, Biome::Scorched | Biome::Lava)
 }
 
-/// A point of the bank of a river, on a line between two vertices of the ground of a region: a
-/// point of its outline, then the one it goes towards, both by their place among those of the
-/// region, the site being the first one.
+/// What multiplies the width of a river at the driest and at the wettest of its year: still there,
+/// seen from afar, then wide enough to tell.
+const RIVER_WIDTHS: RangeInclusive<f32> = 0.55..=1.5;
+
+/// A point of the bank of a river, on a line from a point of the outline of a region towards
+/// another vertex of its ground. Both are given by their place among those of the region, the site
+/// being the first one.
 #[derive(Clone, Copy)]
 struct BankPoint {
     region: usize,
@@ -345,9 +317,40 @@ struct BankPoint {
     towards: usize,
     /// How far along this line, from 0 to 1.
     ratio: f32,
-    /// Ids of the corners the river flows between, and where `from` is along them, from 0 to 1.
-    ends: [usize; 2],
-    along: f32,
+    /// What multiplies this ratio on the summer solstice of the north, then on its winter one.
+    widths: [f32; 2],
+}
+
+/// What multiplies the width of the rivers at every corner of a planet on the summer solstice of
+/// the north, then on its winter one: a `[f32; 2]` each. It follows the rain upstream, but a river
+/// is never thinner than those that flow into it, here and then all along its way, on any day: the
+/// width goes evenly from that of the year to that of a solstice.
+fn seasonal_widths(graph: &MapGraph, cell_side: f32) -> Vec<[f32; 2]> {
+    /// `Corner::flow_gap` from which a river is at its thinnest, and at its widest.
+    const FULL: f32 = 0.35;
+
+    let width = |corner: usize| river_width(graph.corners[corner].river_flow, cell_side);
+    let (driest, wettest) = RIVER_WIDTHS.into_inner();
+    let corners = graph.corners.iter().map(|corner| {
+        let gap = (corner.flow_gap / FULL).clamp(-1., 1.);
+        [gap, -gap].map(|gap| match gap < 0. {
+            true => 1. + gap * (1. - driest),
+            false => 1. + gap * (wettest - 1.),
+        })
+    });
+    let mut widths: Vec<_> = corners.collect();
+    for first in (0..widths.len()).filter(|&c| graph.corners[c].river_flow > 0) {
+        let mut corner = first;
+        while let Some(next) = graph.corners[corner].downhill {
+            let least = widths[corner].map(|w| w * width(corner) / width(next));
+            if (0..2).all(|i| widths[next][i] >= least[i]) {
+                break;
+            }
+            widths[next] = [0, 1].map(|i| widths[next][i].max(least[i]));
+            corner = next;
+        }
+    }
+    widths
 }
 
 /// A planet in relief: the land raised away from its center, a single height per site and
@@ -923,85 +926,24 @@ impl<'a> Globe<'a> {
 
     /// What every vertex of the `rivers` follows over the year, in their order, from the
     /// `seasons` of the ground: they freeze with the ground under them, in the same light, and
-    /// with the lake they cross.
-    fn river_seasons(
-        &self,
-        seasons: &[VertexSeason],
-        cell_side: f32,
-        look: RiverLook,
-    ) -> Vec<VertexSeason> {
-        let (sea_ice, water): ([f32; 3], [f32; 3]) =
-            (Biome::Ice.color().into(), FRESH_WATER_COLOR.into());
+    /// with the lakes they cross.
+    fn river_seasons(&self, seasons: &[VertexSeason], cell_side: f32) -> Vec<VertexRiver> {
+        let ice: [f32; 3] = Biome::Ice.color().into();
         let points = self.river_points(cell_side).into_iter();
         let rivers = points.map(|point| {
             let first = self.starts[point.region] + point.region;
             let [from, towards] = [point.from, point.towards].map(|at| &seasons[first + at]);
-            let mix = |from: f32, to: f32, ratio: f32| from + (to - from) * ratio;
-            let waves = [0, 1, 2].map(|i| mix(from.waves[i], towards.waves[i], point.ratio));
-            let light = mix(from.light, towards.light, point.ratio);
-            let ice = match self.graph.regions[point.region].water {
-                true => sea_ice,
-                false => {
-                    let [[from], [to]] = point.ends.map(|corner| match self.by_water(corner) {
-                        true => [sea_ice],
-                        false => [look.ice],
-                    });
-                    let [ice] = mixed([from], [to], point.along);
-                    lit_by(ice, light)
-                }
-            };
-            let gap = self.flow_gap(&point);
-            let rains = [gap, -gap].map(|gap| {
-                let Some([dry, wet]) = look.colors else {
-                    return water;
-                };
-                let most = if gap < 0. { dry } else { wet };
-                [0, 1, 2].map(|i| mix(water[i], most[i], gap.abs()))
-            });
-            // The water is not lit.
-            VertexSeason::new(waves, 1., ice, water, rains)
+            let mix = |from: f32, to: f32| from + (to - from) * point.ratio;
+            let waves = [0, 1, 2].map(|i| mix(from.waves[i], towards.waves[i]));
+            let ice = lit_by(ice, mix(from.light, towards.light));
+            VertexRiver::new(
+                waves,
+                ice,
+                self.place(point.region, point.from),
+                point.widths,
+            )
         });
         rivers.collect()
-    }
-
-    /// How the width of the `rivers` changes at every vertex, in their order.
-    fn river_banks(&self, cell_side: f32, look: RiverLook) -> Vec<VertexBank> {
-        let points = self.river_points(cell_side).into_iter();
-        let banks = points.map(|point| {
-            let gap = self.flow_gap(&point);
-            // Never past the site: the river would leave its triangle of the ground.
-            let most = 1. / point.ratio.max(f32::MIN_POSITIVE);
-            let widths = [gap, -gap].map(|gap| {
-                let [dry, wet] = look.widths;
-                let width = if gap < 0. { dry } else { wet };
-                (1. + (width - 1.) * gap.abs()).min(most)
-            });
-            VertexBank::new(self.place(point.region, point.from), widths)
-        });
-        banks.collect()
-    }
-
-    /// How far a point of a river goes towards its wettest look in the northern summer, from -1
-    /// to 1: null in a lake and where it meets one or the sea, which have no season of the rain.
-    fn flow_gap(&self, point: &BankPoint) -> f32 {
-        /// Change of the water, as a share of that of both solstices, from which it goes all
-        /// the way: three times as much water in the wet season as in the dry one.
-        const FULL: f32 = 0.5;
-
-        if self.graph.regions[point.region].water {
-            return 0.;
-        }
-        let [from, to] = point.ends.map(|corner| match self.by_water(corner) {
-            true => 0.,
-            false => (self.graph.corners[corner].flow_gap / FULL).clamp(-1., 1.),
-        });
-        from + (to - from) * point.along
-    }
-
-    /// Whether a corner touches a lake or the sea.
-    fn by_water(&self, corner: usize) -> bool {
-        let mut touches = self.graph.corners[corner].touches.iter();
-        touches.any(|&region| self.graph.regions[region].water)
     }
 
     /// Place of a vertex of the ground of a region: its site, then the points around it.
@@ -1014,6 +956,7 @@ impl<'a> Globe<'a> {
 
     /// Points of the triangles of the `rivers`, three each.
     fn river_points(&self, cell_side: f32) -> Vec<BankPoint> {
+        let widths = seasonal_widths(self.graph, cell_side);
         let mut points = vec![];
         let corners = self.graph.corners.iter().enumerate();
         for (id, corner) in corners.filter(|(_, corner)| corner.river_flow > 0) {
@@ -1021,42 +964,67 @@ impl<'a> Globe<'a> {
                 continue;
             };
             let half_width = river_width(corner.river_flow, cell_side) / 2.;
+            // It goes little by little to what it becomes further down, but never gets thinner.
+            let widest = [0, 1].map(|i| widths[id][i].max(widths[next][i]));
             let other = &self.graph.corners[next];
             // The bank of the river in each of the two cells along the edge.
             let banks = corner.touches.iter().filter(|r| other.touches.contains(r));
             for &region in banks {
-                self.bank(region, [id, next], half_width, &mut points);
+                let ends = [(id, widths[id]), (next, widest)];
+                self.bank(region, ends, half_width, &mut points);
             }
         }
         points
     }
 
     /// Adds the half of a river lying in a region, along its edge between two corners given
-    /// by their ids: `half_width: f32` wide towards its site, and rounded at both ends.
-    fn bank(&self, region: usize, ends: [usize; 2], half_width: f32, points: &mut Vec<BankPoint>) {
+    /// by their ids, with what multiplies its width there at both solstices: `half_width: f32`
+    /// wide towards its site over the year, and rounded at both ends.
+    fn bank(
+        &self,
+        region: usize,
+        ends: [(usize, [f32; 2]); 2],
+        half_width: f32,
+        points: &mut Vec<BankPoint>,
+    ) {
+        /// Place of the site among the vertices of the ground of a region.
+        const SITE: usize = 0;
+
+        let [(id, start), (next, end)] = ends;
         let mut sides = edge_corners(&self.graph.regions[region]).enumerate();
-        let side = sides.find(|&(_, [from, to])| [from, to] == ends || [to, from] == ends);
-        let Some((side, ends)) = side else {
+        let side = sides.find(|&(_, ends)| ends == [id, next] || ends == [next, id]);
+        let Some((side, [first, _])) = side else {
             return;
+        };
+        let (from, to) = if first == id {
+            (start, end)
+        } else {
+            (end, start)
         };
         // Points of the edge around the site, then the one before and the one after it.
         let count = self.outline(region).len();
         let at = |i: usize| 1 + (side * self.segments + i) % count;
-        const SITE: usize = 0;
-        let point = |i: usize, towards: usize, ratio: f32| BankPoint {
+        let edge = |i: usize| BankPoint {
             region,
             from: at(i),
-            towards,
-            ratio,
-            ends,
-            along: i as f32 / self.segments as f32,
+            towards: SITE,
+            ratio: 0.,
+            widths: [1.; 2],
         };
-        let edge = |i: usize| point(i, SITE, 0.);
-        // As far as the river goes from a point of its edge towards another point.
+        // As far as the river goes from a point of its edge towards another point, and never
+        // past it: the river would leave its triangle of the ground.
         let reach = |i: usize, towards: usize| {
             let way = self.place(region, towards) - self.place(region, at(i));
-            let ratio = (half_width / way.norm().max(f32::MIN_POSITIVE)).min(1.);
-            point(i, towards, ratio)
+            let whole = half_width / way.norm().max(f32::MIN_POSITIVE);
+            let ratio = whole.min(1.);
+            let along = i as f32 / self.segments as f32;
+            let widths = [0, 1].map(|i| from[i] + (to[i] - from[i]) * along);
+            BankPoint {
+                towards,
+                ratio,
+                widths: widths.map(|width| (whole * width).min(1.) / ratio),
+                ..edge(i)
+            }
         };
         for i in 0..self.segments {
             let (from, to) = (edge(i), edge(i + 1));

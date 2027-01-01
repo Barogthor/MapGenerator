@@ -33,7 +33,6 @@ pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
         winds: Box::default(),
         seasons: vec![],
         rivers: vec![],
-        banks: vec![],
     }
 }
 

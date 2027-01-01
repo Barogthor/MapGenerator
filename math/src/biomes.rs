@@ -279,7 +279,7 @@ pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
         let land = Cells::new(graph, settings.cell_side(), Region::is_land);
         smooth_moisture(graph, &land);
         if let Some(solstices) = &solstices {
-            assign_flow_gaps(graph, solstices);
+            assign_flow_gaps(graph, solstices, settings.wind);
         }
         assign_rain_gap(graph, &land, &year, solstices, settings);
     }

@@ -31,10 +31,10 @@ pub fn assign_rivers(graph: &mut MapGraph, seed: u64, count: usize) {
 }
 
 /// Sets the `flow_gap` of every corner of a planet whose rivers are assigned, from the rain on
-/// the regions at both solstices, the summer one of the north first: all the land whose water
-/// goes through a corner counts, so that a river crossing a desert follows the rain of its
-/// mountains, and only changes little by little on its way down.
-pub(crate) fn assign_flow_gaps(graph: &mut MapGraph, solstices: &[Vec<f32>; 2]) {
+/// the regions at both solstices, the summer one of the north first, and the share of the `wind:
+/// f32` in the moisture. All the land whose water goes through a corner counts: a river crossing a
+/// desert follows the rain of its mountains, and changes little by little on its way down.
+pub(crate) fn assign_flow_gaps(graph: &mut MapGraph, solstices: &[Vec<f32>; 2], wind: f32) {
     let count = graph.corners.len();
     // Water of both solstices from upstream, and number of corners still to flow into each one.
     let (mut water, mut missing) = (vec![[0f32; 2]; count], vec![0u8; count]);
@@ -60,7 +60,7 @@ pub(crate) fn assign_flow_gaps(graph: &mut MapGraph, solstices: &[Vec<f32>; 2]) 
     for (corner, [summer, winter]) in graph.corners.iter_mut().zip(water) {
         let both = summer + winter;
         corner.flow_gap = match both > 0. {
-            true => (summer - winter) / both,
+            true => wind * (summer - winter) / both,
             false => 0.,
         };
     }
