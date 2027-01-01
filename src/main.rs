@@ -272,8 +272,10 @@ impl App {
             .unwrap();
         let params = relief_layer_params();
         self.draw_marks(frame, uniforms, &params);
-        let layers = &context.pipelines.layers;
-        layers.draw(frame, uniforms, &params).unwrap();
+        let pipelines = &context.pipelines;
+        pipelines
+            .draw_layers(shape, seen, frame, uniforms, &params)
+            .unwrap();
         if context.ui_state.show_winds {
             let winds = &context.pipelines.winds;
             winds.draw(seen, frame, uniforms, &params).unwrap();

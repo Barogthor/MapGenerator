@@ -263,6 +263,46 @@ impl SeasonPipeline {
     ) -> Result<(), DrawError> {
         // Without this, the graphics card would read past the shorter one.
         assert_eq!(ground.0.vertexes.len(), self.vertexes.len());
+        let vertexes = (&ground.0.vertexes, &self.vertexes);
+        let uniforms = self.uniforms((view, date), uniforms);
+        frame.draw(
+            vertexes,
+            ground.0.indices(),
+            &self.program,
+            &uniforms,
+            draw_parameters,
+        )
+    }
+
+    /// Draws the first triangles of the `layers: &RegionPipeline`, one per three vertices of this
+    /// pipeline, on a `Frame`, in the colors of the biomes at a `date: f32` of the year.
+    pub fn draw_first(
+        &self,
+        layers: &RegionPipeline,
+        date: f32,
+        frame: &mut Frame,
+        uniforms: &UniformStorage,
+        draw_parameters: &DrawParameters<'_>,
+    ) -> Result<(), DrawError> {
+        let Some(first) = layers.0.vertexes.slice(0..self.vertexes.len()) else {
+            panic!("fewer layers than what follows the seasons");
+        };
+        let uniforms = self.uniforms((View::Biomes, date), uniforms);
+        frame.draw(
+            (first, &self.vertexes),
+            layers.0.indices(),
+            &self.program,
+            &uniforms,
+            draw_parameters,
+        )
+    }
+
+    /// The `uniforms`, with those of a `View` at a `date: f32` of the year.
+    fn uniforms<'a>(
+        &'a self,
+        (view, date): (View, f32),
+        uniforms: &UniformStorage<'a>,
+    ) -> UniformStorage<'a> {
         let clamped = SamplerBehavior {
             wrap_function: (
                 SamplerWrapFunction::Clamp,
@@ -285,13 +325,7 @@ impl SeasonPipeline {
             "gradient",
             UniformValue::Texture1d(&self.gradient, Some(clamped)),
         );
-        frame.draw(
-            (&ground.0.vertexes, &self.vertexes),
-            ground.0.indices(),
-            &self.program,
-            &uniforms,
-            draw_parameters,
-        )
+        uniforms
     }
 }
 
@@ -391,6 +425,8 @@ pub struct MapPipelines {
     pub ground: RegionPipeline,
     pub seasons: SeasonPipeline,
     pub layers: RegionPipeline,
+    /// What the rivers follow over the year: they are the first layers.
+    pub rivers: SeasonPipeline,
     pub sites: SitePipeline,
     pub outlines: WirePipeline,
     pub winds: WindPipeline,
@@ -403,6 +439,7 @@ impl MapPipelines {
             ground: RegionPipeline::new(display),
             seasons: SeasonPipeline::new(display),
             layers: RegionPipeline::new(display),
+            rivers: SeasonPipeline::new(display),
             sites: SitePipeline::new(display),
             outlines: WirePipeline::new(display),
             winds: WindPipeline::new(display),
@@ -421,6 +458,7 @@ impl MapPipelines {
         self.outlines.update_indexed(display, &mesh.outlines);
         self.winds.update(display, &mesh.winds);
         self.seasons.update_vertexes(display, &mesh.seasons);
+        self.rivers.update_vertexes(display, &mesh.rivers);
     }
 
     /// Sends what another view changes in the `MapMesh` already there: the rest stays
@@ -451,6 +489,26 @@ impl MapPipelines {
                     .draw(&self.ground, seen, frame, uniforms, draw_parameters)
             }
             false => self.ground.draw(frame, uniforms, draw_parameters),
+        }
+    }
+
+    /// Draws the layers of a map on a `Frame`, like `draw_ground`: the rivers of a planet follow
+    /// the seasons in the view of the biomes.
+    pub fn draw_layers(
+        &self,
+        shape: MapShape,
+        (view, date): (View, f32),
+        frame: &mut Frame,
+        uniforms: &UniformStorage,
+        draw_parameters: &DrawParameters<'_>,
+    ) -> Result<(), DrawError> {
+        match view == View::Biomes && view.follows_seasons(shape) {
+            true => {
+                let layers = &self.layers;
+                self.rivers
+                    .draw_first(layers, date, frame, uniforms, draw_parameters)
+            }
+            false => self.layers.draw(frame, uniforms, draw_parameters),
         }
     }
 }

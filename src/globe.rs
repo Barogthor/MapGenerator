@@ -61,9 +61,11 @@ fn facet(points: [Vec3; 3], color: [f32; 3]) -> Facet {
 pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
     let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
     let lights = globe.lights();
+    let seasons = globe.seasons(&lights, map);
     MapMesh {
         ground: globe.ground(&lights, |region| look.view.color(region, map.settings())),
-        seasons: globe.seasons(&lights, map),
+        rivers: globe.river_seasons(&seasons, map.cell_side(), RiverLook::default()),
+        seasons,
         layers: globe.layers(look.view, map.cell_side()),
         sites: globe.sites(),
         outlines: globe.outlines(),
@@ -84,6 +86,29 @@ pub fn globe_colors(map: &Map, look: Look) -> MapColors {
         ground: ground.vertices,
         layers: globe.layers(look.view, map.cell_side()),
     }
+}
+
+/// How the rivers of a planet follow its seasons.
+#[derive(Clone, Copy, Debug)]
+pub struct RiverLook {
+    /// Color of their ice, from 0 to 1, away from the lakes and from the sea, whose ice it joins.
+    pub ice: [f32; 3],
+}
+
+impl Default for RiverLook {
+    fn default() -> Self {
+        Self {
+            ice: Biome::Ice.color().into(),
+        }
+    }
+}
+
+/// Builds what the rivers of a planet follow over the year with a `RiverLook`, in the order of
+/// its first layers.
+pub fn river_seasons(map: &Map, look: RiverLook) -> Vec<VertexSeason> {
+    let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
+    let seasons = globe.seasons(&globe.lights(), map);
+    globe.river_seasons(&seasons, map.cell_side(), look)
 }
 
 /// Places of the arrows of the wind, from the north pole to the south one: a unit `Vec3` each.
@@ -298,6 +323,21 @@ fn is_soft(region: &Region) -> bool {
 /// Tells whether a `Region` is of the rock or of the lava of a volcano, as a `bool`.
 fn is_volcanic(region: &Region) -> bool {
     matches!(region.biome, Biome::Scorched | Biome::Lava)
+}
+
+/// A point of the bank of a river, on a line between two vertices of the ground of a region: a
+/// point of its outline, then the one it goes towards, both by their place among those of the
+/// region, the site being the first one.
+#[derive(Clone, Copy)]
+struct BankPoint {
+    region: usize,
+    from: usize,
+    towards: usize,
+    /// How far along this line, from 0 to 1.
+    ratio: f32,
+    /// Ids of the corners the river flows between, and where `from` is along them, from 0 to 1.
+    ends: [usize; 2],
+    along: f32,
 }
 
 /// A planet in relief: the land raised away from its center, a single height per site and
@@ -859,7 +899,68 @@ impl<'a> Globe<'a> {
     /// triangle of the ground, so that nothing has to be cut. `cell_side: f32` is the side
     /// of a cell in map units.
     fn rivers(&self, cell_side: f32) -> Vec<VertexColor> {
-        let mut vertices = vec![];
+        let color: [f32; 3] = FRESH_WATER_COLOR.into();
+        let points = self.river_points(cell_side).into_iter();
+        let places = points.map(|point| {
+            let [from, towards] =
+                [point.from, point.towards].map(|at| self.place(point.region, at));
+            from + (towards - from) * point.ratio
+        });
+        places
+            .map(|point| VertexColor::new(point.x, point.y, point.z, color))
+            .collect()
+    }
+
+    /// What every vertex of the `rivers` follows over the year, in their order, from the
+    /// `seasons` of the ground: they freeze with the ground under them, in the same light, and
+    /// with the lake they cross.
+    fn river_seasons(
+        &self,
+        seasons: &[VertexSeason],
+        cell_side: f32,
+        look: RiverLook,
+    ) -> Vec<VertexSeason> {
+        let (sea_ice, water): ([f32; 3], [f32; 3]) =
+            (Biome::Ice.color().into(), FRESH_WATER_COLOR.into());
+        let by_water = |corner: usize| {
+            let mut touches = self.graph.corners[corner].touches.iter();
+            touches.any(|&region| self.graph.regions[region].water)
+        };
+        let points = self.river_points(cell_side).into_iter();
+        let rivers = points.map(|point| {
+            let first = self.starts[point.region] + point.region;
+            let [from, towards] = [point.from, point.towards].map(|at| &seasons[first + at]);
+            let mix = |from: f32, to: f32, ratio: f32| from + (to - from) * ratio;
+            let waves = [0, 1, 2].map(|i| mix(from.waves[i], towards.waves[i], point.ratio));
+            let light = mix(from.light, towards.light, point.ratio);
+            let ice = match self.graph.regions[point.region].water {
+                true => sea_ice,
+                false => {
+                    let [[from], [to]] = point.ends.map(|corner| match by_water(corner) {
+                        true => [sea_ice],
+                        false => [look.ice],
+                    });
+                    let [ice] = mixed([from], [to], point.along);
+                    lit_by(ice, light)
+                }
+            };
+            // The water is not lit.
+            VertexSeason::new(waves, 1., ice, water, [water; 2])
+        });
+        rivers.collect()
+    }
+
+    /// Place of a vertex of the ground of a region: its site, then the points around it.
+    fn place(&self, region: usize, vertex: usize) -> Vec3 {
+        match vertex {
+            0 => self.sites[region],
+            _ => self.outline(region)[vertex - 1],
+        }
+    }
+
+    /// Points of the triangles of the `rivers`, three each.
+    fn river_points(&self, cell_side: f32) -> Vec<BankPoint> {
+        let mut points = vec![];
         let corners = self.graph.corners.iter().enumerate();
         for (id, corner) in corners.filter(|(_, corner)| corner.river_flow > 0) {
             let Some(next) = corner.downhill else {
@@ -870,42 +971,48 @@ impl<'a> Globe<'a> {
             // The bank of the river in each of the two cells along the edge.
             let banks = corner.touches.iter().filter(|r| other.touches.contains(r));
             for &region in banks {
-                self.bank(region, [id, next], half_width, &mut vertices);
+                self.bank(region, [id, next], half_width, &mut points);
             }
         }
-        let color: [f32; 3] = FRESH_WATER_COLOR.into();
-        let vertices = vertices.into_iter();
-        vertices
-            .map(|point| VertexColor::new(point.x, point.y, point.z, color))
-            .collect()
+        points
     }
 
     /// Adds the half of a river lying in a region, along its edge between two corners given
     /// by their ids: `half_width: f32` wide towards its site, and rounded at both ends.
-    fn bank(&self, region: usize, ends: [usize; 2], half_width: f32, triangles: &mut Vec<Vec3>) {
-        let mut sides = edge_corners(&self.graph.regions[region]);
-        let side = sides.position(|[from, to]| [from, to] == ends || [to, from] == ends);
-        let Some(side) = side else {
+    fn bank(&self, region: usize, ends: [usize; 2], half_width: f32, points: &mut Vec<BankPoint>) {
+        let mut sides = edge_corners(&self.graph.regions[region]).enumerate();
+        let side = sides.find(|&(_, [from, to])| [from, to] == ends || [to, from] == ends);
+        let Some((side, ends)) = side else {
             return;
         };
-        let (site, outline) = (self.sites[region], self.outline(region));
         // Points of the edge around the site, then the one before and the one after it.
-        let count = outline.len();
-        let at = |i: usize| outline[(side * self.segments + i) % count];
+        let count = self.outline(region).len();
+        let at = |i: usize| 1 + (side * self.segments + i) % count;
+        const SITE: usize = 0;
+        let point = |i: usize, towards: usize, ratio: f32| BankPoint {
+            region,
+            from: at(i),
+            towards,
+            ratio,
+            ends,
+            along: i as f32 / self.segments as f32,
+        };
+        let edge = |i: usize| point(i, SITE, 0.);
         // As far as the river goes from a point of its edge towards another point.
-        let reach = |from: Vec3, towards: Vec3| {
-            let way = towards - from;
-            from + way * (half_width / way.norm().max(f32::MIN_POSITIVE)).min(1.)
+        let reach = |i: usize, towards: usize| {
+            let way = self.place(region, towards) - self.place(region, at(i));
+            let ratio = (half_width / way.norm().max(f32::MIN_POSITIVE)).min(1.);
+            point(i, towards, ratio)
         };
         for i in 0..self.segments {
-            let (from, to) = (at(i), at(i + 1));
-            let (inner_from, inner_to) = (reach(from, site), reach(to, site));
-            triangles.extend([from, to, inner_to, from, inner_to, inner_from]);
+            let (from, to) = (edge(i), edge(i + 1));
+            let (inner_from, inner_to) = (reach(i, SITE), reach(i + 1, SITE));
+            points.extend([from, to, inner_to, from, inner_to, inner_from]);
         }
-        let (first, last) = (at(0), at(self.segments));
+        let (first, last) = (0, self.segments);
         let (before, after) = (at(count - 1), at(self.segments + 1));
-        triangles.extend([first, reach(first, site), reach(first, before)]);
-        triangles.extend([last, reach(last, after), reach(last, site)]);
+        points.extend([edge(first), reach(first, SITE), reach(first, before)]);
+        points.extend([edge(last), reach(last, after), reach(last, SITE)]);
     }
 }
 

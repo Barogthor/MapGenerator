@@ -100,6 +100,9 @@ pub struct MapMesh {
     /// What each vertex of the ground of a planet follows over the year, the same in every
     /// `View`: none on a flat map.
     pub seasons: Vec<VertexSeason>,
+    /// What each vertex of the rivers of a planet follows over the year: those of the first
+    /// `layers`, in every `View` that shows them. None on a flat map.
+    pub rivers: Vec<VertexSeason>,
 }
 
 /// What a `View` alone changes in a `MapMesh`: the map and the display stay the same.
@@ -153,6 +156,7 @@ impl MapMesh {
             outlines: map_outlines(&edges, map),
             winds: Box::default(),
             seasons: vec![],
+            rivers: vec![],
         }
     }
 }

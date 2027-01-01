@@ -32,6 +32,7 @@ pub fn relief_mesh(map: &Map, view: View) -> MapMesh {
         outlines: relief.outlines(map_outlines(&edges, map)),
         winds: Box::default(),
         seasons: vec![],
+        rivers: vec![],
     }
 }
 

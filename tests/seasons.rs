@@ -353,6 +353,7 @@ fn main() {
         outlines: IndexedMesh::default(),
         winds: Box::new(wind_mesh(50.)),
         seasons: seasons.collect(),
+        rivers: vec![],
     };
     pipelines.upload(&display, &mesh);
 
