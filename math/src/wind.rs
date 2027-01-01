@@ -1404,6 +1404,7 @@ mod tests {
                         }
                         for (corner, band) in other.corners.iter_mut().zip(&bands.corners) {
                             corner.moisture = band.moisture;
+                            corner.flow_gap = band.flow_gap;
                         }
                         assert!(other == *bands, "{case}: more than the climate");
                     }

@@ -269,6 +269,7 @@ mod tests {
             }
             for (corner, calm) in windy.corners.iter_mut().zip(&calm.corners) {
                 corner.moisture = calm.moisture;
+                corner.flow_gap = calm.flow_gap;
             }
             assert!(windy == *calm, "{case}: more than the moisture");
         }

@@ -1142,6 +1142,9 @@ pub(crate) mod tests {
                 // The ice of the solstices gives no rain.
                 region.rain_gap = round.rain_gap;
             }
+            for (corner, round) in eccentric.corners.iter_mut().zip(&graph.corners) {
+                corner.flow_gap = round.flow_gap;
+            }
             // The temperatures, the moisture, the biomes and the currents of the year stay.
             assert!(eccentric == *graph, "seed {seed}: more than the seasons");
         }
