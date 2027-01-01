@@ -29,7 +29,9 @@ use MapGenerator::background::{Drawing, Job, Part, Worker};
 use MapGenerator::mesh::{MapColors, MapMesh};
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::view::{Look, View};
-use MapGenerator::{draw_params, State, UniformStorage, VertexColor, VertexSeason, VertexWind};
+use MapGenerator::{
+    draw_params, State, UniformStorage, VertexColor, VertexRiver, VertexSeason, VertexWind,
+};
 
 fn boundary() -> Boundary {
     Boundary::from_top_left(Vec2::new(-32.0, 32.0), 64., 64.)
@@ -240,7 +242,8 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
                 + indices.iter().sum::<usize>() * size_of::<u32>()
                 + mesh.winds.vertices.len() * size_of::<VertexWind>()
                 + mesh.winds.indices.len() * size_of::<u32>()
-                + mesh.seasons.len() * size_of::<VertexSeason>();
+                + mesh.seasons.len() * size_of::<VertexSeason>()
+                + mesh.rivers.len() * size_of::<VertexRiver>();
             let start = Instant::now();
             pipelines.upload(display, &mesh);
             display.finish();
@@ -265,8 +268,7 @@ fn measure_display(map: Arc<Map>, display: &Display<WindowSurface>, pipelines: &
                     .draw_ground(shape, seen, &mut frame, &uniforms, &params)
                     .unwrap();
                 pipelines
-                    .layers
-                    .draw(&mut frame, &uniforms, &params)
+                    .draw_layers(shape, seen, &mut frame, &uniforms, &params)
                     .unwrap();
                 pipelines
                     .outlines

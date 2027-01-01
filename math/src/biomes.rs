@@ -8,6 +8,7 @@ use crate::climate::FREEZING;
 use crate::color::RGB;
 use crate::graph::{MapGraph, Region};
 use crate::map::{MapSettings, MapShape};
+use crate::rivers::assign_flow_gaps;
 use crate::wind::{rainfall, seasonal_rainfall};
 
 /// Kind of terrain of a region.
@@ -277,6 +278,7 @@ pub fn assign_moisture(graph: &mut MapGraph, settings: &MapSettings) {
     if settings.shape == MapShape::Planet {
         let land = Cells::new(graph, settings.cell_side(), Region::is_land);
         smooth_moisture(graph, &land);
+        assign_flow_gaps(graph, solstices.as_ref(), settings.wind);
         assign_rain_gap(graph, &land, &year, solstices, settings);
     }
     for (corner, moisture) in graph.corners.iter_mut().zip(moisture) {
@@ -2723,6 +2725,8 @@ mod tests {
                 let still = under(graph, settings);
                 let gaps = still.regions.iter().filter(|r| r.rain_gap != 0.);
                 assert_eq!(gaps.count(), 0, "seed {seed}: seasons without any {name}");
+                let gaps = still.corners.iter().filter(|c| c.flow_gap != 0.);
+                assert_eq!(gaps.count(), 0, "seed {seed}: rivers without any {name}");
             }
         }
         let flat = graph(MapSettings {
@@ -2730,6 +2734,43 @@ mod tests {
             ..seeded(1)
         });
         assert!(flat.regions.iter().all(|r| r.rain_gap == 0.), "flat map");
+        assert!(flat.corners.iter().all(|c| c.flow_gap == 0.), "flat map");
+    }
+
+    #[test]
+    fn the_rivers_follow_the_rain_of_all_the_land_upstream() {
+        let (settings, graph) = &PLANETS[1];
+        let (_, solstices) = seasonal_rainfall(graph, settings);
+        let solstices = solstices.unwrap();
+        // The rain on every corner, sent down to the ocean one corner after the other.
+        let mut water = vec![[0f64; 2]; graph.corners.len()];
+        for (first, corner) in graph.corners.iter().enumerate() {
+            let rain = solstices.each_ref().map(|solstice| {
+                let rain = corner.touches.iter().map(|&r| f64::from(solstice[r]));
+                rain.sum::<f64>()
+            });
+            let mut next = Some(first);
+            while let Some(c) = next {
+                water[c][0] += rain[0];
+                water[c][1] += rain[1];
+                next = graph.corners[c].downhill;
+            }
+        }
+        let (mut summer_rivers, mut winter_rivers) = (0, 0);
+        for (corner, [summer, winter]) in graph.corners.iter().zip(water) {
+            let share = match summer + winter > 0. {
+                true => f64::from(settings.wind) * (summer - winter) / (summer + winter),
+                false => 0.,
+            };
+            let gap = corner.flow_gap;
+            assert!((f64::from(gap) - share).abs() < 1e-3, "{gap}, not {share}");
+            if corner.river_flow > 0 {
+                summer_rivers += usize::from(gap > 0.1);
+                winter_rivers += usize::from(gap < -0.1);
+            }
+        }
+        println!("{summer_rivers} corners of rivers of the summer, {winter_rivers} of the winter");
+        assert!(summer_rivers > 20 && winter_rivers > 20);
     }
 
     #[test]

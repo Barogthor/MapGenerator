@@ -172,6 +172,42 @@ glium::implement_vertex!(
     winter normalize(true)
 );
 
+/// What a vertex of a river of a planet follows over the year, beside its `VertexColor`: where it
+/// is at a date, and its color, are worked out by the shader of `pipeline::RiverPipeline`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct VertexRiver {
+    /// Those of the ground under it, see `Region::seasonal_waves`.
+    waves: [f32; 3],
+    /// Color of its ice in the light of the ground, from 0 to 255: the last channel is unused.
+    ice: [u8; 4],
+    /// Point of the middle of the river it moves away from, then what multiplies its distance to
+    /// it on the summer solstice of the north, and on its winter one.
+    middle: [f32; 3],
+    widths: [f32; 2],
+}
+
+impl VertexRiver {
+    /// Returns what a vertex follows, from the `Region::seasonal_waves` of the ground under it,
+    /// the color of its `ice: [f32; 3]`, from 0 to 1, the `middle: Vec3` of its river, and how its
+    /// width changes at both solstices.
+    pub fn new(waves: [f32; 3], ice: [f32; 3], middle: math::glm::Vec3, widths: [f32; 2]) -> Self {
+        Self {
+            waves,
+            ice: bytes(ice),
+            middle: middle.into(),
+            widths,
+        }
+    }
+}
+
+glium::implement_vertex!(
+    VertexRiver,
+    waves normalize(false),
+    ice normalize(true),
+    middle normalize(false),
+    widths normalize(false)
+);
+
 /// A vertex of the ground around a place of a planet with an arrow of the wind, which the
 /// shader draws on it.
 #[derive(Copy, Clone, Debug, PartialEq)]

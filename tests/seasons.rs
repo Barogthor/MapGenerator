@@ -1,4 +1,4 @@
-//! Checks that the shaders of the seasons and of the wind give the colors worked out here, in a
+//! Checks that the shaders of the seasons, of the rivers and of the wind give the colors worked out here, in a
 //! hidden window: it needs a graphics card. They are drawn as in the application, by
 //! `MapPipelines`.
 
@@ -10,6 +10,7 @@ use glium::winit::event_loop::EventLoop;
 use glium::winit::window::Window;
 use glium::{Display, Surface};
 
+use math::biomes::FRESH_WATER_COLOR;
 use math::climate::{FREEZING, MELTING};
 use math::glm::{vec2, vec3, Vec2, Vec3};
 use math::graph::Region;
@@ -19,7 +20,9 @@ use math::wind::PlanetWinds;
 use MapGenerator::mesh::{IndexedMesh, MapColors, MapMesh, WindMesh};
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::view::{temperature_color, View};
-use MapGenerator::{draw_params, UniformStorage, VertexColor, VertexSeason, VertexWind};
+use MapGenerator::{
+    draw_params, UniformStorage, VertexColor, VertexRiver, VertexSeason, VertexWind,
+};
 
 /// Number of cells on each side of the window, and side of a cell in pixels.
 const CELLS: usize = 32;
@@ -315,6 +318,95 @@ fn check_winds(display: &Display<WindowSurface>, pipelines: &MapPipelines, mesh:
     println!("the shader has the arrows of the wind");
 }
 
+/// Checks a river in every cell, from its left side: how wide it is, and its color, at any date. In
+/// the views without its seasons, it stays as its layer has it.
+fn check_rivers(
+    display: &Display<WindowSurface>,
+    pipelines: &mut MapPipelines,
+    uniforms: &UniformStorage,
+) {
+    /// Share of a cell that a river takes over the year.
+    const WIDTH: f32 = 0.4;
+
+    let sides: Vec<_> = (1..=CELLS * CELLS).map(Side::new).collect();
+    // From a half to one and a half, both solstices apart.
+    let widths = |id: usize| [0.618_034, 0.414_214].map(|step| 0.5 + (id as f32 * step).fract());
+    let layers = |width: &dyn Fn(usize) -> f32, color: &dyn Fn(usize) -> [f32; 3]| -> Vec<_> {
+        let cells = (0..sides.len()).flat_map(|id| {
+            let at = |place: f32| 2. * place / CELLS as f32 - 1.;
+            let (x, y) = ((id % CELLS) as f32, (id / CELLS) as f32);
+            let (far, color) = (x + WIDTH * width(id), color(id));
+            let corners = [
+                (x, y),
+                (far, y),
+                (far, y + 1.),
+                (x, y),
+                (far, y + 1.),
+                (x, y + 1.),
+            ];
+            corners.map(|(x, y)| VertexColor::new(at(x), at(y), 0., color))
+        });
+        cells.collect()
+    };
+    let rivers = sides.iter().enumerate().flat_map(|(id, side)| {
+        let at = |place: usize| 2. * place as f32 / CELLS as f32 - 1.;
+        let (x, y) = (at(id % CELLS), id / CELLS);
+        [y, y, y + 1, y, y + 1, y + 1].map(|y| {
+            let waves = side.region.seasonal_waves();
+            VertexRiver::new(waves, side.frozen, vec3(x, at(y), 0.), widths(id))
+        })
+    });
+    pipelines
+        .rivers
+        .update_vertexes(display, &rivers.collect::<Vec<_>>());
+    let seen = |pipelines: &MapPipelines, shape, view, date| {
+        pixels(display, |frame| {
+            pipelines
+                .draw_layers(shape, (view, date), frame, uniforms, &draw_params())
+                .unwrap();
+        })
+    };
+    let plain = layers(&|_| 1., &|id| sides[id].thawed);
+    let water: [f32; 3] = FRESH_WATER_COLOR.into();
+    let mut previous = vec![];
+    for date in [0., 0.15, 0.25, 0.5, 0.65, 0.9] {
+        let sun = -(std::f32::consts::TAU * date).cos();
+        let width = |id: usize| {
+            let [summer, winter] = widths(id);
+            1. + sun.abs() * (if sun > 0. { summer } else { winter } - 1.)
+        };
+        let color = |id: usize| {
+            let side = &sides[id];
+            melted(side.region.temperature_at(date), side.frozen, water)
+        };
+        let expected = layers(&width, &color);
+        pipelines.layers.update_vertexes(display, &expected);
+        let expected = seen(pipelines, MapShape::Flat, View::Biomes, date);
+        pipelines.layers.update_vertexes(display, &plain);
+        let actual = seen(pipelines, MapShape::Planet, View::Biomes, date);
+        for (id, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            let near = actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(*b) <= 2);
+            assert!(near, "{date}, pixel {id}: {actual:?}, {expected:?}");
+        }
+        let changed = actual.iter().zip(&previous).filter(|(a, b)| a != b).count();
+        println!("rivers, {date}: {changed} pixels changed");
+        assert!(previous.is_empty() || changed > 1000, "{changed} changed");
+        previous = actual;
+
+        let still = seen(pipelines, MapShape::Flat, View::Biomes, date);
+        for view in [View::Temperature, View::Elevation] {
+            assert!(
+                seen(pipelines, MapShape::Planet, view, date) == still,
+                "{view:?}"
+            );
+        }
+    }
+    println!("the shader has the rivers of the seasons");
+}
+
 fn main() {
     let event_loop = EventLoop::builder().build().unwrap();
     let side = (CELLS * PIXELS) as u32;
@@ -353,6 +445,7 @@ fn main() {
         outlines: IndexedMesh::default(),
         winds: Box::new(wind_mesh(50.)),
         seasons: seasons.collect(),
+        rivers: vec![],
     };
     pipelines.upload(&display, &mesh);
 
@@ -414,6 +507,7 @@ fn main() {
         }
     }
     println!("the shader has the colors of the seasons");
+    check_rivers(&display, &mut pipelines, &uniforms);
     check_winds(&display, &pipelines, &mesh.winds);
     // Another planet takes the place of the first one.
     let other = wind_mesh(0.);

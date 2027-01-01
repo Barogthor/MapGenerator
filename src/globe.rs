@@ -24,7 +24,7 @@ use crate::mesh::{
 };
 use crate::relief::{clip, height_above_sea, light_on, lit_by, LIGHT, MAX_HEIGHT};
 use crate::view::{boundary_color, volcano_color, Look, View};
-use crate::{VertexColor, VertexSeason, VertexWind};
+use crate::{VertexColor, VertexRiver, VertexSeason, VertexWind};
 
 /// Number of places around a planet with an arrow of the wind.
 const WIND_ARROWS: u16 = 400;
@@ -61,9 +61,11 @@ fn facet(points: [Vec3; 3], color: [f32; 3]) -> Facet {
 pub fn globe_mesh(map: &Map, look: Look) -> MapMesh {
     let globe = Globe::new(EdgeLines::new(map), map.settings().sea_level);
     let lights = globe.lights();
+    let seasons = globe.seasons(&lights, map);
     MapMesh {
         ground: globe.ground(&lights, |region| look.view.color(region, map.settings())),
-        seasons: globe.seasons(&lights, map),
+        rivers: globe.river_seasons(&seasons, map.cell_side()),
+        seasons,
         layers: globe.layers(look.view, map.cell_side()),
         sites: globe.sites(),
         outlines: globe.outlines(),
@@ -298,6 +300,60 @@ fn is_soft(region: &Region) -> bool {
 /// Tells whether a `Region` is of the rock or of the lava of a volcano, as a `bool`.
 fn is_volcanic(region: &Region) -> bool {
     matches!(region.biome, Biome::Scorched | Biome::Lava)
+}
+
+/// What multiplies the width of a river at the driest of its year: any thinner, it would break up
+/// into dots from afar.
+const DRIEST: f32 = 0.55;
+
+/// What multiplies the width of a river at the wettest of its year.
+const WETTEST: f32 = 1.5;
+
+/// A point of the bank of a river, on a line from a point of the outline of a region towards
+/// another vertex of its ground. Both are given by their place among those of the region, the site
+/// being the first one.
+#[derive(Clone, Copy)]
+struct BankPoint {
+    region: usize,
+    from: usize,
+    towards: usize,
+    /// How far along this line, from 0 to 1.
+    ratio: f32,
+    /// What multiplies this ratio on the summer solstice of the north, then on its winter one.
+    widths: [f32; 2],
+}
+
+/// What multiplies the width of the rivers at every corner of a planet on the summer solstice of
+/// the north, then on its winter one: a `[f32; 2]` each, from their `Corner::flow_gap`.
+///
+/// No river is thinner than those that flow into it: each one hands its width down its way. As
+/// this holds for the widths of the year and for those of both solstices, it does on any date, the
+/// width of which is in between.
+fn seasonal_widths(graph: &MapGraph, cell_side: f32) -> Vec<[f32; 2]> {
+    /// `Corner::flow_gap` from which a river is at its thinnest, and at its widest.
+    const FULL: f32 = 0.35;
+
+    let width = |corner: usize| river_width(graph.corners[corner].river_flow, cell_side);
+    let corners = graph.corners.iter().map(|corner| {
+        let gap = (corner.flow_gap / FULL).clamp(-1., 1.);
+        [gap, -gap].map(|gap| match gap < 0. {
+            true => 1. + gap * (1. - DRIEST),
+            false => 1. + gap * (WETTEST - 1.),
+        })
+    });
+    let mut widths: Vec<_> = corners.collect();
+    for first in (0..widths.len()).filter(|&c| graph.corners[c].river_flow > 0) {
+        let mut corner = first;
+        while let Some(next) = graph.corners[corner].downhill {
+            let least = widths[corner].map(|w| w * width(corner) / width(next));
+            if [0, 1].iter().all(|&i| widths[next][i] >= least[i]) {
+                break;
+            }
+            widths[next] = [0, 1].map(|i| widths[next][i].max(least[i]));
+            corner = next;
+        }
+    }
+    widths
 }
 
 /// A planet in relief: the land raised away from its center, a single height per site and
@@ -859,53 +915,134 @@ impl<'a> Globe<'a> {
     /// triangle of the ground, so that nothing has to be cut. `cell_side: f32` is the side
     /// of a cell in map units.
     fn rivers(&self, cell_side: f32) -> Vec<VertexColor> {
-        let mut vertices = vec![];
+        let color: [f32; 3] = FRESH_WATER_COLOR.into();
+        let points = self.river_points(cell_side).into_iter();
+        let places = points.map(|point| {
+            let [from, towards] =
+                [point.from, point.towards].map(|at| self.place(point.region, at));
+            from + (towards - from) * point.ratio
+        });
+        places
+            .map(|point| VertexColor::new(point.x, point.y, point.z, color))
+            .collect()
+    }
+
+    /// What every vertex of the `rivers` follows over the year, in their order, from the
+    /// `seasons` of the ground: they freeze with the ground under them, in the same light, and
+    /// with the lakes they cross. They keep the temperature of their place over the year while
+    /// their width changes: it is the same within a fraction of `MELTING`.
+    fn river_seasons(&self, seasons: &[VertexSeason], cell_side: f32) -> Vec<VertexRiver> {
+        let ice: [f32; 3] = Biome::Ice.color().into();
+        let points = self.river_points(cell_side).into_iter();
+        let rivers = points.map(|point| {
+            let first = self.starts[point.region] + point.region;
+            let [from, towards] = [point.from, point.towards].map(|at| &seasons[first + at]);
+            let mix = |from: f32, to: f32| from + (to - from) * point.ratio;
+            let waves = [0, 1, 2].map(|i| mix(from.waves[i], towards.waves[i]));
+            let ice = lit_by(ice, mix(from.light, towards.light));
+            VertexRiver::new(
+                waves,
+                ice,
+                self.place(point.region, point.from),
+                point.widths,
+            )
+        });
+        rivers.collect()
+    }
+
+    /// Place of a vertex of the ground of a region: its site, then the points around it.
+    fn place(&self, region: usize, vertex: usize) -> Vec3 {
+        match vertex {
+            0 => self.sites[region],
+            _ => self.outline(region)[vertex - 1],
+        }
+    }
+
+    /// Points of the triangles of the `rivers`, three each.
+    fn river_points(&self, cell_side: f32) -> Vec<BankPoint> {
+        let widths = seasonal_widths(self.graph, cell_side);
+        let mut points = vec![];
         let corners = self.graph.corners.iter().enumerate();
         for (id, corner) in corners.filter(|(_, corner)| corner.river_flow > 0) {
             let Some(next) = corner.downhill else {
                 continue;
             };
             let half_width = river_width(corner.river_flow, cell_side) / 2.;
+            // It goes little by little to what it becomes further down, but never gets thinner.
+            let widest = [0, 1].map(|i| widths[id][i].max(widths[next][i]));
             let other = &self.graph.corners[next];
             // The bank of the river in each of the two cells along the edge.
             let banks = corner.touches.iter().filter(|r| other.touches.contains(r));
             for &region in banks {
-                self.bank(region, [id, next], half_width, &mut vertices);
+                let ends = [(id, widths[id]), (next, widest)];
+                self.bank(region, ends, half_width, &mut points);
             }
         }
-        let color: [f32; 3] = FRESH_WATER_COLOR.into();
-        let vertices = vertices.into_iter();
-        vertices
-            .map(|point| VertexColor::new(point.x, point.y, point.z, color))
-            .collect()
+        points
     }
 
     /// Adds the half of a river lying in a region, along its edge between two corners given
-    /// by their ids: `half_width: f32` wide towards its site, and rounded at both ends.
-    fn bank(&self, region: usize, ends: [usize; 2], half_width: f32, triangles: &mut Vec<Vec3>) {
-        let mut sides = edge_corners(&self.graph.regions[region]);
-        let side = sides.position(|[from, to]| [from, to] == ends || [to, from] == ends);
-        let Some(side) = side else {
+    /// by their ids, with what multiplies its width there at both solstices: `half_width: f32`
+    /// wide towards its site over the year, and rounded at both ends.
+    fn bank(
+        &self,
+        region: usize,
+        ends: [(usize, [f32; 2]); 2],
+        half_width: f32,
+        points: &mut Vec<BankPoint>,
+    ) {
+        /// Place of the site among the vertices of the ground of a region.
+        const SITE: usize = 0;
+
+        let [(id, upstream), (next, downstream)] = ends;
+        let mut sides = edge_corners(&self.graph.regions[region]).enumerate();
+        let side = sides.find(|&(_, ends)| ends == [id, next] || ends == [next, id]);
+        let Some((side, [first, _])) = side else {
             return;
         };
-        let (site, outline) = (self.sites[region], self.outline(region));
+        // Around the region, the edge may go up the river.
+        let (start, end) = match first == id {
+            true => (upstream, downstream),
+            false => (downstream, upstream),
+        };
         // Points of the edge around the site, then the one before and the one after it.
-        let count = outline.len();
-        let at = |i: usize| outline[(side * self.segments + i) % count];
-        // As far as the river goes from a point of its edge towards another point.
-        let reach = |from: Vec3, towards: Vec3| {
-            let way = towards - from;
-            from + way * (half_width / way.norm().max(f32::MIN_POSITIVE)).min(1.)
+        let count = self.outline(region).len();
+        let at = |i: usize| 1 + (side * self.segments + i) % count;
+        let edge = |i: usize| BankPoint {
+            region,
+            from: at(i),
+            towards: SITE,
+            ratio: 0.,
+            widths: [1.; 2],
+        };
+        // As far as the river goes from a point of its edge towards another point, and never
+        // past it: the river would leave its triangle of the ground.
+        let reach = |i: usize, towards: usize| {
+            let way = self.place(region, towards) - self.place(region, at(i));
+            let whole = half_width / way.norm().max(f32::MIN_POSITIVE);
+            let ratio = whole.min(1.);
+            let along = i as f32 / self.segments as f32;
+            let widths = [0, 1].map(|solstice| {
+                let (start, end) = (start[solstice], end[solstice]);
+                let width = start + (end - start) * along;
+                (whole * width).min(1.) / ratio
+            });
+            BankPoint {
+                towards,
+                ratio,
+                widths,
+                ..edge(i)
+            }
         };
         for i in 0..self.segments {
-            let (from, to) = (at(i), at(i + 1));
-            let (inner_from, inner_to) = (reach(from, site), reach(to, site));
-            triangles.extend([from, to, inner_to, from, inner_to, inner_from]);
+            let (from, to) = (edge(i), edge(i + 1));
+            let (inner_from, inner_to) = (reach(i, SITE), reach(i + 1, SITE));
+            points.extend([from, to, inner_to, from, inner_to, inner_from]);
         }
-        let (first, last) = (at(0), at(self.segments));
+        let (first, last) = (0, self.segments);
         let (before, after) = (at(count - 1), at(self.segments + 1));
-        triangles.extend([first, reach(first, site), reach(first, before)]);
-        triangles.extend([last, reach(last, after), reach(last, site)]);
+        points.extend([edge(first), reach(first, SITE), reach(first, before)]);
+        points.extend([edge(last), reach(last, after), reach(last, SITE)]);
     }
 }
 
@@ -975,7 +1112,7 @@ pub(crate) mod tests {
 
     use super::{is_soft, Globe};
     use crate::edges::EdgeLines;
-    use crate::mesh::{edge_corners, IndexedMesh, MapColors, MapMesh};
+    use crate::mesh::{edge_corners, river_width, IndexedMesh, MapColors, MapMesh};
     use crate::relief::MAX_HEIGHT;
     use crate::view::{boundary_color, temperature_color, volcano_color, Look, View};
     use crate::{State, VertexColor, VertexSeason};
@@ -2620,6 +2757,337 @@ pub(crate) mod tests {
             }
         }
         assert!(flowing > 10_000, "{flowing} points of rivers");
+    }
+
+    /// Planets with seasons of the rain and many rivers, the last one of cells so small that its
+    /// large rivers fill them.
+    static RAINY_PLANETS: LazyLock<Vec<Map>> = LazyLock::new(|| {
+        let planets = [(1, 64, 23.), (2, 64, 23.), (3, 64, 40.), (4, 192, 23.)];
+        std::thread::scope(|scope| {
+            let planets = planets.map(|(seed, size, tilt)| {
+                scope.spawn(move || {
+                    let settings = MapSettings {
+                        seed,
+                        size,
+                        tilt,
+                        shape: MapShape::Planet,
+                        relief: ReliefSource::Tectonic,
+                        erosion: 1.,
+                        river_count: 50,
+                        wind: 0.7,
+                        ..MapSettings::default()
+                    };
+                    let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+                    new_map(boundary, settings)
+                })
+            });
+            planets.map(|p| p.join().unwrap()).into()
+        })
+    });
+
+    /// What a width is multiplied by when the sun is at `sun: f32`, from -1 on the winter solstice
+    /// of the north to 1 on its summer one, as the shader does.
+    fn width_at([summer, winter]: [f32; 2], sun: f32) -> f32 {
+        1. + sun.abs() * (if sun > 0. { summer } else { winter } - 1.)
+    }
+
+    #[test]
+    fn the_rivers_freeze_with_the_ground_under_them() {
+        let ice = Vec3::from(<[f32; 3]>::from(Biome::Ice.color()));
+        let (mut crossed, mut in_lakes, mut skipped, mut checked) = (0, 0, 0, 0);
+        for map in RAINY_PLANETS.iter() {
+            let name = name(map);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
+            assert_eq!(mesh.rivers.len(), mesh.layers.len(), "{name}");
+            // The same in every view: only the colors of another one are sent.
+            let other = MapMesh::new(map, Look::new(View::Plates, true));
+            assert!(other.rivers == mesh.rivers, "{name}");
+
+            // The triangles of the ground around each of its points: what each one follows.
+            let mut around: HashMap<[u32; 3], Vec<[u32; 3]>> = HashMap::new();
+            for triangle in mesh.ground.indices.chunks(3) {
+                let triangle = [triangle[0], triangle[1], triangle[2]];
+                for vertex in triangle {
+                    let place = position(&mesh.ground.vertices[vertex as usize]);
+                    around.entry(bits(place)).or_default().push(triangle);
+                }
+            }
+            let water: Vec<_> = {
+                let fans = map
+                    .graph()
+                    .regions
+                    .iter()
+                    .map(|r| (r.water, r.corners.len()));
+                let counts = fans.map(|(water, n)| (water, 1 + segments(map) * n));
+                counts.flat_map(|(water, n)| vec![water; n]).collect()
+            };
+            for (vertices, rivers) in mesh.layers.chunks(3).zip(mesh.rivers.chunks(3)) {
+                // All three points on the same triangle of the ground: that of their cell.
+                let middle = vertices.iter().map(position).sum::<Vec3>() / 3.;
+                let candidates = &around[&bits(Vec3::from(rivers[0].middle))];
+                let shares = |triangle: &[u32; 3], point: Vec3| {
+                    let [a, b, c] = triangle.map(|v| position(&mesh.ground.vertices[v as usize]));
+                    let normal = (b - a).cross(&(c - a));
+                    let area = normal.norm_squared();
+                    let share = |from: Vec3, to: Vec3| {
+                        (to - from).cross(&(point - from)).dot(&normal) / area
+                    };
+                    [share(b, c), share(c, a), share(a, b)]
+                };
+                let inside = |triangle: &&[u32; 3]| {
+                    shares(triangle, middle)
+                        .iter()
+                        .copied()
+                        .fold(f32::MAX, f32::min)
+                };
+                let under = candidates
+                    .iter()
+                    .filter(|triangle| inside(triangle).is_finite())
+                    .max_by(|a, b| inside(a).total_cmp(&inside(b)));
+                // Nothing is left of a triangle between two close corners.
+                let Some(under) = under.filter(|under| inside(under) > 1e-3) else {
+                    skipped += 1;
+                    continue;
+                };
+                checked += 1;
+                for (vertex, river) in vertices.iter().zip(rivers) {
+                    let shares = shares(under, position(vertex));
+                    let seasons = under.map(|v| mesh.seasons[v as usize]);
+                    let at = |value: fn(&VertexSeason) -> Vec3| -> Vec3 {
+                        let values = seasons.iter().map(value).zip(shares);
+                        values.map(|(value, share)| value * share).sum()
+                    };
+                    let waves = at(|season| Vec3::from(season.waves));
+                    let gap = (waves - Vec3::from(river.waves)).amax();
+                    assert!(
+                        gap < 1e-3,
+                        "{name}: {gap} away from the ground at {vertex:?}"
+                    );
+                    let light = at(|season| Vec3::repeat(season.light));
+                    let lit = (ice.component_mul(&light) * 255.).map(|c| c.min(255.));
+                    for (actual, expected) in river.ice.iter().zip(lit.iter()) {
+                        let gap = (f32::from(*actual) - expected).abs();
+                        assert!(gap < 1.5, "{name}: ice {:?}, not {lit:?}", river.ice);
+                    }
+                    let [mean, with_sun, after_sun] = river.waves;
+                    crossed += usize::from((mean - FREEZING).abs() < with_sun.hypot(after_sun));
+                }
+                in_lakes += usize::from(water[under[0] as usize]);
+            }
+        }
+        println!(
+            "{crossed} points freeze and thaw, {in_lakes} triangles in lakes, {skipped} empty"
+        );
+        assert!(crossed > 1000 && in_lakes > 50);
+        assert!(
+            skipped * 50 < checked,
+            "{skipped} not checked, {checked} checked"
+        );
+    }
+
+    #[test]
+    fn the_width_of_a_river_follows_its_rain() {
+        let corner = |downhill, river_flow, flow_gap| math::graph::Corner {
+            downhill,
+            river_flow,
+            flow_gap,
+            ..math::graph::Corner::default()
+        };
+        let widths = |corners: Vec<math::graph::Corner>| {
+            let graph = MapGraph {
+                corners,
+                regions: vec![],
+                plates: vec![],
+                volcanoes: vec![],
+                currents: vec![],
+            };
+            super::seasonal_widths(&graph, 1.)
+        };
+        let assert_near = |actual: &[[f32; 2]], expected: &[[f32; 2]]| {
+            assert_eq!(actual.len(), expected.len());
+            let gaps = actual.iter().flatten().zip(expected.iter().flatten());
+            let widest = gaps.map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+            assert!(widest < 1e-5, "{actual:?}, not {expected:?}");
+        };
+        // Without any season, then half of the way, all of it, and no further.
+        for (gap, expected) in [
+            (0., [1., 1.]),
+            (0.175, [1.25, 0.775]),
+            (0.35, [1.5, 0.55]),
+            (0.7, [1.5, 0.55]),
+            (-0.35, [0.55, 1.5]),
+        ] {
+            let chain = vec![corner(Some(1), 1, gap), corner(None, 1, gap)];
+            assert_near(&widths(chain), &[expected; 2]);
+        }
+        // The rivers of corners 0 and 1 have opposite seasons, and meet at corner 2. Corners 2 and 3
+        // have the season of corner 1 and twice the width of corner 0: in their dry season, they
+        // are as wide as corner 0, then in its wet one. No river flows through corner 4, which
+        // changes nothing.
+        let rivers = vec![
+            corner(Some(2), 1, 0.35),
+            corner(Some(2), 3, -0.35),
+            corner(Some(3), 4, -0.35),
+            corner(None, 4, -0.35),
+            corner(Some(2), 0, 0.35),
+        ];
+        let least = 1.5 / 2.;
+        let own = [0.55, 1.5];
+        let met = [least, 1.5];
+        assert_near(&widths(rivers), &[[1.5, 0.55], own, met, met, [1.5, 0.55]]);
+    }
+
+    #[test]
+    fn a_river_is_never_thinner_than_those_that_flow_into_it() {
+        let (mut meetings, mut raised, mut narrow, mut smooth) = (0, 0, 0, 0);
+        for map in RAINY_PLANETS.iter() {
+            let (name, graph, cell_side) = (name(map), map.graph(), map.cell_side());
+            let widths = super::seasonal_widths(graph, cell_side);
+            let base = |c: usize| river_width(graph.corners[c].river_flow, cell_side);
+            let flows = |c: &usize| graph.corners[*c].river_flow > 0;
+            // As wide as the widest of all the places upstream, that one included.
+            let mut expected = vec![[0f32; 2]; widths.len()];
+            for first in (0..widths.len()).filter(flows) {
+                let gap = (graph.corners[first].flow_gap / 0.35).clamp(-1., 1.);
+                let own = [gap, -gap].map(|g| if g < 0. { 1. + 0.45 * g } else { 1. + 0.5 * g });
+                let mut next = Some(first);
+                while let Some(c) = next {
+                    expected[c] = [0, 1].map(|i| expected[c][i].max(own[i] * base(first)));
+                    next = graph.corners[c].downhill;
+                }
+                raised += usize::from(expected[first][0] > own[0] * base(first) + 1e-3);
+            }
+            for c in (0..widths.len()).filter(flows) {
+                for i in [0, 1] {
+                    let gap = widths[c][i] * base(c) - expected[c][i];
+                    assert!(gap.abs() < 1e-4, "{name}: {gap} at {c}");
+                }
+            }
+
+            // And as they are drawn, in the cells on both sides of each place a river goes
+            // through: the last width of what comes, then the first one of what leaves.
+            let globe = super::Globe::new(EdgeLines::new(map), map.settings().sea_level);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
+            // The middle of the river and its site tell a place from the others.
+            let count = 6 * segments(map) + 6;
+            let mut starts: HashMap<([u32; 3], usize), [f32; 3]> = HashMap::new();
+            let mut ends = vec![];
+            let mut banks = mesh.layers.chunks(count).zip(mesh.rivers.chunks(count));
+            let suns = [1., 0.4, -1.];
+            for (id, corner) in graph.corners.iter().enumerate().filter(|(id, _)| flows(id)) {
+                let Some(next) = corner.downhill else {
+                    continue;
+                };
+                let other = &graph.corners[next];
+                for &region in corner.touches.iter().filter(|r| other.touches.contains(r)) {
+                    let (vertices, rivers) = banks.next().unwrap();
+                    // Its points towards the site: the third one and the last one of each segment.
+                    let widths_at = |place: Vec3| {
+                        let towards = [2, 5].into_iter().flat_map(|i| (i..count - 6).step_by(6));
+                        let mut found = towards
+                            .filter(|&v| (Vec3::from(rivers[v].middle) - place).norm() < 1e-6);
+                        let v = found.next().unwrap();
+                        let whole = (position(&vertices[v]) - Vec3::from(rivers[v].middle)).norm();
+                        suns.map(|sun| whole * width_at(rivers[v].widths, sun))
+                    };
+                    let [start, end] = [id, next].map(|c| widths_at(globe.corners[c]));
+                    // It gets no thinner on its way to a confluence, unless it fills its cell on
+                    // that solstice: the widths of the other dates are between those.
+                    let whole = (globe.sites[region] - globe.corners[next]).norm();
+                    for i in [0, 2] {
+                        let (start, end) = (start[i], end[i]);
+                        assert!(
+                            end > start.min(whole) - 1e-4,
+                            "{name}: from {start} to {end} between {id} and {next}"
+                        );
+                    }
+                    starts.insert((bits(globe.corners[id]), region), start);
+                    ends.push((id, next, region, end));
+                    narrow += usize::from(rivers[2].widths.iter().any(|&width| width < 0.7));
+                }
+            }
+            assert!(banks.next().is_none(), "{name}");
+            for (id, next, region, end) in ends {
+                let Some(start) = starts.get(&(bits(globe.corners[next]), region)) else {
+                    continue;
+                };
+                let alone = graph.corners[id].river_flow == graph.corners[next].river_flow;
+                for (end, start) in end.into_iter().zip(start) {
+                    assert!(
+                        *start > end - 1e-4,
+                        "{name}: from {end} to {start} at {next}"
+                    );
+                    // Nothing jumps where no other river comes.
+                    assert!(
+                        !alone || *start < end + 1e-4,
+                        "{name}: {end}, {start} at {next}"
+                    );
+                }
+                meetings += usize::from(!alone);
+                smooth += usize::from(alone);
+            }
+        }
+        println!("{meetings} meetings, {smooth} other places, {raised} raised, {narrow} narrow");
+        assert!(meetings > 50 && smooth > 1000 && raised > 50 && narrow > 200);
+    }
+
+    #[test]
+    fn the_rivers_lie_on_the_globe_all_year_and_never_dry_up() {
+        let mut changed = 0;
+        for map in RAINY_PLANETS.iter() {
+            let name = name(map);
+            let mesh = MapMesh::new(map, Look::new(View::Biomes, true));
+            let ground = Surface::new(&mesh.ground.unrolled());
+            for sun in [-1., 0.5, 1.] {
+                let moved = mesh.layers.iter().zip(&mesh.rivers).map(|(vertex, river)| {
+                    let middle = Vec3::from(river.middle);
+                    let width = width_at(river.widths, sun);
+                    changed += usize::from((width - 1.).abs() > 0.1);
+                    // Half as wide as over the year at least, and never wider than wanted.
+                    assert!((0.5..1.51).contains(&width), "{name}: {width}");
+                    middle + (position(vertex) - middle) * width
+                });
+                let moved: Vec<_> = moved.collect();
+                for triangle in moved.chunks(3) {
+                    // Past the site of its cell, it would leave the ground.
+                    ground.assert_holds(triangle, &format!("{name}, {sun}: river"));
+                }
+            }
+        }
+        assert!(changed > 10_000, "{changed} points moved");
+    }
+
+    #[test]
+    fn a_river_stops_at_the_site_of_its_cells() {
+        let mut full = 0;
+        for map in RAINY_PLANETS.iter() {
+            let globe = super::Globe::new(EdgeLines::new(map), map.settings().sea_level);
+            for point in globe.river_points(map.cell_side()) {
+                for width in point.widths {
+                    let reached = point.ratio * width;
+                    assert!(reached < 1. + 1e-6, "{}: {reached}", name(map));
+                    full += usize::from(reached > 0.999);
+                }
+            }
+        }
+        assert!(full > 100, "{full} points at a site");
+    }
+
+    #[test]
+    fn the_rivers_keep_their_width_without_seasons() {
+        for (tilt, wind) in [(0., 0.7), (23., 0.)] {
+            let settings = MapSettings {
+                tilt,
+                wind,
+                ..*RAINY_PLANETS[0].settings()
+            };
+            let boundary = Boundary::from_top_left(Vec2::new(-32., 32.), 64., 64.);
+            let map = new_map(boundary, settings);
+            let rivers = MapMesh::new(&map, Look::new(View::Biomes, true)).rivers;
+            assert!(!rivers.is_empty());
+            let still = rivers.iter().all(|river| river.widths == [1.; 2]);
+            assert!(still, "tilt {tilt}, wind {wind}");
+        }
     }
 
     #[test]

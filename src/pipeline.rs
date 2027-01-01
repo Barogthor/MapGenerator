@@ -8,6 +8,7 @@ use glium::uniforms::{SamplerBehavior, SamplerWrapFunction, UniformValue};
 use glium::{
     Display, DrawError, DrawParameters, Frame, IndexBuffer, Program, Surface, VertexBuffer,
 };
+use math::biomes::FRESH_WATER_COLOR;
 use math::climate::{sun_of, FREEZING, MELTING, TEMPERATURE_SCALE};
 use math::glm::Vec3;
 use math::map::MapShape;
@@ -17,7 +18,7 @@ use math::wind::PlanetWinds;
 use crate::globe;
 use crate::mesh::{IndexedMesh, MapColors, MapMesh, WindMesh};
 use crate::view::{temperature_gradient, View};
-use crate::{UniformStorage, VertexColor, VertexSeason, VertexWind};
+use crate::{UniformStorage, VertexColor, VertexRiver, VertexSeason, VertexWind};
 
 /// Vertices on the graphics card, with the indices of the shapes drawn from them when
 /// they share their vertices.
@@ -263,6 +264,21 @@ impl SeasonPipeline {
     ) -> Result<(), DrawError> {
         // Without this, the graphics card would read past the shorter one.
         assert_eq!(ground.0.vertexes.len(), self.vertexes.len());
+        frame.draw(
+            (&ground.0.vertexes, &self.vertexes),
+            ground.0.indices(),
+            &self.program,
+            &self.uniforms((view, date), uniforms),
+            draw_parameters,
+        )
+    }
+
+    /// The `uniforms`, with those of a `View` at a `date: f32` of the year.
+    fn uniforms<'a>(
+        &'a self,
+        (view, date): (View, f32),
+        uniforms: &UniformStorage<'a>,
+    ) -> UniformStorage<'a> {
         let clamped = SamplerBehavior {
             wrap_function: (
                 SamplerWrapFunction::Clamp,
@@ -285,9 +301,57 @@ impl SeasonPipeline {
             "gradient",
             UniformValue::Texture1d(&self.gradient, Some(clamped)),
         );
+        uniforms
+    }
+}
+
+/// Draws the rivers of a planet at a date of the year, in the view of the biomes: they freeze like
+/// the ground, and their width follows the rain. Another date sends the graphics card nothing else.
+pub struct RiverPipeline {
+    /// What each vertex of the rivers follows over the year, in the same order.
+    vertexes: VertexBuffer<VertexRiver>,
+    program: Program,
+}
+
+impl RiverPipeline {
+    /// Builds the pipeline of the rivers, without any vertex yet.
+    pub fn new(display: &Display<impl SurfaceTypeTrait + ResizeableSurface>) -> Self {
+        let vertex_src = include_str!("../resources/shaders/river.vs.glsl");
+        // They freeze as the ground does: with its shader.
+        let frag_src = include_str!("../resources/shaders/season.fs.glsl");
+        Self {
+            vertexes: VertexBuffer::empty(display, 0).expect("failed to build a vertex buffer"),
+            program: Program::from_source(display, vertex_src, frag_src, None).unwrap(),
+        }
+    }
+
+    /// Replaces what the rivers follow by `data: &[VertexRiver]`, one per vertex.
+    pub fn update_vertexes(
+        &mut self,
+        display: &Display<impl SurfaceTypeTrait + ResizeableSurface>,
+        data: &[VertexRiver],
+    ) {
+        self.vertexes = VertexBuffer::new(display, data).expect("failed to build a vertex buffer");
+    }
+
+    /// Draws the triangles of the `layers: &RegionPipeline` of a planet, which are its rivers, on a
+    /// `Frame`, at a `date: f32` of the year. What the ground follows comes from `seasons:
+    /// &SeasonPipeline`. Both must come from the same `MapMesh`.
+    pub fn draw(
+        &self,
+        (layers, seasons): (&RegionPipeline, &SeasonPipeline),
+        date: f32,
+        frame: &mut Frame,
+        uniforms: &UniformStorage,
+        draw_parameters: &DrawParameters<'_>,
+    ) -> Result<(), DrawError> {
+        // Without this, the graphics card would read past the shorter one.
+        assert_eq!(layers.0.vertexes.len(), self.vertexes.len());
+        let mut uniforms = seasons.uniforms((View::Biomes, date), uniforms);
+        uniforms.add("water", UniformValue::Vec3(FRESH_WATER_COLOR.into()));
         frame.draw(
-            (&ground.0.vertexes, &self.vertexes),
-            ground.0.indices(),
+            (&layers.0.vertexes, &self.vertexes),
+            layers.0.indices(),
             &self.program,
             &uniforms,
             draw_parameters,
@@ -391,6 +455,7 @@ pub struct MapPipelines {
     pub ground: RegionPipeline,
     pub seasons: SeasonPipeline,
     pub layers: RegionPipeline,
+    pub rivers: RiverPipeline,
     pub sites: SitePipeline,
     pub outlines: WirePipeline,
     pub winds: WindPipeline,
@@ -403,6 +468,7 @@ impl MapPipelines {
             ground: RegionPipeline::new(display),
             seasons: SeasonPipeline::new(display),
             layers: RegionPipeline::new(display),
+            rivers: RiverPipeline::new(display),
             sites: SitePipeline::new(display),
             outlines: WirePipeline::new(display),
             winds: WindPipeline::new(display),
@@ -421,6 +487,7 @@ impl MapPipelines {
         self.outlines.update_indexed(display, &mesh.outlines);
         self.winds.update(display, &mesh.winds);
         self.seasons.update_vertexes(display, &mesh.seasons);
+        self.rivers.update_vertexes(display, &mesh.rivers);
     }
 
     /// Sends what another view changes in the `MapMesh` already there: the rest stays
@@ -451,6 +518,27 @@ impl MapPipelines {
                     .draw(&self.ground, seen, frame, uniforms, draw_parameters)
             }
             false => self.ground.draw(frame, uniforms, draw_parameters),
+        }
+    }
+
+    /// Draws the layers of a map on a `Frame`, like `draw_ground`: the rivers of a planet follow
+    /// the seasons in the view of the biomes. In that of the temperature they stay as they are: their
+    /// ice would hardly show among the colors of the cold.
+    pub fn draw_layers(
+        &self,
+        shape: MapShape,
+        (view, date): (View, f32),
+        frame: &mut Frame,
+        uniforms: &UniformStorage,
+        draw_parameters: &DrawParameters<'_>,
+    ) -> Result<(), DrawError> {
+        match view == View::Biomes && view.follows_seasons(shape) {
+            true => {
+                let drawn = (&self.layers, &self.seasons);
+                self.rivers
+                    .draw(drawn, date, frame, uniforms, draw_parameters)
+            }
+            false => self.layers.draw(frame, uniforms, draw_parameters),
         }
     }
 }
