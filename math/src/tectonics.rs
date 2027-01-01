@@ -108,7 +108,7 @@ fn crust_thicknesses(
             region_growth(region, fronts, noise)
         });
         for _ in 0..iterations {
-            grow(graph, &mut thicknesses, &growths, wear);
+            grow(graph, &mut thicknesses, &normal, &growths, wear);
         }
     }
     thicknesses
@@ -130,14 +130,12 @@ fn epoch_iterations(iterations: u32, epochs: u32) -> impl Iterator<Item = u32> {
 }
 
 /// One iteration: every crust thickens or thins by its growth, in km, the `wear: f32`
-/// lowers what stands above the normal thickness, then what exceeds the cap spreads.
-fn grow(graph: &MapGraph, thicknesses: &mut [f32], growths: &[f32], wear: f32) {
+/// lowers what stands above the `normal: &[f32]` thickness, then what exceeds the cap spreads.
+fn grow(graph: &MapGraph, thicknesses: &mut [f32], normal: &[f32], growths: &[f32], wear: f32) {
     /// Thickness of the continents that a rift tends to, in km.
     const MIN_THICKNESS: f32 = 18.;
 
-    let regions = graph.regions.iter().zip(growths);
-    for ((region, growth), thickness) in regions.zip(thicknesses.iter_mut()) {
-        let normal = normal_thickness(region);
+    for ((thickness, normal), growth) in thicknesses.iter_mut().zip(normal).zip(growths) {
         let grown = if *growth < 0. {
             let left = (*thickness - MIN_THICKNESS) / (CONTINENT_THICKNESS - MIN_THICKNESS);
             // An old range collapses in a rift: each km above the normal adds to the thinning.
@@ -1122,8 +1120,9 @@ mod tests {
     fn a_full_continent_stops_growing() {
         let (graph, _) = crash(&generate(small(1)), 6.);
         let growths: Vec<_> = graph.regions.iter().map(|_| 3.).collect();
-        let mut thicknesses: Vec<_> = graph.regions.iter().map(normal_thickness).collect();
-        (0..30).for_each(|_| grow(&graph, &mut thicknesses, &growths, 0.));
+        let normal: Vec<_> = graph.regions.iter().map(normal_thickness).collect();
+        let mut thicknesses = normal.clone();
+        (0..30).for_each(|_| grow(&graph, &mut thicknesses, &normal, &growths, 0.));
         assert!(graph.regions.iter().filter(|r| r.continental).count() > 80);
         // Neither do the arcs grow any more, nor flow over the continents.
         assert!(thicknesses.iter().all(|&t| t == 70.));
