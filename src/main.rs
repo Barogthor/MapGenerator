@@ -266,19 +266,20 @@ impl App {
         let shape = context.map.settings().shape;
         let seen = (context.drawn.view, context.ui_state.date);
         let params = relief_ground_params();
-        context
-            .pipelines
+        let pipelines = &context.pipelines;
+        pipelines
             .draw_ground(shape, seen, frame, uniforms, &params)
             .unwrap();
         let params = relief_layer_params();
         self.draw_marks(frame, uniforms, &params);
-        let pipelines = &context.pipelines;
         pipelines
             .draw_layers(shape, seen, frame, uniforms, &params)
             .unwrap();
         if context.ui_state.show_winds {
-            let winds = &context.pipelines.winds;
-            winds.draw(seen, frame, uniforms, &params).unwrap();
+            pipelines
+                .winds
+                .draw(seen, frame, uniforms, &params)
+                .unwrap();
         }
     }
 
