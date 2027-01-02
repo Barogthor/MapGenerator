@@ -22,14 +22,15 @@ uniform bool temperatures;
 uniform sampler1D gradient;
 uniform vec2 scale;
 // Whether the night falls on the side away from the `star`, whose direction comes from the center of
-// the planet, and what the night leaves of the colors, see `Daylight`.
+// the planet.
 uniform bool night_falls;
 uniform vec3 star;
-uniform vec3 night;
 
 // Height of the star, as the sine of its angle over the horizon, from which the day is whole. The
 // night is, as far under it.
 const float TWILIGHT = 0.22;
+// What the night leaves of the red, the green and the blue of the day.
+const vec3 NIGHT = vec3(0.38, 0.43, 0.56);
 
 void main() {
     vec3 color;
@@ -45,7 +46,7 @@ void main() {
     color = min(color * oLight, 1.0);
     if (night_falls) {
         float day = smoothstep(-TWILIGHT, TWILIGHT, dot(normalize(oPlace), star));
-        color *= mix(night, vec3(1.0), day);
+        color *= mix(NIGHT, vec3(1.0), day);
     }
     FragColor = vec4(color, 1.0);
 }

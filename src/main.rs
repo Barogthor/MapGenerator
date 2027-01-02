@@ -14,10 +14,11 @@ use math::glm::Vec2;
 use math::map::{new_map, Map, MapShape};
 use math::{float_eq, Boundary, Transform};
 use std::sync::Arc;
+use std::time::Instant;
 use ui::{Binding, Gesture, Input};
 use MapGenerator::background::{Built, Drawing, Job, Work, Worker};
 use MapGenerator::camera::{MapCamera, OrbitCamera, PlanetCamera};
-use MapGenerator::daylight::{Daylight, FollowingSun, ASIDE};
+use MapGenerator::daylight::{add_daylight, Star};
 use MapGenerator::mesh::MapMesh;
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::tick::{
@@ -70,6 +71,7 @@ fn main() {
     pipelines.upload(&display, &mesh);
 
     let camera = MapCamera::default();
+    let planet = PlanetCamera::default();
     // let (mut w, mut h) = (
     //     display.get_framebuffer_dimensions().0,
     //     display.get_framebuffer_dimensions().1,
@@ -80,8 +82,9 @@ fn main() {
         input,
         camera,
         orbit: OrbitCamera::default(),
-        planet: PlanetCamera::default(),
-        sun: FollowingSun::default(),
+        star: Star::beside(&planet),
+        star_moved: Instant::now(),
+        planet,
         turning: None,
         drawn: look,
         ui_state: state,
@@ -112,8 +115,10 @@ struct AppContext {
     orbit: OrbitCamera,
     /// Camera of a planet, always shown as a globe.
     planet: PlanetCamera,
-    /// Star of the planet, when it follows the camera.
-    sun: FollowingSun,
+    /// Star of a planet, which follows its camera.
+    star: Star,
+    /// When the star last followed the camera.
+    star_moved: Instant,
     /// While the button turning the 3D view is held: whether it was pressed over the map.
     turning: Option<bool>,
     ui_state: State,
@@ -166,7 +171,7 @@ impl App {
             show_compass(egui_ctx, free, heading, drawn, next);
         });
 
-        self.move_sun();
+        self.move_star();
 
         let mut frame = self.display.draw();
         let bgc = {
@@ -189,12 +194,11 @@ impl App {
         uniforms.add("vp", vp.as_uniform_value());
         uniforms.add("model", model.as_uniform_value());
         let context = &self.context;
+        let state = &context.ui_state;
         let tilt = context.map.settings().tilt;
-        // The view on display, not one the worker has yet to draw.
-        let daylight = context
-            .ui_state
-            .daylight(context.drawn.view, context.sun, tilt);
-        Daylight::add_to(daylight, &mut uniforms);
+        let night_falls = state.night_falls(context.drawn.view);
+        let star = night_falls.then(|| context.star.direction(state.date, tilt));
+        add_daylight(star, &mut uniforms);
 
         if in_relief {
             self.draw_relief(&mut frame, &uniforms);
@@ -216,12 +220,14 @@ impl App {
         }
     }
 
-    /// Brings the star of the planet beside the camera, by the time elapsed since the previous frame.
-    fn move_sun(&mut self) {
+    /// Brings the star of the planet back beside the camera, by the time elapsed since it last did.
+    fn move_star(&mut self) {
         let context = &mut self.context;
-        let elapsed = context.frame_diagnostic.duration_since_frame_start();
-        let elapsed = elapsed.unwrap_or_default().min(LONGEST_STEP) as f32;
-        let late = context.sun.follow(context.planet.aside(ASIDE), elapsed);
+        // That of a whole frame, the wait for the screen included.
+        let elapsed = context.star_moved.elapsed().as_secs_f64();
+        context.star_moved = Instant::now();
+        let elapsed = elapsed.min(LONGEST_STEP) as f32;
+        let late = context.star.follow(&context.planet, elapsed);
         if late && context.on_globe() {
             self.window.request_redraw();
         }

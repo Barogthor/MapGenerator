@@ -922,6 +922,28 @@ mod tests {
     }
 
     #[test]
+    fn what_is_aside_shows_on_the_left() {
+        for turn in directions(40) {
+            let (mut camera, free, screen) = globe_camera(WINDOWS[0]);
+            camera.turn(3. * Vec2::new(turn.x, turn.y));
+            camera.turn(3. * Vec2::new(turn.z, turn.x));
+            let shown = |angle: f32| {
+                let place = camera.aside(angle);
+                assert!((place.norm() - 1.).abs() < 1e-5, "{turn:?}: {place:?}");
+                let facing = place.dot(&camera.system().pos.normalize());
+                assert!((facing - angle.cos()).abs() < 1e-5, "{turn:?}: {facing}");
+                let matrix = camera.view_projection().into();
+                project(&matrix, place * PLANET_RADIUS, screen).unwrap() - free.center()
+            };
+            assert!(shown(0.).length() < 1., "{turn:?}: {:?}", shown(0.));
+            for angle in [0.3, 1.] {
+                let off = shown(angle);
+                assert!(off.x < -50. && off.y.abs() < 1., "{turn:?}: {off:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_camera_reaches_every_point_of_the_planet() {
         let window = WINDOWS[0];
         let (start, free, screen) = globe_camera(window);

@@ -1,5 +1,4 @@
 use background::Work;
-use daylight::{Daylight, FollowingSun, Night, SunPath};
 use egui::{
     Color32, Context, Grid, Layout, Rect, ScrollArea, SidePanel, TopBottomPanel, Ui, Widget,
 };
@@ -269,9 +268,6 @@ pub struct State {
     /// Whether the night falls on a planet, in the view of the biomes: the legends of the others tell
     /// their colors.
     pub show_night: bool,
-    /// Trial of the night: which way the star goes, and how dark it gets.
-    pub sun_path: SunPath,
-    pub night: Night,
     /// What the colors of the map stand for.
     pub view: View,
     /// Whether the map is shown in relief (3D) or from above (2D).
@@ -304,8 +300,6 @@ impl Default for State {
             show_outlines: true,
             show_winds: false,
             show_night: true,
-            sun_path: SunPath::default(),
-            night: Night::default(),
             view: View::default(),
             in_relief: false,
             date: 0.,
@@ -349,12 +343,10 @@ impl State {
         self.shown == MapShape::Planet && view == View::Biomes
     }
 
-    /// Returns the `Daylight` of the map on display, generated with a `tilt: f32` and `drawn: View`,
-    /// from the star that follows the camera: `None` where the night does not fall.
-    pub fn daylight(&self, drawn: View, following: FollowingSun, tilt: f32) -> Option<Daylight> {
-        let sun = (self.sun_path, following);
-        (self.show_night && self.offers_night(drawn))
-            .then(|| Daylight::new(sun, self.night, self.date, tilt))
+    /// Tells whether the night falls on the map on display, as a `bool`. The `drawn: View` is the one it
+    /// is drawn in, which the one asked for replaces a little later.
+    pub fn night_falls(&self, drawn: View) -> bool {
+        self.show_night && self.offers_night(drawn)
     }
 
     /// Lets the year go by for `seconds: f32` when it is played, and starts another one at its
@@ -869,18 +861,6 @@ pub fn show_window(egui: &Context, state: &mut State) -> Rect {
             }
             ui.add(label("Seed"));
             ui.add(egui::Slider::new(&mut state.settings.seed, 1..=2u64.pow(16)).logarithmic(true));
-            // Trial: where no row is missing.
-            if state.show_night && state.offers_night(state.view) {
-                ui.separator();
-                ui.add(label("Sun"));
-                for path in [SunPath::Fixed, SunPath::Follows, SunPath::Turns] {
-                    ui.selectable_value(&mut state.sun_path, path, format!("{path:?}"));
-                }
-                ui.add(label("Darkness"));
-                for night in [Night::Light, Night::Dark] {
-                    ui.selectable_value(&mut state.night, night, format!("{night:?}"));
-                }
-            }
             if let Some(text) = work_label(state.work) {
                 ui.spinner();
                 ui.label(text);
@@ -1637,6 +1617,68 @@ mod tests {
             ..flat
         };
         assert!(!click(back, "Winds").show_winds);
+    }
+
+    #[test]
+    fn the_planet_offers_its_night() {
+        // Only on a planet, in the view of the biomes, whatever the shape asked for.
+        for shape in [MapShape::Flat, MapShape::Planet] {
+            for shown in [MapShape::Flat, MapShape::Planet] {
+                for view in View::offered(shown) {
+                    let mut state = State {
+                        shown,
+                        view,
+                        show_winds: true,
+                        ..State::default()
+                    };
+                    state.settings.shape = shape;
+                    let case = format!("{view:?}, {shown:?} shown, {shape:?} asked for");
+                    let offered = shown == MapShape::Planet && view == View::Biomes;
+                    assert!(state.show_night, "not ticked at first");
+                    assert_eq!(state.night_falls(view), offered, "{case}");
+                    let shapes = shapes_of(state);
+                    assert_eq!(height(&shapes, "Night").is_some(), offered, "{case}");
+                    if !offered {
+                        continue;
+                    }
+                    // Last on the row of the other boxes, and no wider than that of the views.
+                    let row = height(&shapes, "Show:").expect("no Show:");
+                    let right = |label: &str| {
+                        let text = shapes.iter().find(
+                            |shape| matches!(shape, Shape::Text(text) if text.galley.text() == label),
+                        );
+                        let text = text.unwrap_or_else(|| panic!("{case}: no {label}"));
+                        text.visual_bounding_rect().right()
+                    };
+                    let boxes = ["Sites", "Outlines", "Winds", "Night"];
+                    for label in boxes {
+                        let on = height(&shapes, label).expect(label);
+                        assert!((on - row).abs() < 4., "{case}: {label} on another row");
+                    }
+                    assert!(boxes.is_sorted_by(|a, b| right(a) < right(b)), "{case}");
+                    assert!(right("Night") <= right("Temperature"), "{case}: too wide");
+                }
+            }
+        }
+
+        // The box, and nothing else: no other map, no other drawing.
+        let planet = || State {
+            shown: MapShape::Planet,
+            ..State::default()
+        };
+        let day = click(planet(), "Night");
+        assert!(!day.show_night && !day.night_falls(View::Biomes));
+        assert!(!day.regenerate && day.settings == planet().settings);
+        assert!(day.show_outlines && !day.show_sites && !day.show_winds);
+        assert!(click(planet(), "Winds").show_night);
+        // Its value stays while another view is shown, then it is ticked the same way.
+        let day = click(click(day, "Elevation"), "Biomes");
+        assert!(!day.show_night, "the value is lost");
+        assert!(click(day, "Night").night_falls(View::Biomes));
+
+        // The view on display decides, until the one asked for is drawn.
+        let asked = click(planet(), "Temperature");
+        assert!(asked.night_falls(View::Biomes) && !asked.night_falls(View::Temperature));
     }
 
     #[test]
