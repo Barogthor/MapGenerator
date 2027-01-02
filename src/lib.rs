@@ -28,6 +28,7 @@ use view::{
 
 pub mod background;
 pub mod camera;
+pub mod daylight;
 pub mod edges;
 pub mod globe;
 pub mod mesh;
@@ -264,6 +265,9 @@ pub struct State {
     /// Whether the arrows of the wind are drawn over a planet: kept while a flat map, which
     /// has none, is shown.
     pub show_winds: bool,
+    /// Whether the night falls on a planet, in the view of the biomes: the legends of the others tell
+    /// their colors.
+    pub show_night: bool,
     /// What the colors of the map stand for.
     pub view: View,
     /// Whether the map is shown in relief (3D) or from above (2D).
@@ -295,6 +299,7 @@ impl Default for State {
             show_sites: false,
             show_outlines: true,
             show_winds: false,
+            show_night: true,
             view: View::default(),
             in_relief: false,
             date: 0.,
@@ -330,6 +335,18 @@ impl State {
     /// the default one.
     pub fn look(&self, shape: MapShape) -> Look {
         Look::new(self.view.on(shape), self.in_relief)
+    }
+
+    /// Tells whether the night may fall on the map on display in a `View`, as a `bool`: only on a
+    /// planet, in that of the biomes.
+    fn offers_night(&self, view: View) -> bool {
+        self.shown == MapShape::Planet && view == View::Biomes
+    }
+
+    /// Tells whether the night falls on the map on display, as a `bool`. The `drawn: View` is the one it
+    /// is drawn in, which the one asked for replaces a little later.
+    pub fn night_falls(&self, drawn: View) -> bool {
+        self.show_night && self.offers_night(drawn)
     }
 
     /// Lets the year go by for `seconds: f32` when it is played, and starts another one at its
@@ -564,6 +581,9 @@ fn show_widgets(ui: &mut Ui, state: &mut State) {
         ui.checkbox(&mut state.show_outlines, "Outlines");
         if state.shown == MapShape::Planet {
             ui.checkbox(&mut state.show_winds, "Winds");
+        }
+        if state.offers_night(state.view) {
+            ui.checkbox(&mut state.show_night, "Night");
         }
     });
     ui.end_row();
@@ -1597,6 +1617,68 @@ mod tests {
             ..flat
         };
         assert!(!click(back, "Winds").show_winds);
+    }
+
+    #[test]
+    fn the_planet_offers_its_night() {
+        // Only on a planet, in the view of the biomes, whatever the shape asked for.
+        for shape in [MapShape::Flat, MapShape::Planet] {
+            for shown in [MapShape::Flat, MapShape::Planet] {
+                for view in View::offered(shown) {
+                    let mut state = State {
+                        shown,
+                        view,
+                        show_winds: true,
+                        ..State::default()
+                    };
+                    state.settings.shape = shape;
+                    let case = format!("{view:?}, {shown:?} shown, {shape:?} asked for");
+                    let offered = shown == MapShape::Planet && view == View::Biomes;
+                    assert!(state.show_night, "not ticked at first");
+                    assert_eq!(state.night_falls(view), offered, "{case}");
+                    let shapes = shapes_of(state);
+                    assert_eq!(height(&shapes, "Night").is_some(), offered, "{case}");
+                    if !offered {
+                        continue;
+                    }
+                    // Last on the row of the other boxes, and no wider than that of the views.
+                    let row = height(&shapes, "Show:").expect("no Show:");
+                    let right = |label: &str| {
+                        let text = shapes.iter().find(
+                            |shape| matches!(shape, Shape::Text(text) if text.galley.text() == label),
+                        );
+                        let text = text.unwrap_or_else(|| panic!("{case}: no {label}"));
+                        text.visual_bounding_rect().right()
+                    };
+                    let boxes = ["Sites", "Outlines", "Winds", "Night"];
+                    for label in boxes {
+                        let on = height(&shapes, label).expect(label);
+                        assert!((on - row).abs() < 4., "{case}: {label} on another row");
+                    }
+                    assert!(boxes.is_sorted_by(|a, b| right(a) < right(b)), "{case}");
+                    assert!(right("Night") <= right("Temperature"), "{case}: too wide");
+                }
+            }
+        }
+
+        // The box, and nothing else: no other map, no other drawing.
+        let planet = || State {
+            shown: MapShape::Planet,
+            ..State::default()
+        };
+        let day = click(planet(), "Night");
+        assert!(!day.show_night && !day.night_falls(View::Biomes));
+        assert!(!day.regenerate && day.settings == planet().settings);
+        assert!(day.show_outlines && !day.show_sites && !day.show_winds);
+        assert!(click(planet(), "Winds").show_night);
+        // It stays unticked through another view, until it is ticked again.
+        let day = click(click(day, "Elevation"), "Biomes");
+        assert!(!day.show_night, "ticked by another view");
+        assert!(click(day, "Night").night_falls(View::Biomes));
+
+        // The view on display decides, until the one asked for is drawn.
+        let asked = click(planet(), "Temperature");
+        assert!(asked.night_falls(View::Biomes) && !asked.night_falls(View::Temperature));
     }
 
     #[test]

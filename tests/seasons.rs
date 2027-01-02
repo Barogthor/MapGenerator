@@ -1,6 +1,6 @@
-//! Checks that the shaders of the seasons, of the rivers and of the wind give the colors worked out here, in a
-//! hidden window: it needs a graphics card. They are drawn as in the application, by
-//! `MapPipelines`.
+//! Checks that the shaders of the seasons, of the night, of the rivers and of the wind give the colors
+//! worked out here, in a hidden window: it needs a graphics card. They are drawn as in the
+//! application, by `MapPipelines`.
 
 use glium::backend::glutin::SimpleWindowBuilder;
 use glium::glutin::surface::WindowSurface;
@@ -17,6 +17,7 @@ use math::graph::Region;
 use math::map::{MapSettings, MapShape};
 use math::sphere::PLANET_RADIUS;
 use math::wind::PlanetWinds;
+use MapGenerator::daylight::add_daylight;
 use MapGenerator::mesh::{IndexedMesh, MapColors, MapMesh, WindMesh};
 use MapGenerator::pipeline::MapPipelines;
 use MapGenerator::view::{temperature_color, View};
@@ -407,6 +408,80 @@ fn check_rivers(
     println!("the shader has the rivers of the seasons");
 }
 
+/// Checks the night over what `draw` draws from the uniforms in a view and on a date, the center of the
+/// planet being in the middle of the window: each pixel from its color in the day.
+fn check_night(
+    display: &Display<WindowSurface>,
+    layer: &str,
+    draw: impl Fn(&mut glium::Frame, &UniformStorage, MapShape, (View, f32)),
+) {
+    let side = CELLS * PIXELS;
+    let identity = [0, 1, 2, 3].map(|i| [0, 1, 2, 3].map(|j| if i == j { 1f32 } else { 0. }));
+    let image = |star: Option<Vec3>, shape, seen| {
+        let mut uniforms = UniformStorage::default();
+        uniforms.add("vp", identity.as_uniform_value());
+        uniforms.add("model", identity.as_uniform_value());
+        add_daylight(star, &mut uniforms);
+        pixels(display, |frame| draw(frame, &uniforms, shape, seen))
+    };
+    let stars = [
+        // In the plane of the window: from the whole day to the whole night across it.
+        vec3(0.8, 0.6, 0.),
+        vec3(-0.28, 0.96, 0.),
+        // Over a pole: the same twilight everywhere.
+        vec3(0., 0., 1.),
+        vec3(0.48, -0.36, -0.8),
+    ];
+    for date in [0., 0.25, 0.65] {
+        let seen = (View::Biomes, date);
+        let day = image(None, MapShape::Planet, seen);
+        for star in stars {
+            let night = image(Some(star), MapShape::Planet, seen);
+            let (mut whole, mut twilight, mut dark) = (0, 0, 0);
+            for (id, (actual, day)) in night.iter().zip(&day).enumerate() {
+                let at = |pixel: usize| 2. * (pixel as f32 + 0.5) / side as f32 - 1.;
+                let (x, y) = (at(id % side), at(id / side));
+                // From -1 right under the ground to 1 right over it: the sizes are those of the design.
+                let height = (x * star.x + y * star.y) / x.hypot(y);
+                let risen = ((height + 0.22) / 0.44).clamp(0., 1.);
+                let light = risen * risen * (3. - 2. * risen);
+                // What is left where nothing is drawn says nothing of the light.
+                if *day != [0; 3] {
+                    match light {
+                        1. => whole += 1,
+                        0. => dark += 1,
+                        _ => twilight += 1,
+                    }
+                }
+                for (i, left) in [0.38, 0.43, 0.56].into_iter().enumerate() {
+                    let expected = f32::from(day[i]) * (left + light * (1. - left));
+                    let gap = (f32::from(actual[i]) - expected).abs();
+                    assert!(
+                        gap <= 1.1,
+                        "{layer}, {date}, {star:?}, pixel {id}: {actual:?} from {day:?}"
+                    );
+                }
+            }
+            println!("{layer}, {date}: {whole} pixels in the day, {twilight} in the twilight, {dark} dark");
+            let across = star.z == 0.;
+            assert!(twilight > 1000 && (!across || whole.min(dark) > 1000));
+        }
+        // No night is left once the box is unticked.
+        assert!(image(None, MapShape::Planet, seen) == day, "{layer}");
+        // The maps and the views without any season know nothing of the star.
+        for (shape, view) in [
+            (MapShape::Flat, View::Biomes),
+            (MapShape::Planet, View::Elevation),
+            (MapShape::Planet, View::Plates),
+        ] {
+            let seen = (view, date);
+            let same = image(Some(stars[0]), shape, seen) == image(None, shape, seen);
+            assert!(same, "{layer}: a night over {shape:?}, {view:?}");
+        }
+    }
+    println!("the shader has the night over the {layer}");
+}
+
 fn main() {
     let event_loop = EventLoop::builder().build().unwrap();
     let side = (CELLS * PIXELS) as u32;
@@ -422,6 +497,8 @@ fn main() {
     let mut uniforms = UniformStorage::default();
     uniforms.add("vp", identity.as_uniform_value());
     uniforms.add("model", identity.as_uniform_value());
+    // The shaders keep the last star they were given.
+    add_daylight(None, &mut uniforms);
 
     let cells: Vec<_> = (1..=CELLS * CELLS).map(Cell::new).collect();
     let seasons = cells.iter().flat_map(|cell| {
@@ -507,7 +584,18 @@ fn main() {
         }
     }
     println!("the shader has the colors of the seasons");
+    check_night(&display, "ground", |frame, uniforms, shape, seen| {
+        pipelines
+            .draw_ground(shape, seen, frame, uniforms, &draw_params())
+            .unwrap();
+    });
     check_rivers(&display, &mut pipelines, &uniforms);
+    // The rivers that `check_rivers` has left on the graphics card.
+    check_night(&display, "rivers", |frame, uniforms, shape, seen| {
+        pipelines
+            .draw_layers(shape, seen, frame, uniforms, &draw_params())
+            .unwrap();
+    });
     check_winds(&display, &pipelines, &mesh.winds);
     // Another planet takes the place of the first one.
     let other = wind_mesh(0.);

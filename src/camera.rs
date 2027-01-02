@@ -427,6 +427,12 @@ impl PlanetCamera {
         }
     }
 
+    /// Returns the direction of the middle of the view from the center of the planet, then that of the
+    /// top of the view, as a `[Vec3; 2]` of length 1.
+    pub fn gaze(&self) -> [Vec3; 2] {
+        [self.towards_eye, self.up]
+    }
+
     /// Returns the view and projection matrix, as a `RawMat4`.
     pub fn view_projection(&self) -> RawMat4 {
         // Slides the image to the free area, without changing the perspective.
