@@ -26,8 +26,8 @@ uniform vec2 scale;
 uniform bool night_falls;
 uniform vec3 star;
 
-// Height of the star, as the sine of its angle over the horizon, from which the day is whole. The
-// night is, as far under it.
+// Sine of the height of the star over the horizon from which the day is whole: the night is whole
+// from as far under the horizon.
 const float TWILIGHT = 0.22;
 // What the night leaves of the red, the green and the blue of the day.
 const vec3 NIGHT = vec3(0.38, 0.43, 0.56);

@@ -1,5 +1,5 @@
 //! Day and night over a planet: where its star is, then the shader of the ground and of the rivers
-//! darkens the side away from it, see `season.fs`. Only the view of the biomes has a night.
+//! darkens the side away from it, see `season.fs.glsl`. Only the view of the biomes has a night.
 
 use glium::uniforms::UniformValue;
 use math::climate::sun_of;
@@ -67,6 +67,9 @@ pub fn add_daylight(star: Option<Vec3>, uniforms: &mut UniformStorage) {
 mod tests {
     use super::*;
     use math::glm::{vec2, Vec2};
+    use std::f32::consts::FRAC_1_SQRT_2;
+
+    // The sizes below are those of the design: 62 degrees aside, 3 radians per second.
 
     /// Time of a frame, in seconds.
     const FRAME: f32 = 1. / 60.;
@@ -85,10 +88,10 @@ mod tests {
             // between, as the cosine of an eighth of a turn.
             for (date, share) in [
                 (0., -1.),
-                (0.125, -0.707_107),
+                (0.125, -FRAC_1_SQRT_2),
                 (0.25, 0.),
                 (0.5, 1.),
-                (0.625, 0.707_107),
+                (0.625, FRAC_1_SQRT_2),
                 (0.75, 0.),
                 (1., -1.),
             ] {
@@ -161,7 +164,7 @@ mod tests {
             // Where the view is on its side, there is a jump to avoid.
             assert_eq!(asked > 170., jumps, "{way}: {asked}");
 
-            // Once the camera stops, the star comes back beside it within a turn at its speed.
+            // Once the camera stops, the star comes back beside it within half a turn at its speed.
             let frames = (0..).take_while(|_| star.follow(&camera, FRAME)).count();
             assert!(frames <= 64, "{way}: {frames} frames late");
             let left = angle(

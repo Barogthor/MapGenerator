@@ -412,7 +412,7 @@ fn check_rivers(
 /// planet being in the middle of the window: each pixel from its color in the day.
 fn check_night(
     display: &Display<WindowSurface>,
-    drawn: &str,
+    layer: &str,
     draw: impl Fn(&mut glium::Frame, &UniformStorage, MapShape, (View, f32)),
 ) {
     let side = CELLS * PIXELS;
@@ -425,7 +425,7 @@ fn check_night(
         pixels(display, |frame| draw(frame, &uniforms, shape, seen))
     };
     let stars = [
-        // Over the window, then aside from it: all the twilight, and the whole day and night.
+        // In the plane of the window: from the whole day to the whole night across it.
         vec3(0.8, 0.6, 0.),
         vec3(-0.28, 0.96, 0.),
         // Over a pole: the same twilight everywhere.
@@ -458,16 +458,16 @@ fn check_night(
                     let gap = (f32::from(actual[i]) - expected).abs();
                     assert!(
                         gap <= 1.1,
-                        "{drawn}, {date}, {star:?}, pixel {id}: {actual:?} from {day:?}"
+                        "{layer}, {date}, {star:?}, pixel {id}: {actual:?} from {day:?}"
                     );
                 }
             }
-            println!("{drawn}, {date}: {whole} pixels in the day, {twilight} in the twilight, {dark} dark");
-            let everything = star.z == 0.;
-            assert!(twilight > 1000 && (!everything || whole.min(dark) > 1000));
+            println!("{layer}, {date}: {whole} pixels in the day, {twilight} in the twilight, {dark} dark");
+            let across = star.z == 0.;
+            assert!(twilight > 1000 && (!across || whole.min(dark) > 1000));
         }
         // No night is left once the box is unticked.
-        assert!(image(None, MapShape::Planet, seen) == day, "{drawn}");
+        assert!(image(None, MapShape::Planet, seen) == day, "{layer}");
         // The maps and the views without any season know nothing of the star.
         for (shape, view) in [
             (MapShape::Flat, View::Biomes),
@@ -476,10 +476,10 @@ fn check_night(
         ] {
             let seen = (view, date);
             let same = image(Some(stars[0]), shape, seen) == image(None, shape, seen);
-            assert!(same, "{drawn}: a night over {shape:?}, {view:?}");
+            assert!(same, "{layer}: a night over {shape:?}, {view:?}");
         }
     }
-    println!("the shader has the night over the {drawn}");
+    println!("the shader has the night over the {layer}");
 }
 
 fn main() {
@@ -590,7 +590,7 @@ fn main() {
             .unwrap();
     });
     check_rivers(&display, &mut pipelines, &uniforms);
-    // Those of `check_rivers`, as wide as on each date.
+    // The rivers that `check_rivers` has left on the graphics card.
     check_night(&display, "rivers", |frame, uniforms, shape, seen| {
         pipelines
             .draw_layers(shape, seen, frame, uniforms, &draw_params())

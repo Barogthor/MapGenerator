@@ -1671,9 +1671,9 @@ mod tests {
         assert!(!day.regenerate && day.settings == planet().settings);
         assert!(day.show_outlines && !day.show_sites && !day.show_winds);
         assert!(click(planet(), "Winds").show_night);
-        // Its value stays while another view is shown, then it is ticked the same way.
+        // It stays unticked through another view, until it is ticked again.
         let day = click(click(day, "Elevation"), "Biomes");
-        assert!(!day.show_night, "the value is lost");
+        assert!(!day.show_night, "ticked by another view");
         assert!(click(day, "Night").night_falls(View::Biomes));
 
         // The view on display decides, until the one asked for is drawn.
