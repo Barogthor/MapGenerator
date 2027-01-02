@@ -427,11 +427,10 @@ impl PlanetCamera {
         }
     }
 
-    /// Returns the direction, from the center of the planet, of what is `angle: f32` radians to the
-    /// left of the middle of the view, as a `Vec3` of length 1.
-    pub fn aside(&self, angle: f32) -> Vec3 {
-        let left = self.towards_eye.cross(&self.up);
-        self.towards_eye * angle.cos() + left * angle.sin()
+    /// Returns the direction of the middle of the view from the center of the planet, then that of the
+    /// top of the view, as a `[Vec3; 2]` of length 1.
+    pub fn gaze(&self) -> [Vec3; 2] {
+        [self.towards_eye, self.up]
     }
 
     /// Returns the view and projection matrix, as a `RawMat4`.
@@ -919,28 +918,6 @@ mod tests {
         camera.follow(free, screen);
         let closest = camera.pixels_per_unit(screen.height());
         assert!(outlines_fit(64. / 512., closest), "size 512: {closest}");
-    }
-
-    #[test]
-    fn what_is_aside_shows_on_the_left() {
-        for turn in directions(40) {
-            let (mut camera, free, screen) = globe_camera(WINDOWS[0]);
-            camera.turn(3. * Vec2::new(turn.x, turn.y));
-            camera.turn(3. * Vec2::new(turn.z, turn.x));
-            let shown = |angle: f32| {
-                let place = camera.aside(angle);
-                assert!((place.norm() - 1.).abs() < 1e-5, "{turn:?}: {place:?}");
-                let facing = place.dot(&camera.system().pos.normalize());
-                assert!((facing - angle.cos()).abs() < 1e-5, "{turn:?}: {facing}");
-                let matrix = camera.view_projection().into();
-                project(&matrix, place * PLANET_RADIUS, screen).unwrap() - free.center()
-            };
-            assert!(shown(0.).length() < 1., "{turn:?}: {:?}", shown(0.));
-            for angle in [0.3, 1.] {
-                let off = shown(angle);
-                assert!(off.x < -50. && off.y.abs() < 1., "{turn:?}: {off:?}");
-            }
-        }
     }
 
     #[test]
